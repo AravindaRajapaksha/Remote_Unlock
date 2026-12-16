@@ -1,0 +1,220 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DeviceType {
+  ANDROID
+  WINDOWS
+}
+
+enum PairingStatus {
+  PENDING
+  APPROVED
+  CONSUMED
+  CANCELLED
+  EXPIRED
+  LOCKED
+}
+
+enum AuthPurpose {
+  WORKSTATION_UNLOCK
+  SESSION_VERIFICATION
+  DEVICE_PAIRING_CONFIRMATION
+  DEVELOPMENT_SIMULATION
+}
+
+enum AuthSessionStatus {
+  REQUESTED
+  CHALLENGE_FORWARDED
+  RESPONSE_FORWARDED
+  VERIFIED
+  REJECTED
+  CANCELLED
+  EXPIRED
+}
+
+enum SecurityEventCategory {
+  SYSTEM
+  DEVICE
+  PAIRING
+  AUTH
+  WEBSOCKET
+  SECURITY
+}
+
+enum SecurityEventOutcome {
+  INFO
+  SUCCESS
+  WARNING
+  FAILURE
+}
+
+model Owner {
+  id           String        @id @default(uuid())
+  ownerKey     String        @unique @db.VarChar(128)
+  displayName  String        @db.VarChar(128)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  devices         Device[]
+  deviceLinks     DeviceLink[]
+  pairingSessions PairingSession[]
+  authSessions    AuthSession[]
+
+  @@index([ownerKey])
+}
+
+model Device {
+  id                   String      @id @default(uuid())
+  deviceId             String      @unique @db.VarChar(128)
+  ownerId              String
+  displayName          String      @db.VarChar(128)
+  deviceType           DeviceType
+  publicKeyAlgorithm   String      @default("EC-P256") @db.VarChar(32)
+  publicKeyFormat      String      @default("X.509-SPKI-DER") @db.VarChar(32)
+  publicKeySpkiBase64  String      @db.VarChar(512)
+  publicKeyFingerprint String      @db.VarChar(128)
+  isEnabled            Boolean     @default(true)
+  revokedAt            DateTime?
+  revocationReason     String?     @db.VarChar(256)
+  lastSeenAt           DateTime?
+  createdAt            DateTime    @default(now())
+  updatedAt            DateTime    @updatedAt
+
+  owner                   Owner                  @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  sessions                DeviceSession[]
+  loginChallenges         SessionAuthChallenge[]
+  windowsLinks            DeviceLink[]           @relation("WindowsDeviceLinks")
+  androidLinks            DeviceLink[]           @relation("AndroidDeviceLinks")
+  windowsPairingSessions  PairingSession[]       @relation("WindowsPairingSessions")
+  windowsAuthSessions     AuthSession[]          @relation("WindowsAuthSessions")
+  androidAuthSessions     AuthSession[]          @relation("AndroidAuthSessions")
+
+  @@unique([ownerId, publicKeyFingerprint])
+  @@index([ownerId, deviceType])
+  @@index([ownerId, revokedAt])
+}
+
+model DeviceLink {
+  id                 String    @id @default(uuid())
+  ownerId            String
+  windowsDeviceId    String
+  androidDeviceId    String
+  windowsPublicKeyFp String    @db.VarChar(128)
+  androidPublicKeyFp String    @db.VarChar(128)
+  isActive           Boolean   @default(true)
+  pairedAt           DateTime  @default(now())
+  revokedAt          DateTime?
+
+  owner         Owner         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  windowsDevice Device        @relation("WindowsDeviceLinks", fields: [windowsDeviceId], references: [id], onDelete: Cascade)
+  androidDevice Device        @relation("AndroidDeviceLinks", fields: [androidDeviceId], references: [id], onDelete: Cascade)
+  authSessions  AuthSession[]
+
+  @@unique([windowsDeviceId, androidDeviceId])
+  @@index([ownerId, isActive])
+}
+
+model PairingSession {
+  id                       String        @id @default(uuid())
+  pairingId                String        @unique @db.VarChar(128)
+  ownerId                  String
+  windowsDeviceId          String
+  secretHash               String        @db.VarChar(128)
+  status                   PairingStatus @default(PENDING)
+  failedAttempts           Int           @default(0)
+  pendingAndroidDeviceId   String?       @db.VarChar(128)
+  pendingAndroidPubKeySpki String?       @db.VarChar(512)
+  pendingAndroidPubKeyFp   String?       @db.VarChar(128)
+  expiresAt                DateTime
+  consumedAt               DateTime?
+  createdAt                DateTime      @default(now())
+  updatedAt                DateTime      @updatedAt
+
+  owner         Owner  @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  windowsDevice Device @relation("WindowsPairingSessions", fields: [windowsDeviceId], references: [id], onDelete: Cascade)
+
+  @@index([windowsDeviceId, status])
+  @@index([expiresAt])
+}
+
+model DeviceSession {
+  id              String    @id @default(uuid())
+  deviceId        String
+  tokenHash       String    @unique @db.VarChar(128)
+  refreshFamilyId String    @db.VarChar(64)
+  expiresAt       DateTime
+  revokedAt       DateTime?
+  lastUsedAt      DateTime?
+  createdAt       DateTime  @default(now())
+
+  device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, revokedAt])
+  @@index([expiresAt])
+}
+
+model SessionAuthChallenge {
+  id          String    @id @default(uuid())
+  nonceId     String    @unique @db.VarChar(128)
+  deviceId    String
+  nonceBase64 String    @db.VarChar(128)
+  expiresAt   DateTime
+  consumedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
+  device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, expiresAt])
+  @@index([expiresAt])
+}
+
+model AuthSession {
+  id                  String            @id @default(uuid())
+  authSessionId       String            @unique @db.VarChar(128)
+  ownerId             String
+  deviceLinkId        String
+  windowsDeviceId     String
+  androidDeviceId     String
+  protocolVersion     Int               @default(1)
+  purpose             AuthPurpose
+  status              AuthSessionStatus @default(REQUESTED)
+  challengeId         String?           @unique @db.VarChar(128)
+  challengeHash       String?           @db.VarChar(128)
+  responseReceivedAt  DateTime?
+  verificationOutcome String?           @db.VarChar(64)
+  verificationMessage String?           @db.VarChar(512)
+  expiresAt           DateTime
+  completedAt         DateTime?
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
+
+  owner         Owner      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  deviceLink    DeviceLink @relation(fields: [deviceLinkId], references: [id], onDelete: Cascade)
+  windowsDevice Device     @relation("WindowsAuthSessions", fields: [windowsDeviceId], references: [id], onDelete: Cascade)
+  androidDevice Device     @relation("AndroidAuthSessions", fields: [androidDeviceId], references: [id], onDelete: Cascade)
+
+  @@index([windowsDeviceId, status])
+  @@index([androidDeviceId, status])
+  @@index([expiresAt])
+}
+
+model SecurityEvent {
+  id           String                @id @default(uuid())
+  ownerId      String?               @db.VarChar(64)
+  deviceId     String?               @db.VarChar(128)
+  category     SecurityEventCategory
+  outcome      SecurityEventOutcome
+  eventName    String                @db.VarChar(128)
+  description  String                @db.VarChar(512)
+  metadataJson String?               @db.Text
+  createdAt    DateTime              @default(now())
+
+  @@index([ownerId, createdAt])
+  @@index([createdAt])
+}

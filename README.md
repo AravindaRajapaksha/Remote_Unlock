@@ -10,7 +10,8 @@
 ```text
 Remote_Unlock/
 ├── Android/    # Native Android app (Java, XML, AndroidX BiometricPrompt — Phase 01)
-└── Windows/    # Native Windows 11 desktop app, Worker Service, Crypto Engine & CLI (C# / .NET 10 / WPF)
+├── Windows/    # Native Windows 11 desktop app, Worker Service, Crypto Engine & CLI (C# / .NET 10 / WPF)
+└── Server/     # Internet Relay & Device Management Backend (Node.js, TypeScript, Express, WebSocket, PostgreSQL, Prisma)
 ```
 
 ## Components
@@ -24,7 +25,12 @@ Remote_Unlock/
 - **Current Stage:** Windows foundation, BLE capability & advertisement scanning, cryptographic challenge-response verification engine, isolated 12-scenario development simulator, 24 xUnit tests, and full protocol/security documentation.
 - See [Windows/README.md](Windows/README.md) for complete build, test, run, and publish instructions.
 
+### 3. Internet Backend Server (`Server/`)
+- **Stack:** Node.js, TypeScript, Express 5, `ws` WebSocket server, PostgreSQL, Prisma ORM, Zod, Pino redacted structured logging, Vitest, ESLint, Prettier, Docker & Docker Compose.
+- **Current Stage:** Zero-trust internet relay & device management backend supporting ECDSA P-256 Proof-of-Possession registration/login, short-lived QR pairing sessions with public-key pinning, authenticated WebSocket challenge-response routing with atomic replay protection, device revocation, 13 Vitest integration tests, and simulated Android/Windows CLI clients.
+- See [Server/README.md](Server/README.md) for setup, migration, testing, and deployment instructions.
+
 ## Current Project Limitations
 
-- **Android Phase 02 Pending:** BLE GATT peripheral advertising and Android Keystore ECDSA P-256 signing are not yet implemented in the Android APK.
+- **Client-to-Server Integration Pending:** The Android and Windows apps are not yet wired to the `Server/` internet relay (simulated Android & Windows CLI test clients are provided in `Server/scripts/`).
 - **Windows Unlock Not Yet Implemented:** Real Windows lock-screen unlock / Credential Provider integration is intentionally deferred to a later reviewed phase.

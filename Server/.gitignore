@@ -1,0 +1,18 @@
+# Dependencies & builds
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local environment & secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.crt
+
+# Local embedded dev database data
+.dev-pgdata/
+*.log
+npm-debug.log*
