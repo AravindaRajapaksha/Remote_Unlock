@@ -1,0 +1,161 @@
+<UserControl x:Class="PhoneKey.App.Views.SettingsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="26,22,26,28">
+            <Grid Margin="0,0,0,16">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock Text="Settings" Style="{StaticResource PageTitleStyle}" />
+                    <TextBlock Text="Configure general preferences, Bluetooth discovery thresholds, authentication timeouts, and developer tools."
+                               Style="{StaticResource PageSubtitleStyle}" />
+                </StackPanel>
+                <Button Grid.Column="1" Content="Save Settings" Style="{StaticResource PrimaryButtonStyle}"
+                        Command="{Binding SaveCommand}" VerticalAlignment="Center" />
+            </Grid>
+
+            <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="0,0,0,14">
+                <TextBlock Text="{Binding StatusMessage}" Foreground="{StaticResource PrimaryAccentBrush}" FontSize="12.5" TextWrapping="Wrap" />
+            </Border>
+
+            <!-- General Settings -->
+            <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="General" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,12" />
+
+                    <CheckBox Content="Launch PhoneKey when I sign in to Windows"
+                              IsChecked="{Binding LaunchOnWindowsSignIn}"
+                              Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,4" />
+                    <TextBlock Text="Disabled by default. Launches PhoneKey AFTER you sign in to Windows (does not run at the Windows lock screen)."
+                               Style="{StaticResource PageSubtitleStyle}" Margin="50,0,0,12" />
+
+                    <CheckBox Content="Minimize to Windows system tray on close/minimize"
+                              IsChecked="{Binding MinimizeToSystemTray}"
+                              Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,10" />
+
+                    <CheckBox Content="Enable application notifications"
+                              IsChecked="{Binding EnableNotifications}"
+                              Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,12" />
+
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="Theme Preference" Style="{StaticResource FieldLabelStyle}" Width="160" VerticalAlignment="Center" />
+                        <ComboBox ItemsSource="{Binding ThemeOptions}" SelectedItem="{Binding ThemePreference}"
+                                  Style="{StaticResource CyberComboBoxStyle}" Width="180" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Bluetooth Settings -->
+            <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="Bluetooth &amp; Discovery" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,12" />
+
+                    <Grid Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Scan Duration (5–60 sec)" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <TextBox Text="{Binding ScanDurationSeconds}" Style="{StaticResource CyberTextBoxStyle}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Connection Timeout (5–60 sec)" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <TextBox Text="{Binding ConnectionTimeoutSeconds}" Style="{StaticResource CyberTextBoxStyle}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="4">
+                            <TextBlock Text="RSSI Threshold (-95 to -35 dBm)" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <TextBox Text="{Binding ProximityRssiThresholdDbm}" Style="{StaticResource CyberTextBoxStyle}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <CheckBox Content="Enable automatic periodic BLE discovery (approximate signal monitoring only)"
+                              IsChecked="{Binding AutomaticDiscoveryEnabled}"
+                              Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,10" />
+                    <CheckBox Content="Allow automatic reconnection attempts with cooldown protection"
+                              IsChecked="{Binding AutoReconnectEnabled}"
+                              Style="{StaticResource CyberToggleStyle}" />
+                </StackPanel>
+            </Border>
+
+            <!-- Authentication Settings -->
+            <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="Authentication Engine" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,12" />
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Challenge Timeout (15–120 sec)" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <TextBox Text="{Binding ChallengeTimeoutSeconds}" Style="{StaticResource CyberTextBoxStyle}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Request Cooldown (2–120 sec)" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <TextBox Text="{Binding AuthRequestCooldownSeconds}" Style="{StaticResource CyberTextBoxStyle}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="4">
+                            <TextBlock Text="Primary Registered Device" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <ComboBox ItemsSource="{Binding RegisteredDevices}"
+                                      DisplayMemberPath="Name"
+                                      SelectedValuePath="DeviceId"
+                                      SelectedValue="{Binding SelectedRegisteredDeviceId}"
+                                      Style="{StaticResource CyberComboBoxStyle}" />
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- Future Windows Integration Settings (Intentionally Disabled) -->
+            <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="Future Windows Authentication Integration (Disabled)" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,6" />
+                    <TextBlock Text="These capabilities remain strictly disabled until the Phase 02 Android BLE protocol and a supported, independently audited Windows authentication integration are complete."
+                               Style="{StaticResource PageSubtitleStyle}" Margin="0,0,0,12" />
+
+                    <CheckBox Content="Phone proximity authentication (Unavailable — pending Phase 02+)"
+                              IsChecked="{Binding EnableProximityUnlock, Mode=OneWay}"
+                              IsEnabled="False" Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,10" />
+                    <CheckBox Content="Windows sign-in / workstation unlock integration (Unavailable — not implemented)"
+                              IsChecked="{Binding EnableWindowsSignInIntegration, Mode=OneWay}"
+                              IsEnabled="False" Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,10" />
+                    <CheckBox Content="Automatic workstation lock when phone departs (Unavailable — pending audited proximity policy)"
+                              IsChecked="{Binding EnableAutoLockOnDeparture, Mode=OneWay}"
+                              IsEnabled="False" Style="{StaticResource CyberToggleStyle}" />
+                </StackPanel>
+            </Border>
+
+            <!-- Developer & Diagnostics Settings -->
+            <Border Style="{StaticResource CyberCardStyle}">
+                <StackPanel>
+                    <TextBlock Text="Developer &amp; Diagnostics" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,12" />
+
+                    <CheckBox Content="Enable Development Authentication Simulator (Isolated ephemeral keys — never authorizes Windows sign-in)"
+                              IsChecked="{Binding EnableDevelopmentSimulator}"
+                              Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,14" />
+
+                    <WrapPanel>
+                        <Button Content="Open Diagnostic Logs Folder" Style="{StaticResource SecondaryButtonStyle}"
+                                Command="{Binding OpenLogsFolderCommand}" Margin="0,0,10,8" />
+                        <Button Content="Export Non-Sensitive Diagnostics" Style="{StaticResource SecondaryButtonStyle}"
+                                Command="{Binding ExportDiagnosticsCommand}" Margin="0,0,10,8" />
+                        <Button Content="Open Authentication Engine Tests" Style="{StaticResource SecondaryButtonStyle}"
+                                Command="{Binding OpenAuthTestsCommand}" Margin="0,0,10,8" />
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

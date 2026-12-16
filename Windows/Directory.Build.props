@@ -1,0 +1,17 @@
+<Project>
+  <PropertyGroup>
+    <Product>PhoneKey</Product>
+    <Company>Nuranova Solutions</Company>
+    <Authors>Nuranova Solutions</Authors>
+    <Copyright>Copyright (c) 2026 Nuranova Solutions. All rights reserved.</Copyright>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <InformationalVersion>1.0.0</InformationalVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+</Project>

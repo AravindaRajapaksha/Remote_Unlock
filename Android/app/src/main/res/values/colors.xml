@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Core Dark Navy Surface Palette -->
+    <color name="navy_canvas_top">#070E1D</color>
+    <color name="navy_canvas_mid">#0A1529</color>
+    <color name="navy_canvas_bottom">#050A14</color>
+    <color name="navy_surface_card">#0F1D35</color>
+    <color name="navy_surface_elevated">#142645</color>
+    <color name="navy_surface_inset">#0B1528</color>
+    <color name="navy_stroke_subtle">#1E355B</color>
+    <color name="navy_stroke_highlight">#2B4F82</color>
+
+    <!-- Electric Blue & Cyber Cyan Accents -->
+    <color name="electric_blue">#2979FF</color>
+    <color name="electric_blue_dark">#1A56DB</color>
+    <color name="cyber_cyan">#00E5FF</color>
+    <color name="cyber_cyan_soft">#66EFFF</color>
+    <color name="cyber_cyan_15">#2600E5FF</color>
+    <color name="cyber_cyan_30">#4D00E5FF</color>
+    <color name="electric_blue_20">#332979FF</color>
+
+    <!-- Semantic State Colors -->
+    <color name="state_initializing">#7C96B8</color>
+    <color name="state_available">#00E5FF</color>
+    <color name="state_authenticating">#2979FF</color>
+    <color name="state_success">#00E676</color>
+    <color name="state_warning">#FFB300</color>
+    <color name="state_cancelled">#8BA3C4</color>
+    <color name="state_error">#FF5252</color>
+
+    <!-- Semantic Tinted Badge Backgrounds -->
+    <color name="state_available_tint">#1F00E5FF</color>
+    <color name="state_success_tint">#1F00E676</color>
+    <color name="state_warning_tint">#24FFB300</color>
+    <color name="state_error_tint">#24FF5252</color>
+    <color name="state_neutral_tint">#1F7C96B8</color>
+
+    <!-- Typography Hierarchy -->
+    <color name="text_primary">#F2F7FF</color>
+    <color name="text_secondary">#9EB3D0</color>
+    <color name="text_muted">#667D9E</color>
+    <color name="text_on_primary">#04101F</color>
+
+    <!-- Button Disabled State -->
+    <color name="button_disabled_bg">#192842</color>
+    <color name="button_disabled_text">#5A7091</color>
+
+    <!-- Divider -->
+    <color name="divider_subtle">#192D4D</color>
+
+    <!-- Launcher Icon Palette -->
+    <color name="ic_launcher_bg">#081226</color>
+</resources>

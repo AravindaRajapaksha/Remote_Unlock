@@ -1,0 +1,330 @@
+using System.Security.Cryptography;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using PhoneKey.Core.Authentication;
+using PhoneKey.Core.Interfaces;
+using PhoneKey.Core.Models;
+using PhoneKey.Core.Protocol;
+using PhoneKey.Infrastructure.Configuration;
+using PhoneKey.Infrastructure.Logging;
+
+namespace PhoneKey.Cli;
+
+/// <summary>
+/// Command-line diagnostic and testing tool for PhoneKey Windows.
+/// Shares the exact same core authentication engine, Bluetooth scanner, and integrity-protected
+/// storage as the WPF desktop application and Worker Service.
+/// </summary>
+public static class Program
+{
+    public static async Task<int> Main(string[] args)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging(builder =>
+        {
+            builder.SetMinimumLevel(LogLevel.Warning);
+        });
+        services.AddPhoneKeyServices();
+
+        await using var provider = services.BuildServiceProvider();
+
+        if (args.Length == 0 || IsHelpArg(args[0]))
+        {
+            PrintUsage();
+            return 0;
+        }
+
+        string command = args[0].Trim().ToLowerInvariant();
+        string[] subArgs = args.Skip(1).ToArray();
+
+        try
+        {
+            return command switch
+            {
+                "status" => await RunStatusAsync(provider),
+                "version" => RunVersion(provider),
+                "devices" => await RunDevicesAsync(provider),
+                "scan" => await RunScanAsync(provider, subArgs),
+                "generate-challenge" => RunGenerateChallenge(provider, subArgs),
+                "test-auth" => await RunTestAuthAsync(provider),
+                "diagnostics" => await RunDiagnosticsAsync(provider, subArgs),
+                _ => PrintUnknownCommand(command)
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            Console.Error.WriteLine("Operation cancelled.");
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Error: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static async Task<int> RunStatusAsync(IServiceProvider provider)
+    {
+        var sys = provider.GetRequiredService<ISystemInfoProvider>().GetSystemInfo();
+        var scanner = provider.GetRequiredService<IBluetoothScanner>();
+        var store = provider.GetRequiredService<ITrustedDeviceStore>();
+        var transport = provider.GetRequiredService<IPhoneKeyTransport>();
+        var startup = provider.GetRequiredService<IStartupManager>();
+
+        var bt = await scanner.GetCapabilityStatusAsync();
+        bool integrityOk = await store.VerifyStoreIntegrityAsync();
+        var devices = integrityOk ? await store.GetAllAsync() : Array.Empty<RegisteredDevice>();
+
+        Console.WriteLine("=== PhoneKey System Status ===");
+        Console.WriteLine($"Application          : PhoneKey v{sys.ApplicationVersion} (Nuranova Solutions)");
+        Console.WriteLine($"Computer Name        : {sys.ComputerName}");
+        Console.WriteLine($"Laptop Device ID     : {sys.LaptopDeviceId}");
+        Console.WriteLine($"Windows Version      : {sys.WindowsVersion}");
+        Console.WriteLine($"Architecture         : {sys.SystemArchitecture}");
+        Console.WriteLine($"Runtime              : {sys.RuntimeFramework}");
+        Console.WriteLine($"Launch on Sign-In    : {(startup.IsLaunchOnSignInEnabled() ? "Enabled" : "Disabled")}");
+        Console.WriteLine();
+        Console.WriteLine("=== Bluetooth Status ===");
+        Console.WriteLine($"Hardware Present     : {(bt.HasBluetoothHardware ? "Yes" : "No")}");
+        Console.WriteLine($"Radio Enabled        : {(bt.IsBluetoothEnabled ? "Yes" : "No")}");
+        Console.WriteLine($"BLE Supported        : {(bt.IsLowEnergySupported ? "Yes" : "No")}");
+        Console.WriteLine($"Central Role         : {(bt.IsCentralRoleSupported ? "Yes" : "No")}");
+        Console.WriteLine($"Adapter Address      : {bt.AdapterAddress ?? "Unavailable"}");
+        Console.WriteLine($"Summary              : {bt.StatusSummary}");
+        if (!string.IsNullOrWhiteSpace(bt.DiagnosticError))
+        {
+            Console.WriteLine($"Diagnostic Note      : {bt.DiagnosticError}");
+        }
+        Console.WriteLine();
+        Console.WriteLine("=== Security & Integration Status ===");
+        Console.WriteLine($"Trusted Store HMAC   : {(integrityOk ? "VERIFIED" : "INTEGRITY FAILURE (FAIL-CLOSED)")}");
+        Console.WriteLine($"Registered Devices   : {devices.Count}");
+        Console.WriteLine($"Android BLE Protocol : {(transport.IsProtocolSupportedByPeer ? "Connected" : "Pending Android Phase 02 Integration")}");
+        Console.WriteLine("Windows Unlock       : Windows unlock integration is not implemented.");
+        return integrityOk ? 0 : 1;
+    }
+
+    private static int RunVersion(IServiceProvider provider)
+    {
+        var sys = provider.GetRequiredService<ISystemInfoProvider>().GetSystemInfo();
+        Console.WriteLine($"PhoneKey Windows CLI v{sys.ApplicationVersion}");
+        Console.WriteLine("Publisher : Nuranova Solutions");
+        Console.WriteLine("Tagline   : Your Phone. Your Key.");
+        Console.WriteLine($"Runtime   : {sys.RuntimeFramework}");
+        Console.WriteLine($"Protocol  : v{PhoneKeyProtocolConstants.CurrentProtocolVersion} ({PhoneKeyProtocolConstants.SupportedSignatureAlgorithm}, {PhoneKeyProtocolConstants.SupportedPublicKeyFormat})");
+        return 0;
+    }
+
+    private static async Task<int> RunDevicesAsync(IServiceProvider provider)
+    {
+        var store = provider.GetRequiredService<ITrustedDeviceStore>();
+        bool integrityOk = await store.VerifyStoreIntegrityAsync();
+        if (!integrityOk)
+        {
+            Console.Error.WriteLine("CRITICAL: Trusted device store failed HMAC integrity verification.");
+            return 1;
+        }
+
+        var devices = await store.GetAllAsync();
+        Console.WriteLine($"=== Registered Trusted Devices ({devices.Count}) ===");
+        if (devices.Count == 0)
+        {
+            Console.WriteLine("No registered smartphones found (Status: Not Registered).");
+            Console.WriteLine("Note: Interactive BLE key registration requires Android Phase 02 BLE peripheral support.");
+            return 0;
+        }
+
+        foreach (var d in devices)
+        {
+            Console.WriteLine($"- {d.Name} [{d.DeviceId}]");
+            Console.WriteLine($"    Status       : {(d.IsEnabled ? "Enabled" : "Disabled")} | Connection: {d.ConnectionState}");
+            Console.WriteLine($"    Registered   : {d.RegisteredAtUtc:u}");
+            Console.WriteLine($"    Last Verified: {(d.LastVerifiedAuthUtc.HasValue ? d.LastVerifiedAuthUtc.Value.ToString("u") : "Never")}");
+            Console.WriteLine($"    Key Format   : {d.PublicKey.Algorithm} ({d.PublicKey.Format})");
+            Console.WriteLine($"    SHA-256 FP   : {d.PublicKey.FingerprintSha256}");
+            Console.WriteLine($"    Attestation  : {(d.PublicKey.AttestationVerified ? "Verified" : "Not Yet Verified")}");
+        }
+
+        return 0;
+    }
+
+    private static async Task<int> RunScanAsync(IServiceProvider provider, string[] args)
+    {
+        int seconds = 8;
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] is "--seconds" or "-s" && int.TryParse(args[i + 1], out int parsed))
+            {
+                seconds = Math.Clamp(parsed, 3, 30);
+            }
+        }
+
+        var scanner = provider.GetRequiredService<IBluetoothScanner>();
+        var capability = await scanner.GetCapabilityStatusAsync();
+        Console.WriteLine($"Bluetooth Capability: {capability.StatusSummary}");
+        if (!capability.CanScanBle)
+        {
+            Console.Error.WriteLine($"Cannot run BLE scan: {capability.DiagnosticError ?? capability.StatusSummary}");
+            return 1;
+        }
+
+        Console.WriteLine($"Scanning real Windows BLE advertisements for {seconds} seconds...");
+        scanner.ClearDiscoveredDevices();
+
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+
+        await scanner.StartScanAsync(TimeSpan.FromSeconds(seconds), cts.Token);
+
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(seconds), cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // User interrupted cleanly
+        }
+        finally
+        {
+            await scanner.StopScanAsync();
+        }
+
+        var devices = scanner.GetDiscoveredDevices();
+        Console.WriteLine();
+        Console.WriteLine($"Discovered {devices.Count} BLE advertisement source(s):");
+        foreach (var d in devices.Take(30))
+        {
+            string tag = d.AdvertisesPhoneKeyService ? " [PhoneKey Service]" : string.Empty;
+            Console.WriteLine($"  {d.DeviceIdentifier} | RSSI: {d.SignalStrengthDbm,4} dBm | Connectable: {(d.IsConnectable ? "Yes" : "No "),3} | {d.Name}{tag}");
+        }
+
+        if (devices.Count > 30)
+        {
+            Console.WriteLine($"  ... and {devices.Count - 30} additional device(s).");
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("Note: RSSI is an approximate radio signal only, never proximity proof. Nearby devices are never trusted automatically.");
+        return 0;
+    }
+
+    private static int RunGenerateChallenge(IServiceProvider provider, string[] args)
+    {
+        var sys = provider.GetRequiredService<ISystemInfoProvider>().GetSystemInfo();
+        var challengeManager = provider.GetRequiredService<ChallengeManager>();
+
+        string deviceId = "sample_target_smartphone";
+        int timeoutSeconds = PhoneKeyProtocolConstants.DefaultChallengeLifetimeSeconds;
+
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] is "--device" or "-d")
+            {
+                deviceId = args[i + 1];
+            }
+            else if (args[i] is "--timeout" or "-t" && int.TryParse(args[i + 1], out int parsed))
+            {
+                timeoutSeconds = parsed;
+            }
+        }
+
+        var challenge = challengeManager.CreateChallenge(
+            sys.LaptopDeviceId,
+            deviceId,
+            AuthenticationPurpose.SessionVerification,
+            TimeSpan.FromSeconds(timeoutSeconds));
+
+        byte[] canonicalBytes = ChallengePayloadCodec.EncodeCanonicalSignableBytes(challenge);
+        string payloadSha256 = Convert.ToHexString(SHA256.HashData(canonicalBytes));
+
+        Console.WriteLine("=== Generated Single-Use Authentication Challenge ===");
+        Console.WriteLine($"Protocol Version : v{challenge.ProtocolVersion}");
+        Console.WriteLine($"Challenge ID     : {challenge.ChallengeId}");
+        Console.WriteLine($"Laptop Device ID : {challenge.LaptopDeviceId}");
+        Console.WriteLine($"Target Phone ID  : {challenge.SmartphoneDeviceId}");
+        Console.WriteLine($"Purpose          : {ChallengePayloadCodec.EncodePurposeToken(challenge.Purpose)}");
+        Console.WriteLine($"Nonce (32B B64)  : {challenge.NonceBase64}");
+        Console.WriteLine($"Issued (UTC)     : {challenge.IssuedAtUtc:O}");
+        Console.WriteLine($"Expires (UTC)    : {challenge.ExpiresAtUtc:O}");
+        Console.WriteLine($"Canonical Bytes  : {canonicalBytes.Length} bytes");
+        Console.WriteLine($"Payload SHA-256  : {payloadSha256}");
+        return 0;
+    }
+
+    private static async Task<int> RunTestAuthAsync(IServiceProvider provider)
+    {
+        var sys = provider.GetRequiredService<ISystemInfoProvider>().GetSystemInfo();
+        var history = provider.GetRequiredService<IActivityHistoryStore>();
+
+        Console.WriteLine("=====================================================================");
+        Console.WriteLine($"  {DevelopmentAuthSimulator.SimulationBanner}");
+        Console.WriteLine("  Uses isolated ephemeral ECDSA P-256 keys (zero production impact).");
+        Console.WriteLine("=====================================================================");
+        Console.WriteLine();
+
+        using var simulator = new DevelopmentAuthSimulator(history);
+        Console.WriteLine($"Simulated Public Key SHA-256: {simulator.SimulatedPublicKeyFingerprint}");
+        Console.WriteLine();
+
+        var results = await simulator.RunFullSuiteAsync(sys.LaptopDeviceId);
+        int passed = 0;
+
+        foreach (var r in results)
+        {
+            string badge = r.PassedExpectation ? "[PASS]" : "[FAIL]";
+            if (r.PassedExpectation) passed++;
+            Console.WriteLine($"{badge} {r.ScenarioName,-38} -> {r.ActualStatus}");
+        }
+
+        Console.WriteLine();
+        Console.WriteLine($"Simulation Summary: {passed}/{results.Count} security scenarios passed.");
+        return passed == results.Count ? 0 : 1;
+    }
+
+    private static async Task<int> RunDiagnosticsAsync(IServiceProvider provider, string[] args)
+    {
+        int statusCode = await RunStatusAsync(provider);
+        bool export = args.Any(a => a is "--export" or "-e");
+
+        if (export)
+        {
+            var exporter = provider.GetRequiredService<DiagnosticsExporter>();
+            string path = await exporter.ExportNonSensitiveDiagnosticsAsync();
+            Console.WriteLine();
+            Console.WriteLine($"Exported non-sensitive diagnostics report to: {path}");
+        }
+        else
+        {
+            Console.WriteLine();
+            Console.WriteLine("Tip: Pass '--export' to save a non-sensitive JSON diagnostics snapshot.");
+        }
+
+        return statusCode;
+    }
+
+    private static bool IsHelpArg(string arg) =>
+        arg is "-h" or "--help" or "help" or "/?";
+
+    private static int PrintUnknownCommand(string command)
+    {
+        Console.Error.WriteLine($"Unknown command: '{command}'.");
+        PrintUsage();
+        return 2;
+    }
+
+    private static void PrintUsage()
+    {
+        Console.WriteLine("PhoneKey Diagnostic CLI — Your Phone. Your Key. (Nuranova Solutions)");
+        Console.WriteLine();
+        Console.WriteLine("Usage: PhoneKey.Cli <command> [options]");
+        Console.WriteLine();
+        Console.WriteLine("Commands:");
+        Console.WriteLine("  status                          Display system, Bluetooth, trusted-store, and integration status");
+        Console.WriteLine("  version                         Display application, runtime, and protocol version");
+        Console.WriteLine("  devices                         List registered trusted smartphones (public keys only)");
+        Console.WriteLine("  scan [--seconds N]              Run a live Windows BLE advertisement scan (default: 8s)");
+        Console.WriteLine("  generate-challenge [--device D] Generate a cryptographic single-use challenge and canonical digest");
+        Console.WriteLine("  test-auth                       Run the 12-scenario DEVELOPMENT SIMULATION authentication suite");
+        Console.WriteLine("  diagnostics [--export]          Print diagnostics and optionally export a non-sensitive JSON snapshot");
+    }
+}

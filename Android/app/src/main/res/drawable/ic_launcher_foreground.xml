@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer security shield centered inside 72dp adaptive safe zone -->
+    <path
+        android:fillColor="#262979FF"
+        android:pathData="M54,26 L75,34.5 V52.5 C75,66.2 66.2,76.8 54,82 C41.8,76.8 33,66.2 33,52.5 V34.5 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,26 L75,34.5 V52.5 C75,66.2 66.2,76.8 54,82 C41.8,76.8 33,66.2 33,52.5 V34.5 Z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#00E5FF"
+        android:strokeLineJoin="round" />
+    <!-- Inner key ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,41 A7.2,7.2 0 1,0 54,55.4 A7.2,7.2 0 1,0 54,41 Z"
+        android:strokeWidth="3.4"
+        android:strokeColor="#F2F7FF" />
+    <!-- Key stem and notches -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,55.4 V70 M54,64.2 H60.5 M54,69.6 H59"
+        android:strokeWidth="3.4"
+        android:strokeColor="#F2F7FF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

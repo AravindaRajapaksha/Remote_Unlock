@@ -1,0 +1,69 @@
+<UserControl x:Class="PhoneKey.App.Views.AboutView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="26,22,26,28" MaxWidth="840" HorizontalAlignment="Left">
+            <StackPanel Orientation="Horizontal" Margin="0,0,0,18">
+                <Border Width="54" Height="54" CornerRadius="14" Background="{StaticResource AccentTintBrush}"
+                        BorderBrush="{StaticResource PrimaryAccentBrush}" BorderThickness="1.5" Margin="0,0,16,0">
+                    <Path Data="{StaticResource IconShieldKey}" Stroke="{StaticResource PrimaryAccentBrush}"
+                          StrokeThickness="1.9" Stretch="Uniform" Width="28" Height="28" />
+                </Border>
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="{Binding ApplicationName}" Style="{StaticResource PageTitleStyle}" />
+                    <TextBlock Text="{Binding Tagline}" Foreground="{StaticResource PrimaryAccentBrush}" FontSize="14" FontWeight="SemiBold" />
+                    <TextBlock Text="{Binding Publisher}" Foreground="{StaticResource SecondaryTextBrush}" FontSize="12.5" />
+                </StackPanel>
+            </StackPanel>
+
+            <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="Build &amp; Cryptographic Specification" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,12" />
+
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="180" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Application Version" Style="{StaticResource FieldLabelStyle}" />
+                        <TextBlock Grid.Column="1" Text="{Binding ApplicationVersion}" Style="{StaticResource MonoValueStyle}" />
+                    </Grid>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="180" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Runtime Framework" Style="{StaticResource FieldLabelStyle}" />
+                        <TextBlock Grid.Column="1" Text="{Binding RuntimeFramework}" Style="{StaticResource FieldValueStyle}" />
+                    </Grid>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="180" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Target Ecosystem" Style="{StaticResource FieldLabelStyle}" />
+                        <TextBlock Grid.Column="1" Text="{Binding TargetEcosystem}" Style="{StaticResource FieldValueStyle}" />
+                    </Grid>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="180" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Local Laptop ID" Style="{StaticResource FieldLabelStyle}" />
+                        <TextBlock Grid.Column="1" Text="{Binding LaptopDeviceId}" Style="{StaticResource MonoValueStyle}" />
+                    </Grid>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="180" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Crypto Protocol" Style="{StaticResource FieldLabelStyle}" />
+                        <TextBlock Grid.Column="1" Text="{Binding ProtocolSummary}" Style="{StaticResource MonoValueStyle}" />
+                    </Grid>
+                    <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="180" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Proposed GATT UUID" Style="{StaticResource FieldLabelStyle}" />
+                        <TextBlock Grid.Column="1" Text="{Binding ProposedGattUuid}" Style="{StaticResource MonoValueStyle}" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="Security Architecture Principles" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,10" />
+                    <TextBlock Text="{Binding SecuritySummary}" Style="{StaticResource PageSubtitleStyle}" Foreground="{StaticResource PrimaryTextBrush}" />
+                </StackPanel>
+            </Border>
+
+            <Border Background="{StaticResource WarningTintBrush}" BorderBrush="{StaticResource WarningBrush}"
+                    BorderThickness="1" CornerRadius="10" Padding="14">
+                <TextBlock Text="{Binding CurrentPhaseNotice}" Foreground="{StaticResource WarningBrush}" FontWeight="SemiBold" TextWrapping="Wrap" />
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

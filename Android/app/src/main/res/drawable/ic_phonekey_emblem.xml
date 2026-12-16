@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="32dp"
+    android:height="32dp"
+    android:viewportWidth="32"
+    android:viewportHeight="32">
+    <!-- Outer security shield -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M16,3 L26,7 V15.5 C26,21.8 21.7,26.8 16,29 C10.3,26.8 6,21.8 6,15.5 V7 Z"
+        android:strokeWidth="2"
+        android:strokeColor="#00E5FF"
+        android:strokeLineJoin="round" />
+    <!-- Inner subtle shield fill -->
+    <path
+        android:fillColor="#262979FF"
+        android:pathData="M16,5.2 L24,8.4 V15.4 C24,20.6 20.5,24.8 16,26.7 C11.5,24.8 8,20.6 8,15.4 V8.4 Z" />
+    <!-- Key head ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M16,10.5 A3,3 0 1,0 16,16.5 A3,3 0 1,0 16,10.5 Z"
+        android:strokeWidth="2"
+        android:strokeColor="#F2F7FF" />
+    <!-- Key shaft and tooth -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M16,16.5 V22.5 M16,20.5 H19 M16,22.5 H18.5"
+        android:strokeWidth="2"
+        android:strokeColor="#F2F7FF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

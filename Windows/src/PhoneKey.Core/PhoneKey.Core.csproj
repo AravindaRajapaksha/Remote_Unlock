@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>PhoneKey.Core</RootNamespace>
+    <AssemblyName>PhoneKey.Core</AssemblyName>
+    <Description>Core domain models, cryptographic challenge-response authentication engine, protocol codecs, and development simulator for PhoneKey.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.0" />
+  </ItemGroup>
+</Project>

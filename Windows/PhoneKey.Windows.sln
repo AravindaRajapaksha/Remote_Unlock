@@ -1,0 +1,63 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.12.35506.116
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{9A1C2B10-1E4A-4B21-8A01-100000000001}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{9A1C2B10-1E4A-4B21-8A01-100000000002}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PhoneKey.Core", "src\PhoneKey.Core\PhoneKey.Core.csproj", "{A1B2C3D4-1111-4A11-9001-100000000001}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PhoneKey.Infrastructure", "src\PhoneKey.Infrastructure\PhoneKey.Infrastructure.csproj", "{A1B2C3D4-2222-4A22-9002-100000000002}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PhoneKey.App", "src\PhoneKey.App\PhoneKey.App.csproj", "{A1B2C3D4-3333-4A33-9003-100000000003}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PhoneKey.Service", "src\PhoneKey.Service\PhoneKey.Service.csproj", "{A1B2C3D4-4444-4A44-9004-100000000004}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PhoneKey.Cli", "src\PhoneKey.Cli\PhoneKey.Cli.csproj", "{A1B2C3D4-5555-4A55-9005-100000000005}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PhoneKey.Core.Tests", "tests\PhoneKey.Core.Tests\PhoneKey.Core.Tests.csproj", "{A1B2C3D4-6666-4A66-9006-100000000006}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{A1B2C3D4-1111-4A11-9001-100000000001}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1B2C3D4-1111-4A11-9001-100000000001}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1B2C3D4-1111-4A11-9001-100000000001}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1B2C3D4-1111-4A11-9001-100000000001}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A1B2C3D4-2222-4A22-9002-100000000002}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1B2C3D4-2222-4A22-9002-100000000002}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1B2C3D4-2222-4A22-9002-100000000002}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1B2C3D4-2222-4A22-9002-100000000002}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A1B2C3D4-3333-4A33-9003-100000000003}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1B2C3D4-3333-4A33-9003-100000000003}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1B2C3D4-3333-4A33-9003-100000000003}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1B2C3D4-3333-4A33-9003-100000000003}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A1B2C3D4-4444-4A44-9004-100000000004}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1B2C3D4-4444-4A44-9004-100000000004}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1B2C3D4-4444-4A44-9004-100000000004}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1B2C3D4-4444-4A44-9004-100000000004}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A1B2C3D4-5555-4A55-9005-100000000005}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1B2C3D4-5555-4A55-9005-100000000005}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1B2C3D4-5555-4A55-9005-100000000005}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1B2C3D4-5555-4A55-9005-100000000005}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A1B2C3D4-6666-4A66-9006-100000000006}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1B2C3D4-6666-4A66-9006-100000000006}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1B2C3D4-6666-4A66-9006-100000000006}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1B2C3D4-6666-4A66-9006-100000000006}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{A1B2C3D4-1111-4A11-9001-100000000001} = {9A1C2B10-1E4A-4B21-8A01-100000000001}
+		{A1B2C3D4-2222-4A22-9002-100000000002} = {9A1C2B10-1E4A-4B21-8A01-100000000001}
+		{A1B2C3D4-3333-4A33-9003-100000000003} = {9A1C2B10-1E4A-4B21-8A01-100000000001}
+		{A1B2C3D4-4444-4A44-9004-100000000004} = {9A1C2B10-1E4A-4B21-8A01-100000000001}
+		{A1B2C3D4-5555-4A55-9005-100000000005} = {9A1C2B10-1E4A-4B21-8A01-100000000001}
+		{A1B2C3D4-6666-4A66-9006-100000000006} = {9A1C2B10-1E4A-4B21-8A01-100000000002}
+	EndGlobalSection
+EndGlobal

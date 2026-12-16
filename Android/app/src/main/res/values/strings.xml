@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Branding -->
+    <string name="app_name">PhoneKey</string>
+    <string name="app_tagline">Your Phone. Your Key.</string>
+    <string name="phase_badge">PHASE 01 • BIOMETRIC</string>
+    <string name="security_footer_note">Hardware-backed Android BiometricPrompt • Zero biometric data stored</string>
+
+    <!-- Main Screen Actions -->
+    <string name="btn_authenticate">Authenticate with Fingerprint</string>
+    <string name="btn_authenticate_again">Authenticate Again</string>
+    <string name="btn_retry_fingerprint">Retry Fingerprint</string>
+    <string name="btn_authenticating">Waiting for Fingerprint…</string>
+    <string name="btn_open_biometric_settings">Enroll Fingerprint in Settings</string>
+    <string name="cd_refresh_status">Refresh biometric hardware status</string>
+    <string name="cd_phonekey_logo">PhoneKey security emblem</string>
+    <string name="cd_fingerprint_indicator">Biometric fingerprint authentication status indicator</string>
+
+    <!-- Section Labels -->
+    <string name="section_fingerprint_title">Biometric Verification</string>
+    <string name="section_result_label">AUTHENTICATION STATUS</string>
+    <string name="section_device_info_title">Device &amp; Security Telemetry</string>
+    <string name="label_device_model">Device</string>
+    <string name="label_android_version">Android OS</string>
+    <string name="label_security_patch">Security Patch</string>
+    <string name="label_biometric_class">Biometric Class</string>
+    <string name="label_phase2_readiness">Keystore Pipeline</string>
+    <string name="value_phase2_ready">Phase 02 CryptoObject Ready</string>
+    <string name="value_biometric_strong">Class 3 (BIOMETRIC_STRONG)</string>
+    <string name="value_biometric_unavailable">Strong Biometric Unavailable</string>
+    <string name="value_not_available">Unavailable</string>
+
+    <!-- Availability Banner -->
+    <string name="availability_checking">Checking strong biometric hardware…</string>
+    <string name="availability_ready">Strong Biometric Ready</string>
+    <string name="availability_no_hardware">No Strong Biometric Hardware</string>
+    <string name="availability_none_enrolled">No Fingerprints Enrolled</string>
+    <string name="availability_hw_unavailable">Biometric Hardware Unavailable</string>
+    <string name="availability_security_update">Security Update Required</string>
+
+    <!-- Native BiometricPrompt Dialog -->
+    <string name="prompt_title">PhoneKey Authentication</string>
+    <string name="prompt_subtitle">Verify your identity with your fingerprint</string>
+    <string name="prompt_description">Touch the fingerprint sensor to confirm your identity using Android strong biometric hardware.</string>
+    <string name="prompt_negative_cancel">Cancel</string>
+
+    <!-- All 10 Application State Titles -->
+    <string name="state_title_initializing">Initializing</string>
+    <string name="state_title_biometric_available">Biometric Available</string>
+    <string name="state_title_auth_required">Fingerprint Authentication Required</string>
+    <string name="state_title_auth_successful">Authentication Successful</string>
+    <string name="state_title_not_recognized">Fingerprint Not Recognized</string>
+    <string name="state_title_cancelled">Authentication Cancelled</string>
+    <string name="state_title_no_hardware">No Biometric Hardware</string>
+    <string name="state_title_no_enrolled">No Enrolled Fingerprints</string>
+    <string name="state_title_hw_unavailable">Biometric Hardware Unavailable</string>
+    <string name="state_title_auth_error">Authentication Error</string>
+
+    <!-- State Detailed Messages -->
+    <string name="state_msg_initializing">Inspecting device capabilities and Class 3 strong biometric hardware availability.</string>
+    <string name="state_msg_biometric_available">Strong biometric hardware is ready and fingerprints are enrolled. Tap below to authenticate.</string>
+    <string name="state_msg_auth_required">Place your registered finger on the fingerprint sensor to verify your identity.</string>
+    <string name="state_msg_auth_successful">Identity verified via strong biometric hardware. Ready for secure Phase 02 cryptographic signing.</string>
+    <string name="state_msg_not_recognized">The fingerprint did not match any enrolled profile. Adjust your finger position and try again.</string>
+    <string name="state_msg_not_recognized_count">Fingerprint did not match (attempt %1$d). Please try again with a registered finger.</string>
+    <string name="state_msg_cancelled">Biometric authentication was cancelled before completion. Tap below whenever you are ready to retry.</string>
+    <string name="state_msg_no_hardware">This device does not support Class 3 strong biometric hardware required by PhoneKey.</string>
+    <string name="state_msg_no_enrolled">Strong biometric hardware is present, but no fingerprints are enrolled. Add a fingerprint in Android Settings to continue.</string>
+    <string name="state_msg_hw_unavailable">The biometric sensor is temporarily unavailable or busy. Wait a moment and tap refresh to check again.</string>
+    <string name="state_msg_security_update">A system security update is required before strong biometric hardware can be used safely.</string>
+    <string name="state_msg_error_lockout">Too many failed attempts. The fingerprint sensor is temporarily locked—wait 30 seconds and try again.</string>
+    <string name="state_msg_error_lockout_permanent">Biometric sensor permanently locked due to repeated failures. Unlock your device with your PIN/pattern/password first.</string>
+    <string name="state_msg_error_timeout">Authentication timed out before a fingerprint was detected. Tap below to try again.</string>
+    <string name="state_msg_error_unable_to_process">The sensor could not read your fingerprint cleanly. Wipe the sensor and try again.</string>
+    <string name="state_msg_error_generic">Biometric authentication failed: %1$s</string>
+    <string name="state_msg_error_unknown">An unexpected biometric authentication error occurred (code %1$d).</string>
+
+    <!-- Metadata / Formatting -->
+    <string name="meta_verified_at">Verified at %1$s</string>
+    <string name="meta_failed_attempts">Failed attempts: %1$d</string>
+    <string name="meta_ready_for_auth">Awaiting user verification</string>
+    <string name="meta_error_code">Error code: %1$d</string>
+    <string name="version_format">PhoneKey v%1$s (Build %2$d)</string>
+    <string name="settings_open_failed">Unable to open Android Security Settings on this device.</string>
+</resources>

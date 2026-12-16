@@ -1,0 +1,106 @@
+namespace PhoneKey.Core.Models;
+
+/// <summary>
+/// Non-sensitive audit record displayed in the Activity History page.
+/// Never stores private keys, biometric data, Windows passwords, PINs, or raw secret material.
+/// </summary>
+public sealed record ActivityLogEntry
+{
+    public required string EntryId { get; init; }
+    public required DateTimeOffset TimestampUtc { get; init; }
+    public required ActivityCategory Category { get; init; }
+    public required ActivityOutcome Outcome { get; init; }
+    public string? DeviceName { get; init; }
+    public required string EventName { get; init; }
+    public required string Description { get; init; }
+}
+
+/// <summary>
+/// Persistent non-sensitive user preferences for the PhoneKey Windows application.
+/// </summary>
+public sealed class AppSettings
+{
+    // General
+    public bool LaunchOnWindowsSignIn { get; set; } = false;
+    public bool MinimizeToSystemTray { get; set; } = true;
+    public bool EnableNotifications { get; set; } = true;
+    public string ThemePreference { get; set; } = "CyberDark";
+
+    // Bluetooth
+    public int ScanDurationSeconds { get; set; } = 15;
+    public bool AutomaticDiscoveryEnabled { get; set; } = false;
+    public int ConnectionTimeoutSeconds { get; set; } = 15;
+    public bool AutoReconnectEnabled { get; set; } = false;
+    public int ProximityRssiThresholdDbm { get; set; } = -68;
+    public int ProximitySampleWindow { get; set; } = 5;
+    public int ReconnectCooldownSeconds { get; set; } = 20;
+
+    // Authentication (clamped to safe bounds)
+    public int ChallengeTimeoutSeconds { get; set; } = 60;
+    public int AuthRequestCooldownSeconds { get; set; } = 10;
+    public string? SelectedRegisteredDeviceId { get; set; }
+
+    // Future Windows integration settings (strictly disabled until implemented & audited)
+    public bool EnableProximityUnlock { get; set; } = false;
+    public bool EnableWindowsSignInIntegration { get; set; } = false;
+    public bool EnableAutoLockOnDeparture { get; set; } = false;
+
+    // Developer settings (disabled by default in production builds)
+    public bool EnableDevelopmentSimulator { get; set; } = false;
+
+    // Bounded history retention
+    public int MaxActivityHistoryEntries { get; set; } = 500;
+
+    /// <summary>
+    /// Enforces safe security boundaries across all configurable values.
+    /// </summary>
+    public void Normalize()
+    {
+        ScanDurationSeconds = Math.Clamp(ScanDurationSeconds, 5, 60);
+        ConnectionTimeoutSeconds = Math.Clamp(ConnectionTimeoutSeconds, 5, 60);
+        ChallengeTimeoutSeconds = Math.Clamp(ChallengeTimeoutSeconds, 15, 120);
+        AuthRequestCooldownSeconds = Math.Clamp(AuthRequestCooldownSeconds, 2, 120);
+        ProximityRssiThresholdDbm = Math.Clamp(ProximityRssiThresholdDbm, -95, -35);
+        ProximitySampleWindow = Math.Clamp(ProximitySampleWindow, 3, 15);
+        ReconnectCooldownSeconds = Math.Clamp(ReconnectCooldownSeconds, 5, 300);
+        MaxActivityHistoryEntries = Math.Clamp(MaxActivityHistoryEntries, 50, 2000);
+
+        // Future Windows unlock integration MUST remain disabled in this phase.
+        EnableProximityUnlock = false;
+        EnableWindowsSignInIntegration = false;
+        EnableAutoLockOnDeparture = false;
+    }
+}
+
+/// <summary>
+/// Result of verifying a cryptographic authentication response.
+/// </summary>
+public sealed record VerificationOutcome
+{
+    public const string VerifiedUnlockPendingMessage =
+        "AUTHORIZATION VERIFIED — WINDOWS UNLOCK NOT IMPLEMENTED";
+
+    public const string SimulatedVerifiedMessage =
+        "DEVELOPMENT SIMULATION — AUTHORIZATION VERIFIED (NOT REAL PHONE AUTHENTICATION — WINDOWS UNLOCK NOT IMPLEMENTED)";
+
+    public required VerificationStatus Status { get; init; }
+    public bool IsAuthorized => Status == VerificationStatus.Verified;
+    public required string Message { get; init; }
+    public string? ChallengeId { get; init; }
+    public string? SmartphoneDeviceId { get; init; }
+    public DateTimeOffset EvaluatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+    public bool IsSimulationOnly { get; init; }
+}
+
+/// <summary>
+/// Detailed result of a single development simulator test scenario.
+/// </summary>
+public sealed record SimulationScenarioResult
+{
+    public required string ScenarioName { get; init; }
+    public required string ExpectedBehavior { get; init; }
+    public required VerificationStatus ActualStatus { get; init; }
+    public required bool PassedExpectation { get; init; }
+    public required string Summary { get; init; }
+    public DateTimeOffset ExecutedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+}

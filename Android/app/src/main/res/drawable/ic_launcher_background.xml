@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Deep dark navy cyber background -->
+    <path
+        android:fillColor="@color/ic_launcher_bg"
+        android:pathData="M0,0 H108 V108 H0 Z" />
+    <!-- Subtle geometric security rings -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,14 A40,40 0 1,0 54,94 A40,40 0 1,0 54,14 Z"
+        android:strokeWidth="1"
+        android:strokeColor="#1E355B" />
+    <path
+        android:fillColor="#1A2979FF"
+        android:pathData="M54,24 A30,30 0 1,0 54,84 A30,30 0 1,0 54,24 Z" />
+</vector>

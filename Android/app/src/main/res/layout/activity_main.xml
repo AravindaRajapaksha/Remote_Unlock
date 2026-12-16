@@ -1,0 +1,587 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/rootContainer"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/bg_main_gradient"
+    tools:context=".MainActivity">
+
+    <androidx.core.widget.NestedScrollView
+        android:id="@+id/scrollContainer"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:clipToPadding="false"
+        android:fillViewport="true"
+        android:overScrollMode="ifContentScrolls"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <androidx.constraintlayout.widget.ConstraintLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <LinearLayout
+                android:id="@+id/contentContainer"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingHorizontal="@dimen/screen_padding_horizontal"
+                android:paddingVertical="@dimen/screen_padding_vertical"
+                app:layout_constraintBottom_toBottomOf="parent"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toTopOf="parent"
+                app:layout_constraintWidth_max="560dp">
+
+            <!-- 1. PhoneKey Branding & Header -->
+            <androidx.constraintlayout.widget.ConstraintLayout
+                android:id="@+id/headerContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingTop="4dp">
+
+                <FrameLayout
+                    android:id="@+id/brandEmblemContainer"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:background="@drawable/bg_brand_badge"
+                    app:layout_constraintBottom_toBottomOf="@id/tvTagline"
+                    app:layout_constraintStart_toStartOf="parent"
+                    app:layout_constraintTop_toTopOf="@id/tvBrandName">
+
+                    <ImageView
+                        android:id="@+id/ivBrandEmblem"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
+                        android:layout_gravity="center"
+                        android:contentDescription="@string/cd_phonekey_logo"
+                        app:srcCompat="@drawable/ic_phonekey_emblem" />
+                </FrameLayout>
+
+                <TextView
+                    android:id="@+id/tvBrandName"
+                    style="@style/PhoneKey.Text.Display"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="14dp"
+                    android:layout_marginEnd="12dp"
+                    android:text="@string/app_name"
+                    android:textSize="24sp"
+                    app:layout_constraintEnd_toStartOf="@id/btnRefreshStatus"
+                    app:layout_constraintStart_toEndOf="@id/brandEmblemContainer"
+                    app:layout_constraintTop_toTopOf="parent" />
+
+                <TextView
+                    android:id="@+id/tvTagline"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="14dp"
+                    android:layout_marginTop="2dp"
+                    android:layout_marginEnd="12dp"
+                    android:letterSpacing="0.03"
+                    android:text="@string/app_tagline"
+                    android:textColor="@color/cyber_cyan_soft"
+                    android:textSize="13sp"
+                    app:layout_constraintEnd_toStartOf="@id/btnRefreshStatus"
+                    app:layout_constraintStart_toEndOf="@id/brandEmblemContainer"
+                    app:layout_constraintTop_toBottomOf="@id/tvBrandName" />
+
+                <ImageButton
+                    android:id="@+id/btnRefreshStatus"
+                    android:layout_width="42dp"
+                    android:layout_height="42dp"
+                    android:background="@drawable/bg_icon_button"
+                    android:contentDescription="@string/cd_refresh_status"
+                    android:padding="10dp"
+                    android:scaleType="centerInside"
+                    app:layout_constraintBottom_toBottomOf="@id/tvTagline"
+                    app:layout_constraintEnd_toEndOf="parent"
+                    app:layout_constraintTop_toTopOf="@id/tvBrandName"
+                    app:srcCompat="@drawable/ic_refresh"
+                    app:tint="@color/text_secondary" />
+
+                <TextView
+                    android:id="@+id/tvPhaseBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="@drawable/bg_phase_pill"
+                    android:letterSpacing="0.12"
+                    android:paddingHorizontal="12dp"
+                    android:paddingVertical="5dp"
+                    android:text="@string/phase_badge"
+                    android:textColor="@color/cyber_cyan"
+                    android:textSize="11sp"
+                    android:textStyle="bold"
+                    app:layout_constraintStart_toStartOf="parent"
+                    app:layout_constraintTop_toBottomOf="@id/brandEmblemContainer" />
+            </androidx.constraintlayout.widget.ConstraintLayout>
+
+            <!-- 2. Biometric Availability Status Bar -->
+            <LinearLayout
+                android:id="@+id/layoutAvailabilityBanner"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_spacing"
+                android:background="@drawable/bg_status_pill"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="16dp"
+                android:paddingVertical="11dp">
+
+                <View
+                    android:id="@+id/viewAvailabilityDot"
+                    android:layout_width="10dp"
+                    android:layout_height="10dp"
+                    android:background="@drawable/bg_status_dot" />
+
+                <TextView
+                    android:id="@+id/tvAvailabilityStatus"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="10dp"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="2"
+                    android:text="@string/availability_checking"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- 3. Hero Fingerprint Authentication Section -->
+            <LinearLayout
+                android:id="@+id/cardFingerprintHero"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_spacing"
+                android:background="@drawable/bg_card_hero"
+                android:gravity="center_horizontal"
+                android:orientation="vertical"
+                android:padding="@dimen/card_padding">
+
+                <TextView
+                    android:id="@+id/tvFingerprintSectionTitle"
+                    style="@style/PhoneKey.Text.SectionLabel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/section_fingerprint_title"
+                    android:textAllCaps="true" />
+
+                <!-- Animated Biometric Orb Stage -->
+                <FrameLayout
+                    android:id="@+id/orbStageContainer"
+                    android:layout_width="@dimen/orb_stage_size"
+                    android:layout_height="@dimen/orb_stage_size"
+                    android:layout_marginTop="16dp"
+                    android:clipChildren="false"
+                    android:clipToPadding="false">
+
+                    <View
+                        android:id="@+id/viewOrbRingOuter"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:layout_gravity="center"
+                        android:alpha="0.45"
+                        android:background="@drawable/bg_orb_ring_outer" />
+
+                    <View
+                        android:id="@+id/viewOrbRingInner"
+                        android:layout_width="124dp"
+                        android:layout_height="124dp"
+                        android:layout_gravity="center"
+                        android:alpha="0.7"
+                        android:background="@drawable/bg_orb_ring_inner" />
+
+                    <FrameLayout
+                        android:id="@+id/viewOrbCore"
+                        android:layout_width="@dimen/orb_core_size"
+                        android:layout_height="@dimen/orb_core_size"
+                        android:layout_gravity="center"
+                        android:background="@drawable/bg_orb_core"
+                        android:elevation="6dp">
+
+                        <ImageView
+                            android:id="@+id/ivFingerprintIcon"
+                            android:layout_width="@dimen/fingerprint_icon_size"
+                            android:layout_height="@dimen/fingerprint_icon_size"
+                            android:layout_gravity="center"
+                            android:contentDescription="@string/cd_fingerprint_indicator"
+                            app:srcCompat="@drawable/ic_fingerprint_cyber"
+                            app:tint="@color/cyber_cyan" />
+                    </FrameLayout>
+                </FrameLayout>
+
+                <TextView
+                    android:id="@+id/tvAuthHeadline"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:gravity="center"
+                    android:text="@string/state_title_initializing"
+                    android:textColor="@color/text_primary"
+                    android:textSize="20sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvAuthGuidance"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:gravity="center"
+                    android:lineSpacingExtra="3dp"
+                    android:text="@string/state_msg_initializing"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13.5sp" />
+
+                <!-- Primary Action Button -->
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btnAuthenticate"
+                    android:layout_width="match_parent"
+                    android:layout_height="54dp"
+                    android:layout_marginTop="20dp"
+                    android:background="@drawable/bg_button_primary"
+                    android:elevation="4dp"
+                    android:enabled="false"
+                    android:letterSpacing="0.02"
+                    android:paddingHorizontal="20dp"
+                    android:stateListAnimator="@null"
+                    android:text="@string/btn_authenticate"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <!-- Secondary Contextual Action (Visible when NO_ENROLLED_FINGERPRINTS) -->
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btnEnrollSettings"
+                    android:layout_width="match_parent"
+                    android:layout_height="48dp"
+                    android:layout_marginTop="10dp"
+                    android:background="@drawable/bg_button_secondary"
+                    android:drawableStart="@drawable/ic_settings"
+                    android:drawablePadding="10dp"
+                    android:gravity="center"
+                    android:paddingHorizontal="18dp"
+                    android:stateListAnimator="@null"
+                    android:text="@string/btn_open_biometric_settings"
+                    android:textAllCaps="false"
+                    android:textColor="@color/cyber_cyan"
+                    android:textSize="14sp"
+                    android:textStyle="bold"
+                    android:visibility="gone"
+                    tools:visibility="visible" />
+            </LinearLayout>
+
+            <!-- 4. Authentication Result Indicator Card -->
+            <LinearLayout
+                android:id="@+id/cardAuthResult"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_spacing"
+                android:background="@drawable/bg_card_surface"
+                android:orientation="vertical"
+                android:padding="@dimen/card_padding">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/tvResultSectionLabel"
+                        style="@style/PhoneKey.Text.SectionLabel"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/section_result_label" />
+
+                    <LinearLayout
+                        android:id="@+id/layoutResultBadge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_status_pill"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="5dp">
+
+                        <ImageView
+                            android:id="@+id/ivResultBadgeIcon"
+                            android:layout_width="14dp"
+                            android:layout_height="14dp"
+                            android:importantForAccessibility="no"
+                            app:srcCompat="@drawable/ic_fingerprint_cyber"
+                            app:tint="@color/state_initializing" />
+
+                        <TextView
+                            android:id="@+id/tvResultBadge"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:letterSpacing="0.06"
+                            android:text="@string/state_title_initializing"
+                            android:textAllCaps="true"
+                            android:textColor="@color/state_initializing"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/layoutResultDetailBox"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="@drawable/bg_card_inset"
+                    android:orientation="vertical"
+                    android:padding="14dp">
+
+                    <TextView
+                        android:id="@+id/tvResultTitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/state_title_initializing"
+                        android:textColor="@color/text_primary"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tvResultDescription"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:lineSpacingExtra="2dp"
+                        android:text="@string/state_msg_initializing"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="13sp" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginTop="12dp"
+                        android:layout_marginBottom="10dp"
+                        android:background="@color/divider_subtle" />
+
+                    <TextView
+                        android:id="@+id/tvResultMeta"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:text="@string/meta_ready_for_auth"
+                        android:textColor="@color/text_muted"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- 5. Device & Security Telemetry Card -->
+            <LinearLayout
+                android:id="@+id/cardDeviceInfo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_spacing"
+                android:background="@drawable/bg_card_surface"
+                android:orientation="vertical"
+                android:padding="@dimen/card_padding">
+
+                <TextView
+                    android:id="@+id/tvDeviceSectionTitle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:drawablePadding="8dp"
+                    android:gravity="center_vertical"
+                    android:text="@string/section_device_info_title"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14.5sp"
+                    android:textStyle="bold"
+                    app:drawableStartCompat="@drawable/ic_shield_lock" />
+
+                <!-- Row: Device Model -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        style="@style/PhoneKey.Text.TelemetryLabel"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="0.42"
+                        android:text="@string/label_device_model" />
+
+                    <TextView
+                        android:id="@+id/tvDeviceModelValue"
+                        style="@style/PhoneKey.Text.TelemetryValue"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="0.58"
+                        android:gravity="end"
+                        tools:text="Samsung SM-G990E" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="10dp"
+                    android:background="@color/divider_subtle" />
+
+                <!-- Row: Android OS -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        style="@style/PhoneKey.Text.TelemetryLabel"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="0.42"
+                        android:text="@string/label_android_version" />
+
+                    <TextView
+                        android:id="@+id/tvAndroidVersionValue"
+                        style="@style/PhoneKey.Text.TelemetryValue"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="0.58"
+                        android:gravity="end"
+                        tools:text="Android 14 (API 34)" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="10dp"
+                    android:background="@color/divider_subtle" />
+
+                <!-- Row: Security Patch -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        style="@style/PhoneKey.Text.TelemetryLabel"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="0.42"
+                        android:text="@string/label_security_patch" />
+
+                    <TextView
+                        android:id="@+id/tvSecurityPatchValue"
+                        style="@style/PhoneKey.Text.TelemetryValue"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="0.58"
+                        android:gravity="end"
+                        tools:text="2026-11-01" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="10dp"
+                    android:background="@color/divider_subtle" />
+
+                <!-- Row: Biometric Class -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        style="@style/PhoneKey.Text.TelemetryLabel"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="0.42"
+                        android:text="@string/label_biometric_class" />
+
+                    <TextView
+                        android:id="@+id/tvBiometricClassValue"
+                        style="@style/PhoneKey.Text.TelemetryValue"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="0.58"
+                        android:gravity="end"
+                        android:text="@string/value_biometric_strong"
+                        android:textColor="@color/cyber_cyan" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="10dp"
+                    android:background="@color/divider_subtle" />
+
+                <!-- Row: Phase 02 Keystore Readiness -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        style="@style/PhoneKey.Text.TelemetryLabel"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="0.42"
+                        android:text="@string/label_phase2_readiness" />
+
+                    <TextView
+                        android:id="@+id/tvKeystorePipelineValue"
+                        style="@style/PhoneKey.Text.TelemetryValue"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="0.58"
+                        android:gravity="end"
+                        android:text="@string/value_phase2_ready"
+                        android:textColor="@color/text_secondary" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- 6. Application Version & Security Footer -->
+            <LinearLayout
+                android:id="@+id/footerContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="20dp"
+                android:layout_marginBottom="8dp"
+                android:gravity="center_horizontal"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/tvAppVersion"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp"
+                    android:textStyle="bold"
+                    tools:text="PhoneKey v1.0.0 (Build 1)" />
+
+                <TextView
+                    android:id="@+id/tvSecurityFooter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:gravity="center"
+                    android:text="@string/security_footer_note"
+                    android:textColor="@color/text_muted"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            </LinearLayout>
+        </androidx.constraintlayout.widget.ConstraintLayout>
+    </androidx.core.widget.NestedScrollView>
+
+</androidx.constraintlayout.widget.ConstraintLayout>

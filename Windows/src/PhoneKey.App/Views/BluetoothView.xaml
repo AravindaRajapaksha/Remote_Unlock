@@ -1,0 +1,99 @@
+<UserControl x:Class="PhoneKey.App.Views.BluetoothView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="26,22,26,28">
+            <Grid Margin="0,0,0,16">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock Text="Bluetooth Low Energy Discovery" Style="{StaticResource PageTitleStyle}" />
+                    <TextBlock Text="Inspect Windows Bluetooth adapter capabilities and scan live nearby BLE advertisements." Style="{StaticResource PageSubtitleStyle}" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Content="Start Scan" Style="{StaticResource PrimaryButtonStyle}"
+                            Command="{Binding StartScanCommand}" Margin="0,0,10,0" />
+                    <Button Content="Stop Scan" Style="{StaticResource SecondaryButtonStyle}"
+                            Command="{Binding StopScanCommand}" Margin="0,0,10,0" />
+                    <Button Content="Refresh Devices" Style="{StaticResource SecondaryButtonStyle}"
+                            Command="{Binding RefreshCommand}" />
+                </StackPanel>
+            </Grid>
+
+            <!-- Capability KPI Strip -->
+            <UniformGrid Columns="4" Margin="0,0,0,14">
+                <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,10,0">
+                    <StackPanel>
+                        <TextBlock Text="BLUETOOTH HARDWARE" Style="{StaticResource SectionLabelStyle}" />
+                        <TextBlock Text="{Binding HardwareLabel}" FontSize="17" FontWeight="SemiBold"
+                                   Foreground="{StaticResource PrimaryTextBrush}" Margin="0,6,0,2" />
+                        <TextBlock Text="{Binding AdapterAddress}" Style="{StaticResource MonoValueStyle}" Foreground="{StaticResource SecondaryTextBrush}" />
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource CyberCardStyle}" Margin="5,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="RADIO STATE" Style="{StaticResource SectionLabelStyle}" />
+                        <TextBlock Text="{Binding RadioStateLabel}" FontSize="17" FontWeight="SemiBold"
+                                   Foreground="{StaticResource PrimaryTextBrush}" Margin="0,6,0,0" />
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource CyberCardStyle}" Margin="5,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="BLE SUPPORT" Style="{StaticResource SectionLabelStyle}" />
+                        <TextBlock Text="{Binding BleSupportLabel}" FontSize="17" FontWeight="SemiBold"
+                                   Foreground="{StaticResource PrimaryTextBrush}" Margin="0,6,0,0" />
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource CyberCardStyle}" Margin="10,0,0,0">
+                    <StackPanel>
+                        <TextBlock Text="SCANNER STATUS" Style="{StaticResource SectionLabelStyle}" />
+                        <TextBlock Text="{Binding ScanningStateLabel}" FontSize="17" FontWeight="SemiBold"
+                                   Foreground="{StaticResource PrimaryAccentBrush}" Margin="0,6,0,0" />
+                    </StackPanel>
+                </Border>
+            </UniformGrid>
+
+            <!-- Status & Protocol Contract Info -->
+            <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="{Binding ScanBannerMessage}" Foreground="{StaticResource PrimaryTextBrush}" FontWeight="SemiBold" FontSize="13" />
+                    <TextBlock Text="{Binding CapabilitySummary}" Foreground="{StaticResource SecondaryTextBrush}" FontSize="12" Margin="0,4,0,0" />
+                    <TextBlock Text="{Binding DiagnosticNote}" Foreground="{StaticResource WarningBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding ProtocolContractNote}" Foreground="{StaticResource MutedTextBrush}" FontSize="11.5" Margin="0,6,0,0" TextWrapping="Wrap" />
+                </StackPanel>
+            </Border>
+
+            <!-- Discovered BLE Devices Table -->
+            <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="Discovered BLE Devices (Live Advertisements)" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,12" />
+                    <DataGrid ItemsSource="{Binding DiscoveredDevices}"
+                              SelectedItem="{Binding SelectedDevice}"
+                              Style="{StaticResource CyberDataGridStyle}"
+                              MinHeight="210" MaxHeight="320">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Device Name" Binding="{Binding Name}" Width="1.4*" />
+                            <DataGridTextColumn Header="Bluetooth Identifier" Binding="{Binding DeviceIdentifier}" Width="1.1*" />
+                            <DataGridTextColumn Header="RSSI (dBm)" Binding="{Binding SignalStrengthDbm}" Width="0.7*" />
+                            <DataGridTextColumn Header="Connectable" Binding="{Binding IsConnectable}" Width="0.7*" />
+                            <DataGridTextColumn Header="PhoneKey Service" Binding="{Binding AdvertisesPhoneKeyService}" Width="0.9*" />
+                            <DataGridTextColumn Header="Last Seen" Binding="{Binding LastSeenUtc, Converter={StaticResource UtcToLocal}}" Width="1.1*" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </StackPanel>
+            </Border>
+
+            <!-- Selected Device Details -->
+            <Border Style="{StaticResource CyberCardStyle}">
+                <StackPanel>
+                    <TextBlock Text="Selected Device Details" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,10" />
+                    <Border Style="{StaticResource CyberInsetBoxStyle}">
+                        <TextBlock Text="{Binding SelectedDeviceDetails}" Style="{StaticResource MonoValueStyle}" />
+                    </Border>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

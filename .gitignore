@@ -1,0 +1,33 @@
+# Root .gitignore for PhoneKey (Remote Unlock)
+
+# OS & Editor artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vs/
+.idea/
+*.swp
+*.swo
+
+# Machine-specific & build outputs (defense-in-depth across Android & Windows)
+**/local.properties
+**/.gradle/
+Android/build/
+Android/app/build/
+**/bin/
+**/obj/
+Windows/publish/
+Windows/TestResults/
+
+# Security-sensitive local files (never commit keys, DPAPI files, or credentials)
+*.dpapi
+*.key
+*.pem
+*.pfx
+*.p12
+*.jks
+*.keystore
+*.secret
+trusted-devices.json
+activity-history.json
+diagnostics-*.json
