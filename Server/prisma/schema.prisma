@@ -3,7 +3,7 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
+  provider = "sqlite"
   url      = env("DATABASE_URL")
 }
 
@@ -55,11 +55,11 @@ enum SecurityEventOutcome {
 }
 
 model Owner {
-  id           String        @id @default(uuid())
-  ownerKey     String        @unique @db.VarChar(128)
-  displayName  String        @db.VarChar(128)
-  createdAt    DateTime      @default(now())
-  updatedAt    DateTime      @updatedAt
+  id          String   @id @default(uuid())
+  ownerKey    String   @unique
+  displayName String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 
   devices         Device[]
   deviceLinks     DeviceLink[]
@@ -70,30 +70,30 @@ model Owner {
 }
 
 model Device {
-  id                   String      @id @default(uuid())
-  deviceId             String      @unique @db.VarChar(128)
+  id                   String     @id @default(uuid())
+  deviceId             String     @unique
   ownerId              String
-  displayName          String      @db.VarChar(128)
+  displayName          String
   deviceType           DeviceType
-  publicKeyAlgorithm   String      @default("EC-P256") @db.VarChar(32)
-  publicKeyFormat      String      @default("X.509-SPKI-DER") @db.VarChar(32)
-  publicKeySpkiBase64  String      @db.VarChar(512)
-  publicKeyFingerprint String      @db.VarChar(128)
-  isEnabled            Boolean     @default(true)
+  publicKeyAlgorithm   String     @default("EC-P256")
+  publicKeyFormat      String     @default("X.509-SPKI-DER")
+  publicKeySpkiBase64  String
+  publicKeyFingerprint String
+  isEnabled            Boolean    @default(true)
   revokedAt            DateTime?
-  revocationReason     String?     @db.VarChar(256)
+  revocationReason     String?
   lastSeenAt           DateTime?
-  createdAt            DateTime    @default(now())
-  updatedAt            DateTime    @updatedAt
+  createdAt            DateTime   @default(now())
+  updatedAt            DateTime   @updatedAt
 
-  owner                   Owner                  @relation(fields: [ownerId], references: [id], onDelete: Cascade)
-  sessions                DeviceSession[]
-  loginChallenges         SessionAuthChallenge[]
-  windowsLinks            DeviceLink[]           @relation("WindowsDeviceLinks")
-  androidLinks            DeviceLink[]           @relation("AndroidDeviceLinks")
-  windowsPairingSessions  PairingSession[]       @relation("WindowsPairingSessions")
-  windowsAuthSessions     AuthSession[]          @relation("WindowsAuthSessions")
-  androidAuthSessions     AuthSession[]          @relation("AndroidAuthSessions")
+  owner                  Owner                  @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  sessions               DeviceSession[]
+  loginChallenges        SessionAuthChallenge[]
+  windowsLinks           DeviceLink[]           @relation("WindowsDeviceLinks")
+  androidLinks           DeviceLink[]           @relation("AndroidDeviceLinks")
+  windowsPairingSessions PairingSession[]       @relation("WindowsPairingSessions")
+  windowsAuthSessions    AuthSession[]          @relation("WindowsAuthSessions")
+  androidAuthSessions    AuthSession[]          @relation("AndroidAuthSessions")
 
   @@unique([ownerId, publicKeyFingerprint])
   @@index([ownerId, deviceType])
@@ -105,8 +105,8 @@ model DeviceLink {
   ownerId            String
   windowsDeviceId    String
   androidDeviceId    String
-  windowsPublicKeyFp String    @db.VarChar(128)
-  androidPublicKeyFp String    @db.VarChar(128)
+  windowsPublicKeyFp String
+  androidPublicKeyFp String
   isActive           Boolean   @default(true)
   pairedAt           DateTime  @default(now())
   revokedAt          DateTime?
@@ -122,15 +122,15 @@ model DeviceLink {
 
 model PairingSession {
   id                       String        @id @default(uuid())
-  pairingId                String        @unique @db.VarChar(128)
+  pairingId                String        @unique
   ownerId                  String
   windowsDeviceId          String
-  secretHash               String        @db.VarChar(128)
+  secretHash               String
   status                   PairingStatus @default(PENDING)
   failedAttempts           Int           @default(0)
-  pendingAndroidDeviceId   String?       @db.VarChar(128)
-  pendingAndroidPubKeySpki String?       @db.VarChar(512)
-  pendingAndroidPubKeyFp   String?       @db.VarChar(128)
+  pendingAndroidDeviceId   String?
+  pendingAndroidPubKeySpki String?
+  pendingAndroidPubKeyFp   String?
   expiresAt                DateTime
   consumedAt               DateTime?
   createdAt                DateTime      @default(now())
@@ -146,8 +146,8 @@ model PairingSession {
 model DeviceSession {
   id              String    @id @default(uuid())
   deviceId        String
-  tokenHash       String    @unique @db.VarChar(128)
-  refreshFamilyId String    @db.VarChar(64)
+  tokenHash       String    @unique
+  refreshFamilyId String
   expiresAt       DateTime
   revokedAt       DateTime?
   lastUsedAt      DateTime?
@@ -161,9 +161,9 @@ model DeviceSession {
 
 model SessionAuthChallenge {
   id          String    @id @default(uuid())
-  nonceId     String    @unique @db.VarChar(128)
+  nonceId     String    @unique
   deviceId    String
-  nonceBase64 String    @db.VarChar(128)
+  nonceBase64 String
   expiresAt   DateTime
   consumedAt  DateTime?
   createdAt   DateTime  @default(now())
@@ -176,7 +176,7 @@ model SessionAuthChallenge {
 
 model AuthSession {
   id                  String            @id @default(uuid())
-  authSessionId       String            @unique @db.VarChar(128)
+  authSessionId       String            @unique
   ownerId             String
   deviceLinkId        String
   windowsDeviceId     String
@@ -184,11 +184,11 @@ model AuthSession {
   protocolVersion     Int               @default(1)
   purpose             AuthPurpose
   status              AuthSessionStatus @default(REQUESTED)
-  challengeId         String?           @unique @db.VarChar(128)
-  challengeHash       String?           @db.VarChar(128)
+  challengeId         String?           @unique
+  challengeHash       String?
   responseReceivedAt  DateTime?
-  verificationOutcome String?           @db.VarChar(64)
-  verificationMessage String?           @db.VarChar(512)
+  verificationOutcome String?
+  verificationMessage String?
   expiresAt           DateTime
   completedAt         DateTime?
   createdAt           DateTime          @default(now())
@@ -206,13 +206,13 @@ model AuthSession {
 
 model SecurityEvent {
   id           String                @id @default(uuid())
-  ownerId      String?               @db.VarChar(64)
-  deviceId     String?               @db.VarChar(128)
+  ownerId      String?
+  deviceId     String?
   category     SecurityEventCategory
   outcome      SecurityEventOutcome
-  eventName    String                @db.VarChar(128)
-  description  String                @db.VarChar(512)
-  metadataJson String?               @db.Text
+  eventName    String
+  description  String
+  metadataJson String?
   createdAt    DateTime              @default(now())
 
   @@index([ownerId, createdAt])

@@ -3,7 +3,7 @@
 > **Your Phone. Your Key.**  
 > Developed by **Nuranova Solutions**
 
-The PhoneKey Internet Backend Server enables registered **Android smartphones** (e.g., Samsung Galaxy S21 FE) and **Windows 11 computers** (e.g., Lenovo V14) to authenticate securely across completely separate networks (mobile data, public Wi-Fi, home Ethernet, different geographic locations) using outbound HTTPS REST APIs and authenticated WebSockets — requiring **no Bluetooth, no shared Wi-Fi, no router port forwarding, and no public client IPs**.
+The PhoneKey Internet Backend Server enables registered **Android smartphones** (e.g., Samsung Galaxy S21 FE) and **Windows 11 computers** (e.g., Lenovo V14) to authenticate securely across completely separate networks (mobile data, public Wi-Fi, home Ethernet, different geographic locations) using outbound HTTPS REST APIs and authenticated WebSockets — requiring **no Bluetooth, no shared Wi-Fi, no Docker, no WSL, no BIOS virtualization, and no separate database server**.
 
 > **Architectural Security Principle:**  
 > This server is strictly a **zero-trust communication relay and device management service** — it is **NOT** a Windows authentication authority. The server **never** stores fingerprint data, Android private keys, or Windows passwords, **never** exposes a direct "unlock Windows" endpoint, and **cannot** forge a valid biometric-backed ECDSA P-256 signature. Windows always verifies every signed challenge independently against its locally pinned Android public key.
@@ -12,71 +12,63 @@ The PhoneKey Internet Backend Server enables registered **Android smartphones** 
 
 ## Technology Stack
 
-- **Runtime & Language:** Node.js (`>=20`, verified on `v24.20.0`), TypeScript (`strict` ESM)
+- **Runtime & Language:** Node.js (`>=20`), TypeScript (`strict` ESM)
 - **HTTP & Real-Time:** Express 5, `ws` WebSocket server, Helmet, CORS, `express-rate-limit`
-- **Database & ORM:** PostgreSQL 16 + Prisma ORM (`6.19.3`) with ACID transactions
-- **Validation & Logging:** Zod schema validation, Pino redacted structured logging
+- **Database & ORM:** **SQLite** (WAL mode + foreign keys + busy timeout) + **Prisma ORM (`6.12.0`)** with ACID transactions (optional PostgreSQL migration guidance for large multi-node cloud scale in `docs/SECURITY_AND_DEPLOYMENT.md`)
+- **Validation & Logging:** Zod 4 schema validation, Pino redacted structured logging
 - **Cryptography:** Node.js `node:crypto` — NIST P-256 (`prime256v1` / `secp256r1`), X.509 `SubjectPublicKeyInfo` (DER), RFC 3279 ASN.1 DER `SHA256withECDSA` (byte-for-byte compatible with Windows `PhoneKey.Core` and Android Keystore)
-- **Testing & Quality:** Vitest integration tests (against real PostgreSQL wire protocol), ESLint, Prettier
-- **Containers:** Multi-stage non-root `Dockerfile` + `docker-compose.yml`
+- **Testing & Quality:** Vitest 5 integration tests (isolated temporary SQLite databases), ESLint, Prettier
 
 ---
 
-## Quick Start Commands (Run Inside `Server/`)
+## Quick Start Commands — Zero Docker Required (Run Inside `Server/`)
 
-### 1. Install Dependencies & Generate Prisma Client
+### 1. Install Dependencies
 ```powershell
 npm install
-npx prisma generate
 ```
 
 ### 2. Configure Environment Variables
 ```powershell
 Copy-Item .env.example .env
 ```
-Edit `.env` to set `DATABASE_URL` (for Docker Postgres or local dev Postgres).
+Default `.env` uses `DATABASE_URL="file:./phonekey.db"` (creates a local SQLite database at `prisma/phonekey.db`). No database server installation is required.
 
-### 3. Start PostgreSQL Database
-**Option A — Docker Compose (recommended when Docker is installed):**
+### 3. Generate Prisma Client & Initialize SQLite Database
 ```powershell
-docker compose up -d postgres
-```
-**Option B — Built-in Local Development PostgreSQL (no Docker required):**
-```powershell
-npm run dev:db
-```
-*(Uses `DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres?schema=public`)*
-
-### 4. Apply Database Migrations
-```powershell
+npx prisma generate
 npx prisma migrate deploy
 ```
-*(For schema changes during development: `npx prisma migrate dev`)*
+*(Or use the shorthand script: `npm run db:init`)*
 
-### 5. Run the Development Server
+### 4. Start the Development Server
 ```powershell
 npm run dev
 ```
+Verify live health in your browser or PowerShell:
+```powershell
+Invoke-RestMethod http://127.0.0.1:8443/health
+```
 
-### 6. Build & Run Production Server
+### 5. Build & Run the Production Server
 ```powershell
 npm run build
 npm start
 ```
 
-### 7. Typecheck, Lint & Run Automated Tests
+### 6. Run Typecheck, Linter & Automated Tests
 ```powershell
 npm run typecheck
 npm run lint
 npm test
 ```
 
-### 8. Run Simulated Android <-> Server <-> Windows End-to-End Flow
-Run the full automated 18-check simulation suite (starts an isolated local PostgreSQL + server automatically, or set `$env:SERVER_URL="http://127.0.0.1:8443"` to target a running server):
+### 7. Run Simulated Android ↔ Server ↔ Windows End-to-End Flow
+Run the full automated 18-check simulation suite (uses an isolated temporary SQLite database automatically, or set `$env:SERVER_URL="http://127.0.0.1:8443"` to target a running server):
 ```powershell
 npm run sim:e2e
 ```
-Or run two interactive terminals against a running server:
+Or run two interactive terminals against your running server:
 ```powershell
 # Terminal 1 (Simulated Windows)
 npm run sim:windows -- --url http://127.0.0.1:8443 --owner owner_demo
@@ -92,4 +84,4 @@ npm run sim:android -- --url http://127.0.0.1:8443 --owner owner_demo --pairing-
 - [REST API, WebSocket & Cryptographic Protocol Specification](docs/API_AND_WEBSOCKET_SPEC.md)
 - [Android Future Internet Integration Guide](docs/ANDROID_INTEGRATION_GUIDE.md)
 - [Windows Future Internet Integration Guide](docs/WINDOWS_INTEGRATION_GUIDE.md)
-- [Security Threat Model & Production Deployment Guide](docs/SECURITY_AND_DEPLOYMENT.md)
+- [Security Threat Model, SQLite Limitations & Production Deployment Guide](docs/SECURITY_AND_DEPLOYMENT.md)

@@ -1,50 +1,26 @@
-services:
-  postgres:
-    image: postgres:16-alpine
-    container_name: phonekey-postgres
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-phonekey}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_local_dev_only}
-      POSTGRES_DB: ${POSTGRES_DB:-phonekey}
-    # Security: bind strictly to loopback on the host; never expose PostgreSQL to the public internet.
-    ports:
-      - "127.0.0.1:5432:5432"
-    volumes:
-      - phonekey_pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-phonekey} -d ${POSTGRES_DB:-phonekey}"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    networks:
-      - phonekey_internal
+# OPTIONAL Docker Compose file for Linux/cloud hosting.
+# Local Windows development does NOT require Docker, WSL, or virtualization —
+# run directly with Node.js + SQLite (`npm run dev`).
 
+services:
   server:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: phonekey-server
     restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       HOST: 0.0.0.0
       PORT: ${PORT:-8443}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-phonekey}:${POSTGRES_PASSWORD:-change_me_local_dev_only}@postgres:5432/${POSTGRES_DB:-phonekey}?schema=public
+      DATABASE_URL: ${DATABASE_URL:-file:/app/data/phonekey.db}
       TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
       LOG_LEVEL: ${LOG_LEVEL:-info}
-    # Bind to loopback behind a TLS-terminating reverse proxy (Caddy/nginx/Traefik) in production.
+    # Bind strictly to loopback behind a TLS reverse proxy (Caddy/nginx/Traefik)
     ports:
       - "127.0.0.1:${PORT:-8443}:8443"
-    networks:
-      - phonekey_internal
+    volumes:
+      - phonekey_sqlite_data:/app/data
 
 volumes:
-  phonekey_pgdata:
-
-networks:
-  phonekey_internal:
-    driver: bridge
+  phonekey_sqlite_data:

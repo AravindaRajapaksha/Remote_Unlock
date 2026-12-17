@@ -9,7 +9,7 @@ const safeIdSchema = z
   .regex(/^[a-zA-Z0-9._:-]+$/, 'Identifier contains invalid characters.');
 
 const displayNameSchema = z.string().trim().min(1).max(128);
-const isoDateSchema = z.string().datetime({ offset: true });
+const isoDateSchema = z.iso.datetime({ offset: true });
 const base64Schema = z
   .string()
   .trim()

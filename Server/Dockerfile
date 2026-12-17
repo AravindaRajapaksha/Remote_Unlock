@@ -1,3 +1,4 @@
+# Optional container build for PhoneKey Server (Docker is NOT required for local development).
 # Stage 1: Build TypeScript & generate Prisma Client
 FROM node:22-alpine AS builder
 WORKDIR /app
@@ -10,12 +11,14 @@ COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 RUN npx prisma generate && npm run build
 
-# Stage 2: Minimal non-root production runtime
+# Stage 2: Minimal non-root production runtime (SQLite volume-backed by default)
 FROM node:22-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
+ENV DATABASE_URL="file:/app/data/phonekey.db"
 
-RUN addgroup -S phonekey && adduser -S phonekey -G phonekey
+RUN addgroup -S phonekey && adduser -S phonekey -G phonekey \
+    && mkdir -p /app/data && chown -R phonekey:phonekey /app/data
 
 COPY package.json package-lock.json* ./
 COPY prisma ./prisma

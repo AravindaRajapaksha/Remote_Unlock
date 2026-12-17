@@ -7,10 +7,7 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   HOST: z.string().min(1).default('127.0.0.1'),
   PORT: z.coerce.number().int().min(0).max(65535).default(8443),
-  DATABASE_URL: z
-    .string()
-    .min(1)
-    .default('postgresql://phonekey:change_me_local_dev_only@127.0.0.1:5432/phonekey?schema=public'),
+  DATABASE_URL: z.string().min(1).default('file:./phonekey.db'),
   CORS_ALLOWED_ORIGINS: z.string().default(''),
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(5).default(0),
 

@@ -48,6 +48,7 @@ export function createApiControllers(deps: ApiControllerDeps) {
           version: '1.0.0',
           protocolVersion: PROTOCOL_CONSTANTS.CURRENT_PROTOCOL_VERSION,
           database: 'connected',
+          databaseProvider: 'sqlite',
           activeWebSocketConnections: deps.getWsConnectionCount(),
           windowsUnlockAuthority: false,
           timestampUtc: new Date().toISOString(),

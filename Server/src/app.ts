@@ -5,7 +5,7 @@ import express, { type Express } from 'express';
 import helmet from 'helmet';
 import type { Logger } from 'pino';
 import { AuthRelayService } from './authentication/authRelayService.js';
-import { createPrismaClient } from './config/database.js';
+import { configureSqlitePragmas, createPrismaClient } from './config/database.js';
 import { loadConfig, type AppConfig } from './config/env.js';
 import { createApiControllers } from './controllers/apiControllers.js';
 import { DeviceService } from './devices/deviceService.js';
@@ -154,6 +154,9 @@ export function createPhoneKeyServer(options?: {
 
   const start = async (): Promise<{ host: string; port: number }> => {
     await prisma.$connect();
+    if (config.DATABASE_URL.startsWith('file:')) {
+      await configureSqlitePragmas(prisma);
+    }
     cleanupService.start();
 
     await new Promise<void>((resolve, reject) => {

@@ -12,7 +12,17 @@ coverage/
 *.key
 *.crt
 
-# Local embedded dev database data
+# SQLite local databases & journals (never commit local database state)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+prisma/*.db
+prisma/*.db-*
+data/*.db
+data/*.db-*
+
+# Legacy dev postgres directory & logs
 .dev-pgdata/
 *.log
 npm-debug.log*

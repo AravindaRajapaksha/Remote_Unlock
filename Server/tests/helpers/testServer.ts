@@ -1,8 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
-import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
-import { PGlite } from '@electric-sql/pglite';
-import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
+import type { PrismaClient } from '@prisma/client';
 import { createPhoneKeyServer, type PhoneKeyServerInstance } from '../../src/app.js';
 
 export interface TestHarness {
@@ -12,37 +12,38 @@ export interface TestHarness {
   teardown: () => Promise<void>;
 }
 
-async function getFreeTcpPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 0;
-      srv.close(() => resolve(port));
-    });
-  });
+/**
+ * Applies the real Prisma SQLite migration SQL directly to a fresh temporary SQLite database
+ * so every integration test validates our exact production migration schema without Docker.
+ */
+export async function applySqliteMigrationSql(prisma: PrismaClient): Promise<void> {
+  const migrationPath = path.resolve(
+    process.cwd(),
+    'prisma/migrations/20261216000000_init/migration.sql',
+  );
+  const rawSql = fs.readFileSync(migrationPath, 'utf8');
+  const statements = rawSql
+    .split(';')
+    .map((s) =>
+      s
+        .split('\n')
+        .filter((line) => !line.trim().startsWith('--'))
+        .join('\n')
+        .trim(),
+    )
+    .filter((s) => s.length > 0);
+
+  for (const statement of statements) {
+    await prisma.$executeRawUnsafe(statement);
+  }
 }
 
 export async function createTestHarness(
   configOverrides: Partial<Record<string, string | number>> = {},
 ): Promise<TestHarness> {
-  const db = new PGlite();
-  await db.waitReady;
-
-  const migrationPath = path.resolve(
-    process.cwd(),
-    'prisma/migrations/20261216000000_init/migration.sql',
-  );
-  const migrationSql = fs.readFileSync(migrationPath, 'utf8');
-  await db.exec(migrationSql);
-
-  const pgPort = await getFreeTcpPort();
-  const pgServer = new PGLiteSocketServer({ db, host: '127.0.0.1', port: pgPort });
-  await pgServer.start();
-
-  const databaseUrl = `postgresql://postgres:postgres@127.0.0.1:${pgPort}/postgres?schema=public&sslmode=disable&connection_limit=1`;
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phonekey-sqlite-test-'));
+  const dbPath = path.join(tempDir, `test-${crypto.randomBytes(6).toString('hex')}.db`);
+  const databaseUrl = `file:${dbPath.replace(/\\/g, '/')}`;
 
   const server = createPhoneKeyServer({
     configOverrides: {
@@ -57,6 +58,9 @@ export async function createTestHarness(
     },
   });
 
+  await server.prisma.$connect();
+  await applySqliteMigrationSql(server.prisma);
+
   const bound = await server.start();
   const baseUrl = `http://${bound.host}:${bound.port}`;
   const wsUrl = `ws://${bound.host}:${bound.port}/ws`;
@@ -67,8 +71,11 @@ export async function createTestHarness(
     server,
     teardown: async () => {
       await server.stop();
-      await pgServer.stop();
-      await db.close();
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      } catch {
+        // Ignore Windows transient file-handle release race on temp cleanup
+      }
     },
   };
 }
