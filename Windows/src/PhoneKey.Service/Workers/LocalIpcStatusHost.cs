@@ -28,18 +28,21 @@ public sealed class LocalIpcStatusHost : BackgroundService
     private readonly IBluetoothScanner _scanner;
     private readonly ChallengeManager _challengeManager;
     private readonly ISystemInfoProvider _systemInfo;
+    private readonly IInternetConnectionManager _internetManager;
     private readonly DateTimeOffset _startedAtUtc = DateTimeOffset.UtcNow;
 
     public LocalIpcStatusHost(
         ILogger<LocalIpcStatusHost> logger,
         IBluetoothScanner scanner,
         ChallengeManager challengeManager,
-        ISystemInfoProvider systemInfo)
+        ISystemInfoProvider systemInfo,
+        IInternetConnectionManager internetManager)
     {
         _logger = logger;
         _scanner = scanner;
         _challengeManager = challengeManager;
         _systemInfo = systemInfo;
+        _internetManager = internetManager;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -72,13 +75,23 @@ public sealed class LocalIpcStatusHost : BackgroundService
                 {
                     var bt = await _scanner.GetCapabilityStatusAsync(stoppingToken);
                     var sys = _systemInfo.GetSystemInfo();
+                    var net = _internetManager.CurrentSnapshot;
                     string response = JsonSerializer.Serialize(new
                     {
                         ServiceRunning = true,
                         StartedAtUtc = _startedAtUtc,
                         ApplicationVersion = sys.ApplicationVersion,
+                        InternetState = net.State.ToString(),
+                        ServerBaseUrl = net.ServerBaseUrl,
+                        IsServerReachable = net.IsServerReachable,
+                        IsDeviceRegistered = net.IsDeviceRegistered,
+                        IsWebSocketAuthenticated = net.IsWebSocketAuthenticated,
+                        IsConnectionOwner = net.IsConnectionOwner,
+                        WindowsDeviceId = net.WindowsIdentity?.DeviceId,
+                        PairedSmartphoneCount = net.PairedSmartphoneIds.Count,
+                        OnlinePairedSmartphoneCount = net.OnlinePairedSmartphoneIds.Count,
                         BluetoothReady = bt.CanScanBle,
-                        BluetoothSummary = bt.StatusSummary,
+                        BluetoothSummary = bt.CanScanBle ? bt.StatusSummary : "Bluetooth unavailable — Internet connection supported.",
                         ActiveChallengeCount = _challengeManager.GetActiveChallenges().Count,
                         WindowsUnlockImplemented = false
                     });

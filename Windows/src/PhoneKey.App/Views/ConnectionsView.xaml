@@ -1,0 +1,243 @@
+<UserControl x:Class="PhoneKey.App.Views.ConnectionsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="26,22,26,28">
+
+            <!-- Page Header -->
+            <Grid Margin="0,0,0,16">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock Text="Connections" Style="{StaticResource PageTitleStyle}" />
+                    <TextBlock Text="Manage PhoneKey Internet backend connectivity (primary) and optional local Bluetooth discovery."
+                               Style="{StaticResource PageSubtitleStyle}" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Content="Test Server Connection" Style="{StaticResource SecondaryButtonStyle}"
+                            Command="{Binding TestServerCommand}" Margin="0,0,10,0" />
+                    <Button Content="Connect" Style="{StaticResource PrimaryButtonStyle}"
+                            Command="{Binding ConnectCommand}" Margin="0,0,10,0" />
+                    <Button Content="Disconnect" Style="{StaticResource DangerButtonStyle}"
+                            Command="{Binding DisconnectCommand}" />
+                </StackPanel>
+            </Grid>
+
+            <!-- PRIMARY SECTION: INTERNET BACKEND CONNECTION -->
+            <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,16">
+                <StackPanel>
+                    <Grid Margin="0,0,0,14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Data="{StaticResource IconGlobe}" Stroke="{StaticResource PrimaryAccentBrush}" StrokeThickness="1.8"
+                                  Stretch="Uniform" Width="19" Height="19" Margin="0,0,10,0" />
+                            <StackPanel>
+                                <TextBlock Text="Internet Connection (PhoneKey Relay Backend)" Style="{StaticResource CardTitleStyle}" />
+                                <TextBlock Text="{Binding ConnectionModeText}" Style="{StaticResource PageSubtitleStyle}" />
+                            </StackPanel>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button Content="Register Device" Style="{StaticResource SecondaryButtonStyle}"
+                                    Command="{Binding RegisterDeviceCommand}" Margin="0,0,8,0" />
+                            <Button Content="Rotate Session" Style="{StaticResource SecondaryButtonStyle}"
+                                    Command="{Binding RotateSessionCommand}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Server Address Input -->
+                    <Grid Margin="0,0,0,14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="155" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Server Address" Style="{StaticResource FieldLabelStyle}" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="1" Text="{Binding ServerBaseUrl, UpdateSourceTrigger=PropertyChanged}"
+                                 Style="{StaticResource CyberTextBoxStyle}" />
+                    </Grid>
+
+                    <!-- Live Internet Status KPI Grid -->
+                    <UniformGrid Columns="4" Margin="0,0,0,14">
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="0,0,8,0">
+                            <StackPanel>
+                                <TextBlock Text="SERVER AVAILABILITY" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding ServerAvailabilityText}" FontSize="14.5" FontWeight="SemiBold"
+                                           Foreground="{StaticResource PrimaryTextBrush}" Margin="0,5,0,0" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="4,0,4,0">
+                            <StackPanel>
+                                <TextBlock Text="DATABASE HEALTH" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding DatabaseHealthText}" FontSize="13.5" FontWeight="SemiBold"
+                                           Foreground="{StaticResource PrimaryTextBrush}" Margin="0,5,0,0" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="4,0,4,0">
+                            <StackPanel>
+                                <TextBlock Text="WEBSOCKET STATUS" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding WebSocketStatusText}" FontSize="14.5" FontWeight="SemiBold"
+                                           Foreground="{StaticResource PrimaryAccentBrush}" Margin="0,5,0,0" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="8,0,0,0">
+                            <StackPanel>
+                                <TextBlock Text="PROTOCOL VERSION" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding ProtocolVersionText}" FontSize="14.5" FontWeight="SemiBold"
+                                           Foreground="{StaticResource PrimaryTextBrush}" Margin="0,5,0,0" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+                    </UniformGrid>
+
+                    <!-- Detailed Identity & Session Telemetry -->
+                    <Grid Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="16" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0">
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Registration Status" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding DeviceRegistrationStatusText}" Style="{StaticResource FieldValueStyle}" />
+                            </Grid>
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Windows Device ID" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding WindowsDeviceIdText}" Style="{StaticResource MonoValueStyle}" />
+                            </Grid>
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Key Protection" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding WindowsKeyStorageText}" Style="{StaticResource FieldValueStyle}" />
+                            </Grid>
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="2">
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Last Successful Connect" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding LastSuccessfulConnectionText}" Style="{StaticResource FieldValueStyle}" />
+                            </Grid>
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Session Credential" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding SessionExpiryText}" Style="{StaticResource FieldValueStyle}" />
+                            </Grid>
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Public Key SHA-256" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding WindowsKeyFingerprintText}" Style="{StaticResource MonoValueStyle}" TextTrimming="CharacterEllipsis" />
+                            </Grid>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Status Banner -->
+                    <Border Style="{StaticResource CyberInsetBoxStyle}">
+                        <StackPanel>
+                            <TextBlock Text="{Binding InternetStatusBanner}" Foreground="{StaticResource PrimaryTextBrush}" FontWeight="SemiBold" FontSize="12.5" TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding ConnectionErrorText}"
+                                       Visibility="{Binding HasConnectionError, Converter={StaticResource BoolToVis}}"
+                                       Foreground="{StaticResource ErrorBrush}" FontSize="12" Margin="0,5,0,0" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- SECONDARY SECTION: OPTIONAL BLUETOOTH TRANSPORT -->
+            <Border Style="{StaticResource CyberCardStyle}">
+                <StackPanel>
+                    <Grid Margin="0,0,0,14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Data="{StaticResource IconBluetooth}" Stroke="{StaticResource SecondaryAccentBrush}" StrokeThickness="1.8"
+                                  Stretch="Uniform" Width="18" Height="18" Margin="0,0,10,0" />
+                            <StackPanel>
+                                <TextBlock Text="Bluetooth Low Energy (Optional Local Transport)" Style="{StaticResource CardTitleStyle}" />
+                                <TextBlock Text="Optional discovery transport. Bluetooth hardware is not required when Internet mode is active."
+                                           Style="{StaticResource PageSubtitleStyle}" />
+                            </StackPanel>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button Content="Start Scan" Style="{StaticResource SecondaryButtonStyle}"
+                                    Command="{Binding StartScanCommand}" Margin="0,0,8,0" />
+                            <Button Content="Stop Scan" Style="{StaticResource SecondaryButtonStyle}"
+                                    Command="{Binding StopScanCommand}" Margin="0,0,8,0" />
+                            <Button Content="Refresh" Style="{StaticResource SecondaryButtonStyle}"
+                                    Command="{Binding RefreshBluetoothCommand}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Calm Informational Banner when Bluetooth is Absent -->
+                    <Border Background="{StaticResource AccentTintBrush}"
+                            BorderBrush="{StaticResource PrimaryAccentBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,14">
+                        <StackPanel>
+                            <TextBlock Text="{Binding BluetoothBannerMessage}"
+                                       Foreground="{StaticResource PrimaryAccentBrush}"
+                                       FontWeight="SemiBold" FontSize="13" TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding BluetoothCapabilitySummary}"
+                                       Foreground="{StaticResource SecondaryTextBrush}"
+                                       FontSize="12" Margin="0,3,0,0" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Compact Bluetooth Hardware Telemetry -->
+                    <UniformGrid Columns="4" Margin="0,0,0,14">
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="0,0,8,0">
+                            <StackPanel>
+                                <TextBlock Text="HARDWARE" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding HardwareLabel}" FontSize="14" FontWeight="SemiBold" Margin="0,4,0,0" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="4,0,4,0">
+                            <StackPanel>
+                                <TextBlock Text="RADIO STATE" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding RadioStateLabel}" FontSize="14" FontWeight="SemiBold" Margin="0,4,0,0" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="4,0,4,0">
+                            <StackPanel>
+                                <TextBlock Text="BLE SUPPORT" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding BleSupportLabel}" FontSize="14" FontWeight="SemiBold" Margin="0,4,0,0" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="8,0,0,0">
+                            <StackPanel>
+                                <TextBlock Text="SCANNER" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding ScanningStateLabel}" FontSize="14" FontWeight="SemiBold" Margin="0,4,0,0" />
+                            </StackPanel>
+                        </Border>
+                    </UniformGrid>
+
+                    <!-- Discovered BLE Devices Table -->
+                    <DataGrid ItemsSource="{Binding DiscoveredDevices}"
+                              SelectedItem="{Binding SelectedBluetoothDevice}"
+                              Style="{StaticResource CyberDataGridStyle}"
+                              MinHeight="120" MaxHeight="220" Margin="0,0,0,10">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Device Name" Binding="{Binding Name}" Width="1.4*" />
+                            <DataGridTextColumn Header="Bluetooth Identifier" Binding="{Binding DeviceIdentifier}" Width="1.1*" />
+                            <DataGridTextColumn Header="RSSI (dBm)" Binding="{Binding SignalStrengthDbm}" Width="0.7*" />
+                            <DataGridTextColumn Header="Connectable" Binding="{Binding IsConnectable}" Width="0.7*" />
+                            <DataGridTextColumn Header="Last Seen" Binding="{Binding LastSeenUtc, Converter={StaticResource UtcToLocal}}" Width="1.1*" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+
+                    <Border Style="{StaticResource CyberInsetBoxStyle}">
+                        <TextBlock Text="{Binding SelectedBluetoothDetails}" Style="{StaticResource MonoValueStyle}" />
+                    </Border>
+                </StackPanel>
+            </Border>
+
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

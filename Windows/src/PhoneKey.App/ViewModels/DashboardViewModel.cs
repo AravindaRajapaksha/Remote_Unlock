@@ -1,9 +1,18 @@
-using System.Windows;
 using PhoneKey.Core.Interfaces;
 using PhoneKey.Core.Models;
 
 namespace PhoneKey.App.ViewModels;
 
+/// <summary>
+/// Internet-first PhoneKey Dashboard ViewModel.
+/// Strictly distinguishes all 6 independent security states:
+/// 1. Server Connected
+/// 2. Device Registered
+/// 3. Device Session Authenticated
+/// 4. Smartphone Paired ("Not Paired" when none)
+/// 5. Smartphone Online
+/// 6. Authentication Verified
+/// </summary>
 public sealed class DashboardViewModel : ViewModelBase
 {
     private readonly ISystemInfoProvider _systemInfoProvider;
@@ -12,44 +21,50 @@ public sealed class DashboardViewModel : ViewModelBase
     private readonly IAuthenticationEngine _authEngine;
     private readonly IPhoneKeyTransport _transport;
     private readonly ISettingsStore _settingsStore;
+    private readonly IInternetConnectionManager _internetManager;
+    private readonly IWindowsDeviceIdentityStore _identityStore;
     private readonly Action<string> _navigate;
-    private readonly Func<Task> _quickScanAction;
 
-    // Laptop info
+    // Header & computer info
     private string _computerName = string.Empty;
     private string _windowsVersion = string.Empty;
     private string _systemArchitecture = string.Empty;
     private string _bluetoothAvailability = "Checking...";
     private string _applicationVersion = "1.0.0";
-    private string _serviceStatusText = "Engine Ready (Local Desktop Mode)";
+    private string _serviceStatusText = "Engine Ready • Internet Mode";
+    private string _connectionModeText = "Internet (Primary)";
 
-    // Smartphone connection
-    private string _registeredPhoneName = "Not Registered";
-    private string _deviceRegistrationStatus = "Not Registered";
-    private string _connectionStatus = "Disconnected";
-    private string _signalStrengthText = "Unavailable";
+    // Distinct Internet & Device States (NEVER conflated)
+    private string _serverAddressText = string.Empty;
+    private string _serverConnectedStatus = "Offline (Not Tested)";
+    private string _windowsDeviceRegistrationStatus = "Not Registered";
+    private string _deviceSessionAuthStatus = "Not Authenticated";
+    private string _webSocketStatusText = "Disconnected";
+    private string _smartphonePairedStatus = "Not Paired";
+    private string _smartphoneOnlineStatus = "Not Paired";
+    private string _registeredPhoneName = "Not Paired";
     private string _lastCommunicationText = "Never";
-    private string _publicKeyStatusText = "No Public Key Registered";
+    private string _publicKeyStatusText = "No Smartphone Public Key Pinned";
 
     // Authentication status
     private string _authStateText = "Idle";
     private string _lastAuthRequestText = "None";
-    private string _lastVerificationResultText = "No verification executed yet";
+    private string _lastVerificationResultText = "Not Yet Verified";
     private string _challengeExpirationText = "No active challenge";
-    private string _authMethodText = "ECDSA P-256 + Android BiometricPrompt (Pending BLE)";
+    private string _authMethodText = "ECDSA P-256 Challenge-Response over Authenticated Relay";
     private bool _canRequestFingerprint;
-    private string _requestButtonHint = "Requires a registered smartphone and Phase 02 Android BLE GATT connection.";
+    private string _requestButtonHint = "Android Internet & Keystore integration is pending Phase 05. Remote authorization is disabled by default in Settings.";
 
-    // Proximity detection
-    private string _bluetoothScanningStatus = "Idle";
-    private string _nearbyRegisteredStatus = "No registered device detected";
+    // Optional Bluetooth / Proximity status
+    private string _bluetoothScanningStatus = "Standby";
+    private string _nearbyRegisteredStatus = "Not Required in Internet Mode";
     private string _proximitySignalText = "Unavailable";
-    private string _proximityAvailabilityText = "Standby (RSSI discovery only — not physical proximity proof)";
+    private string _proximityAvailabilityText = "Bluetooth unavailable — Internet connection supported.";
 
     // Windows integration
     private string _windowsIntegrationStatus = "Windows unlock integration is not implemented.";
     private string _credentialProviderStatus = "Not Installed (Deferred to reviewed later phase)";
-    private string _developmentPhaseStatus = "Windows Foundation & Cryptographic Authentication Engine";
+    private string _developmentPhaseStatus = "Phase 04 — Windows Internet Integration (Relay + PoP + QR Pairing)";
 
     public DashboardViewModel(
         ISystemInfoProvider systemInfoProvider,
@@ -58,8 +73,9 @@ public sealed class DashboardViewModel : ViewModelBase
         IAuthenticationEngine authEngine,
         IPhoneKeyTransport transport,
         ISettingsStore settingsStore,
-        Action<string> navigate,
-        Func<Task> quickScanAction)
+        IInternetConnectionManager internetManager,
+        IWindowsDeviceIdentityStore identityStore,
+        Action<string> navigate)
     {
         _systemInfoProvider = systemInfoProvider;
         _bluetoothScanner = bluetoothScanner;
@@ -67,15 +83,12 @@ public sealed class DashboardViewModel : ViewModelBase
         _authEngine = authEngine;
         _transport = transport;
         _settingsStore = settingsStore;
+        _internetManager = internetManager;
+        _identityStore = identityStore;
         _navigate = navigate;
-        _quickScanAction = quickScanAction;
 
         RefreshCommand = new AsyncRelayCommand(RefreshAsync);
-        QuickScanCommand = new AsyncRelayCommand(async () =>
-        {
-            _navigate("Bluetooth");
-            await _quickScanAction();
-        });
+        OpenConnectionsCommand = new RelayCommand(() => _navigate("Connections"));
         ManageDevicesCommand = new RelayCommand(() => _navigate("Devices"));
         TestAuthEngineCommand = new RelayCommand(() => _navigate("Authentication"));
         ViewActivityCommand = new RelayCommand(() => _navigate("ActivityHistory"));
@@ -84,6 +97,7 @@ public sealed class DashboardViewModel : ViewModelBase
 
         _authEngine.StateChanged += (_, state) => Dispatch(() => AuthStateText = FormatAuthState(state));
         _bluetoothScanner.CapabilityChanged += (_, cap) => Dispatch(() => ApplyBluetoothCapability(cap));
+        _internetManager.SnapshotChanged += (_, snap) => Dispatch(() => ApplyInternetSnapshot(snap));
     }
 
     public string ComputerName { get => _computerName; private set => SetProperty(ref _computerName, value); }
@@ -92,11 +106,16 @@ public sealed class DashboardViewModel : ViewModelBase
     public string BluetoothAvailability { get => _bluetoothAvailability; private set => SetProperty(ref _bluetoothAvailability, value); }
     public string ApplicationVersion { get => _applicationVersion; private set => SetProperty(ref _applicationVersion, value); }
     public string ServiceStatusText { get => _serviceStatusText; private set => SetProperty(ref _serviceStatusText, value); }
+    public string ConnectionModeText { get => _connectionModeText; private set => SetProperty(ref _connectionModeText, value); }
 
+    public string ServerAddressText { get => _serverAddressText; private set => SetProperty(ref _serverAddressText, value); }
+    public string ServerConnectedStatus { get => _serverConnectedStatus; private set => SetProperty(ref _serverConnectedStatus, value); }
+    public string WindowsDeviceRegistrationStatus { get => _windowsDeviceRegistrationStatus; private set => SetProperty(ref _windowsDeviceRegistrationStatus, value); }
+    public string DeviceSessionAuthStatus { get => _deviceSessionAuthStatus; private set => SetProperty(ref _deviceSessionAuthStatus, value); }
+    public string WebSocketStatusText { get => _webSocketStatusText; private set => SetProperty(ref _webSocketStatusText, value); }
+    public string SmartphonePairedStatus { get => _smartphonePairedStatus; private set => SetProperty(ref _smartphonePairedStatus, value); }
+    public string SmartphoneOnlineStatus { get => _smartphoneOnlineStatus; private set => SetProperty(ref _smartphoneOnlineStatus, value); }
     public string RegisteredPhoneName { get => _registeredPhoneName; private set => SetProperty(ref _registeredPhoneName, value); }
-    public string DeviceRegistrationStatus { get => _deviceRegistrationStatus; private set => SetProperty(ref _deviceRegistrationStatus, value); }
-    public string ConnectionStatus { get => _connectionStatus; private set => SetProperty(ref _connectionStatus, value); }
-    public string SignalStrengthText { get => _signalStrengthText; private set => SetProperty(ref _signalStrengthText, value); }
     public string LastCommunicationText { get => _lastCommunicationText; private set => SetProperty(ref _lastCommunicationText, value); }
     public string PublicKeyStatusText { get => _publicKeyStatusText; private set => SetProperty(ref _publicKeyStatusText, value); }
 
@@ -128,7 +147,7 @@ public sealed class DashboardViewModel : ViewModelBase
     public string DevelopmentPhaseStatus { get => _developmentPhaseStatus; private set => SetProperty(ref _developmentPhaseStatus, value); }
 
     public AsyncRelayCommand RefreshCommand { get; }
-    public AsyncRelayCommand QuickScanCommand { get; }
+    public RelayCommand OpenConnectionsCommand { get; }
     public RelayCommand ManageDevicesCommand { get; }
     public RelayCommand TestAuthEngineCommand { get; }
     public RelayCommand ViewActivityCommand { get; }
@@ -143,6 +162,13 @@ public sealed class DashboardViewModel : ViewModelBase
         SystemArchitecture = sys.SystemArchitecture;
         ApplicationVersion = $"v{sys.ApplicationVersion}";
 
+        var settings = await _settingsStore.LoadAsync();
+        ConnectionModeText = ConnectionsViewModel.FormatConnectionMode(settings.ConnectionMode);
+        ServerAddressText = string.IsNullOrWhiteSpace(settings.ServerBaseUrl) ? "Not Configured" : settings.ServerBaseUrl;
+
+        var identity = await _identityStore.LoadExistingIdentityAsync();
+        ApplyInternetSnapshot(_internetManager.CurrentSnapshot, identity);
+
         var bt = await _bluetoothScanner.GetCapabilityStatusAsync();
         ApplyBluetoothCapability(bt);
 
@@ -150,36 +176,39 @@ public sealed class DashboardViewModel : ViewModelBase
         if (!storeIntegrityOk)
         {
             RegisteredPhoneName = "Store Integrity Failure";
-            DeviceRegistrationStatus = "Integrity Check Failed (Fail-Closed)";
+            SmartphonePairedStatus = "Integrity Check Failed (Fail-Closed)";
+            SmartphoneOnlineStatus = "Blocked";
             PublicKeyStatusText = "Blocked — unauthorized file modification detected";
-            ConnectionStatus = "Unavailable";
             CanRequestFingerprint = false;
             return;
         }
 
         var devices = await _deviceStore.GetAllAsync();
-        var settings = await _settingsStore.LoadAsync();
         var primary = devices.FirstOrDefault(d => d.DeviceId == settings.SelectedRegisteredDeviceId)
                       ?? devices.FirstOrDefault();
 
+        var snap = _internetManager.CurrentSnapshot;
         if (primary is null)
         {
-            RegisteredPhoneName = "Not Registered";
-            DeviceRegistrationStatus = "Not Registered";
-            ConnectionStatus = "Disconnected";
-            SignalStrengthText = "Unavailable";
-            LastCommunicationText = "Never";
-            PublicKeyStatusText = "No Public Key Registered";
+            RegisteredPhoneName = "Not Paired";
+            SmartphonePairedStatus = "Not Paired";
+            SmartphoneOnlineStatus = "Not Paired";
+            PublicKeyStatusText = "No Smartphone Public Key Pinned";
         }
         else
         {
             RegisteredPhoneName = primary.Name;
-            DeviceRegistrationStatus = primary.IsEnabled ? "Registered (Enabled)" : "Registered (Disabled)";
-            ConnectionStatus = primary.ConnectionState.ToString();
-            SignalStrengthText = primary.LastRssiDbm.HasValue ? $"{primary.LastRssiDbm.Value} dBm" : "Unavailable";
-            LastCommunicationText = primary.LastVerifiedAuthUtc.HasValue
-                ? primary.LastVerifiedAuthUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
-                : "Never";
+            bool pairedOnServer = snap.PairedSmartphoneIds.Contains(primary.DeviceId, StringComparer.Ordinal);
+            bool onlineOnServer = snap.OnlinePairedSmartphoneIds.Contains(primary.DeviceId, StringComparer.Ordinal);
+
+            SmartphonePairedStatus = primary.IsEnabled
+                ? (pairedOnServer ? $"Paired ({primary.Name})" : $"Locally Pinned ({primary.Name})")
+                : $"Disabled ({primary.Name})";
+
+            SmartphoneOnlineStatus = snap.IsWebSocketAuthenticated
+                ? (onlineOnServer ? "Online (Connected to Relay)" : "Offline")
+                : "Unknown (Windows Offline)";
+
             PublicKeyStatusText = $"ECDSA P-256 ({primary.PublicKey.FingerprintSha256[..17]}...)";
         }
 
@@ -197,11 +226,20 @@ public sealed class DashboardViewModel : ViewModelBase
         {
             LastVerificationResultText = $"{outcome.Status}: {outcome.Message}";
         }
+        else
+        {
+            LastVerificationResultText = "Not Yet Verified";
+        }
 
-        // Strict requirement: unavailable until real trusted device + compatible transport are connected.
-        CanRequestFingerprint = primary is { IsEnabled: true, ConnectionState: DeviceConnectionState.Connected }
-                                && _transport.IsProtocolSupportedByPeer;
-        RequestButtonHint = _transport.TransportStatusMessage;
+        // Real smartphone auth remains unavailable until a paired smartphone is actually online AND Android Phase 05 client is integrated.
+        bool phoneOnline = primary is { IsEnabled: true } &&
+                           snap.IsWebSocketAuthenticated &&
+                           snap.OnlinePairedSmartphoneIds.Contains(primary.DeviceId, StringComparer.Ordinal);
+
+        CanRequestFingerprint = phoneOnline && _transport.IsProtocolSupportedByPeer;
+        RequestButtonHint = phoneOnline
+            ? "Smartphone online; waiting on Android Phase 05 challenge-signing client integration."
+            : "Requires an online paired smartphone with Android Internet & Keystore support (Phase 05 pending).";
     }
 
     public void UpdateProximity(ProximitySnapshot snapshot)
@@ -217,16 +255,63 @@ public sealed class DashboardViewModel : ViewModelBase
         });
     }
 
+    private void ApplyInternetSnapshot(InternetConnectionSnapshot snap, WindowsDeviceIdentityInfo? fallbackIdentity = null)
+    {
+        var identity = snap.WindowsIdentity ?? fallbackIdentity;
+        if (!string.IsNullOrWhiteSpace(snap.ServerBaseUrl))
+        {
+            ServerAddressText = snap.ServerBaseUrl;
+        }
+        ConnectionModeText = ConnectionsViewModel.FormatConnectionMode(snap.ConnectionMode);
+
+        // State 1: Server Connected
+        ServerConnectedStatus = snap.IsServerReachable
+            ? (snap.LastHealth?.IsHealthy == true
+                ? $"Online ({snap.LastHealth.Database}/{snap.LastHealth.DatabaseProvider}, v{snap.LastHealth.Version})"
+                : "Reachable (Degraded)")
+            : (snap.State == InternetConnectionState.NotConfigured ? "Not Configured" : "Offline");
+
+        // State 2: Windows Device Registered
+        WindowsDeviceRegistrationStatus = identity?.IsRevoked == true
+            ? "Revoked on Server"
+            : (snap.IsDeviceRegistered || identity?.IsRegisteredOnServer == true
+                ? $"Registered ({identity?.DeviceId ?? "Windows"})"
+                : "Not Registered");
+
+        // State 3: Device Session Authenticated
+        DeviceSessionAuthStatus = snap.IsWebSocketAuthenticated
+            ? "Authenticated (PoP Session + WebSocket)"
+            : (snap.IsSessionAuthenticated
+                ? "Session Authenticated (WebSocket Offline)"
+                : (snap.State == InternetConnectionState.SessionExpired ? "Session Expired" : "Not Authenticated"));
+
+        WebSocketStatusText = ConnectionsViewModel.FormatInternetState(snap.State);
+
+        LastCommunicationText = snap.LastCommunicationUtc.HasValue
+            ? snap.LastCommunicationUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
+            : "Never";
+
+        ServiceStatusText = snap.IsWebSocketAuthenticated
+            ? "Internet Relay Authenticated"
+            : (snap.IsServerReachable
+                ? "Server Online • WebSocket Offline"
+                : "Engine Ready • Server Offline");
+    }
+
     private void ApplyBluetoothCapability(BluetoothCapabilityStatus bt)
     {
-        BluetoothAvailability = bt.StatusSummary;
-        BluetoothScanningStatus = bt.IsScanning ? "Scanning Active" : (bt.CanScanBle ? "Ready (Idle)" : "Unavailable");
-        ProximityAvailabilityText = bt.CanScanBle
-            ? "BLE Discovery Available (RSSI is approximate signal only, not proximity proof)"
-            : "Unavailable (Bluetooth Low Energy not active)";
-        ServiceStatusText = bt.CanScanBle
-            ? "Core Engine Ready • BLE Central Ready"
-            : "Core Engine Ready • Bluetooth Inactive";
+        if (!bt.HasBluetoothHardware || !bt.IsLowEnergySupported || !bt.IsBluetoothEnabled)
+        {
+            BluetoothAvailability = "Bluetooth unavailable — Internet connection supported.";
+            BluetoothScanningStatus = "Inactive (Optional)";
+            ProximityAvailabilityText = "Bluetooth unavailable — Internet connection supported.";
+        }
+        else
+        {
+            BluetoothAvailability = bt.StatusSummary;
+            BluetoothScanningStatus = bt.IsScanning ? "Scanning Active" : "Ready (Optional Idle)";
+            ProximityAvailabilityText = "Optional BLE discovery ready (RSSI is never proximity proof)";
+        }
     }
 
     private static string FormatAuthState(AuthenticationState state) => state switch
@@ -251,13 +336,7 @@ public sealed class DashboardViewModel : ViewModelBase
     private static void Dispatch(Action action)
     {
         var dispatcher = System.Windows.Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.CheckAccess())
-        {
-            action();
-        }
-        else
-        {
-            dispatcher.Invoke(action);
-        }
+        if (dispatcher is null || dispatcher.CheckAccess()) action();
+        else dispatcher.Invoke(action);
     }
 }

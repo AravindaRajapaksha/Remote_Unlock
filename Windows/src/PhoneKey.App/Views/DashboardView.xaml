@@ -23,7 +23,7 @@
                         </Border>
                         <StackPanel VerticalAlignment="Center">
                             <TextBlock Text="PhoneKey Dashboard" Style="{StaticResource PageTitleStyle}" />
-                            <TextBlock Text="Your Phone. Your Key. — Live Security &amp; Telemetry Overview" Style="{StaticResource PageSubtitleStyle}" />
+                            <TextBlock Text="Your Phone. Your Key. — Internet Relay &amp; Cryptographic Telemetry" Style="{StaticResource PageSubtitleStyle}" />
                         </StackPanel>
                     </StackPanel>
                 </StackPanel>
@@ -41,7 +41,58 @@
                 </StackPanel>
             </Grid>
 
-            <!-- Row 1: Laptop Info & Smartphone Connection -->
+            <!-- Security State Pipeline Strip (6 Distinct States — Never Conflated) -->
+            <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="LIVE CONNECTION &amp; TRUST PIPELINE" Style="{StaticResource SectionLabelStyle}" Margin="0,0,0,10" />
+                    <UniformGrid Columns="3">
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="0,0,8,8">
+                            <StackPanel>
+                                <TextBlock Text="1. SERVER CONNECTED" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding ServerConnectedStatus}" FontSize="13" FontWeight="SemiBold"
+                                           Foreground="{StaticResource PrimaryAccentBrush}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="4,0,4,8">
+                            <StackPanel>
+                                <TextBlock Text="2. WINDOWS DEVICE REGISTERED" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding WindowsDeviceRegistrationStatus}" FontSize="13" FontWeight="SemiBold"
+                                           Foreground="{StaticResource PrimaryTextBrush}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="8,0,0,8">
+                            <StackPanel>
+                                <TextBlock Text="3. DEVICE SESSION AUTHENTICATED" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding DeviceSessionAuthStatus}" FontSize="13" FontWeight="SemiBold"
+                                           Foreground="{StaticResource PrimaryTextBrush}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="0,0,8,0">
+                            <StackPanel>
+                                <TextBlock Text="4. SMARTPHONE PAIRED" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding SmartphonePairedStatus}" FontSize="13" FontWeight="SemiBold"
+                                           Foreground="{StaticResource PrimaryTextBrush}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="4,0,4,0">
+                            <StackPanel>
+                                <TextBlock Text="5. SMARTPHONE ONLINE" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding SmartphoneOnlineStatus}" FontSize="13" FontWeight="SemiBold"
+                                           Foreground="{StaticResource WarningBrush}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="8,0,0,0">
+                            <StackPanel>
+                                <TextBlock Text="6. AUTHENTICATION VERIFIED" Style="{StaticResource SectionLabelStyle}" />
+                                <TextBlock Text="{Binding AuthStateText}" FontSize="13" FontWeight="SemiBold"
+                                           Foreground="{StaticResource SuccessBrush}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+                    </UniformGrid>
+                </StackPanel>
+            </Border>
+
+            <!-- Row 1: Internet Backend & Computer Info -->
             <Grid Margin="0,0,0,14">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
@@ -49,13 +100,55 @@
                     <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
 
-                <!-- Laptop Information Card -->
+                <!-- Internet & Smartphone Card -->
                 <Border Grid.Column="0" Style="{StaticResource CyberCardStyle}">
                     <StackPanel>
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
-                            <Path Data="{StaticResource IconLaptop}" Stroke="{StaticResource PrimaryAccentBrush}" StrokeThickness="1.8"
+                            <Path Data="{StaticResource IconGlobe}" Stroke="{StaticResource PrimaryAccentBrush}" StrokeThickness="1.8"
                                   Stretch="Uniform" Width="18" Height="18" Margin="0,0,8,0" />
-                            <TextBlock Text="Laptop Information" Style="{StaticResource CardTitleStyle}" />
+                            <TextBlock Text="Internet Relay &amp; Paired Smartphone" Style="{StaticResource CardTitleStyle}" />
+                        </StackPanel>
+
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Connection Mode" Style="{StaticResource FieldLabelStyle}" />
+                            <TextBlock Grid.Column="1" Text="{Binding ConnectionModeText}" Style="{StaticResource FieldValueStyle}" />
+                        </Grid>
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Backend Server" Style="{StaticResource FieldLabelStyle}" />
+                            <TextBlock Grid.Column="1" Text="{Binding ServerAddressText}" Style="{StaticResource MonoValueStyle}" />
+                        </Grid>
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="WebSocket State" Style="{StaticResource FieldLabelStyle}" />
+                            <TextBlock Grid.Column="1" Text="{Binding WebSocketStatusText}" Style="{StaticResource FieldValueStyle}" Foreground="{StaticResource PrimaryAccentBrush}" />
+                        </Grid>
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Paired Smartphone" Style="{StaticResource FieldLabelStyle}" />
+                            <TextBlock Grid.Column="1" Text="{Binding RegisteredPhoneName}" Style="{StaticResource FieldValueStyle}" />
+                        </Grid>
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Last Communication" Style="{StaticResource FieldLabelStyle}" />
+                            <TextBlock Grid.Column="1" Text="{Binding LastCommunicationText}" Style="{StaticResource FieldValueStyle}" />
+                        </Grid>
+                        <Grid>
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Pinned Phone Key" Style="{StaticResource FieldLabelStyle}" />
+                            <TextBlock Grid.Column="1" Text="{Binding PublicKeyStatusText}" Style="{StaticResource MonoValueStyle}" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Computer Information Card -->
+                <Border Grid.Column="2" Style="{StaticResource CyberCardStyle}">
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
+                            <Path Data="{StaticResource IconLaptop}" Stroke="{StaticResource SecondaryAccentBrush}" StrokeThickness="1.8"
+                                  Stretch="Uniform" Width="18" Height="18" Margin="0,0,8,0" />
+                            <TextBlock Text="Computer Information" Style="{StaticResource CardTitleStyle}" />
                         </StackPanel>
 
                         <Grid Margin="0,0,0,8">
@@ -75,8 +168,8 @@
                         </Grid>
                         <Grid Margin="0,0,0,8">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="145" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Bluetooth Status" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding BluetoothAvailability}" Style="{StaticResource FieldValueStyle}" Foreground="{StaticResource PrimaryAccentBrush}" />
+                            <TextBlock Grid.Column="0" Text="Optional Bluetooth" Style="{StaticResource FieldLabelStyle}" />
+                            <TextBlock Grid.Column="1" Text="{Binding BluetoothAvailability}" Style="{StaticResource FieldValueStyle}" Foreground="{StaticResource SecondaryTextBrush}" />
                         </Grid>
                         <Grid>
                             <Grid.ColumnDefinitions><ColumnDefinition Width="145" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
@@ -85,51 +178,9 @@
                         </Grid>
                     </StackPanel>
                 </Border>
-
-                <!-- Smartphone Connection Card -->
-                <Border Grid.Column="2" Style="{StaticResource CyberCardStyle}">
-                    <StackPanel>
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
-                            <Path Data="{StaticResource IconSmartphone}" Stroke="{StaticResource SecondaryAccentBrush}" StrokeThickness="1.8"
-                                  Stretch="Uniform" Width="18" Height="18" Margin="0,0,8,0" />
-                            <TextBlock Text="Smartphone Connection" Style="{StaticResource CardTitleStyle}" />
-                        </StackPanel>
-
-                        <Grid Margin="0,0,0,8">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="160" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Registered Phone" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding RegisteredPhoneName}" Style="{StaticResource FieldValueStyle}" />
-                        </Grid>
-                        <Grid Margin="0,0,0,8">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="160" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Registration Status" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding DeviceRegistrationStatus}" Style="{StaticResource FieldValueStyle}" />
-                        </Grid>
-                        <Grid Margin="0,0,0,8">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="160" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Connection Status" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding ConnectionStatus}" Style="{StaticResource FieldValueStyle}" Foreground="{StaticResource WarningBrush}" />
-                        </Grid>
-                        <Grid Margin="0,0,0,8">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="160" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Signal Strength" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding SignalStrengthText}" Style="{StaticResource FieldValueStyle}" />
-                        </Grid>
-                        <Grid Margin="0,0,0,8">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="160" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Last Communication" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding LastCommunicationText}" Style="{StaticResource FieldValueStyle}" />
-                        </Grid>
-                        <Grid>
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="160" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Public Key Status" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding PublicKeyStatusText}" Style="{StaticResource MonoValueStyle}" />
-                        </Grid>
-                    </StackPanel>
-                </Border>
             </Grid>
 
-            <!-- Row 2: Authentication Status & Proximity Detection -->
+            <!-- Row 2: Authentication Engine & Windows Unlock Integration -->
             <Grid Margin="0,0,0,14">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
@@ -143,12 +194,12 @@
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
                             <Path Data="{StaticResource IconFingerprint}" Stroke="{StaticResource PrimaryAccentBrush}" StrokeThickness="1.8"
                                   Stretch="Uniform" Width="18" Height="18" Margin="0,0,8,0" />
-                            <TextBlock Text="Authentication Status" Style="{StaticResource CardTitleStyle}" />
+                            <TextBlock Text="Cryptographic Authentication Engine" Style="{StaticResource CardTitleStyle}" />
                         </StackPanel>
 
                         <Grid Margin="0,0,0,8">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="155" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Current State" Style="{StaticResource FieldLabelStyle}" />
+                            <TextBlock Grid.Column="0" Text="Engine State" Style="{StaticResource FieldLabelStyle}" />
                             <TextBlock Grid.Column="1" Text="{Binding AuthStateText}" Style="{StaticResource FieldValueStyle}" Foreground="{StaticResource PrimaryAccentBrush}" />
                         </Grid>
                         <Grid Margin="0,0,0,8">
@@ -161,15 +212,10 @@
                             <TextBlock Grid.Column="0" Text="Last Verification" Style="{StaticResource FieldLabelStyle}" />
                             <TextBlock Grid.Column="1" Text="{Binding LastVerificationResultText}" Style="{StaticResource FieldValueStyle}" />
                         </Grid>
-                        <Grid Margin="0,0,0,8">
+                        <Grid Margin="0,0,0,14">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="155" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                             <TextBlock Grid.Column="0" Text="Challenge Expiry" Style="{StaticResource FieldLabelStyle}" />
                             <TextBlock Grid.Column="1" Text="{Binding ChallengeExpirationText}" Style="{StaticResource FieldValueStyle}" />
-                        </Grid>
-                        <Grid Margin="0,0,0,14">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="155" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Auth Method" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding AuthMethodText}" Style="{StaticResource FieldValueStyle}" />
                         </Grid>
 
                         <Button Content="Request Fingerprint Authentication"
@@ -183,101 +229,55 @@
                     </StackPanel>
                 </Border>
 
-                <!-- Proximity Detection Card -->
-                <Border Grid.Column="2" Style="{StaticResource CyberCardStyle}">
-                    <StackPanel>
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
-                            <Path Data="{StaticResource IconSignal}" Stroke="{StaticResource SuccessBrush}" StrokeThickness="1.8"
-                                  Stretch="Uniform" Width="18" Height="18" Margin="0,0,8,0" />
-                            <TextBlock Text="Proximity Detection (BLE Discovery)" Style="{StaticResource CardTitleStyle}" />
+                <!-- Windows Integration & Quick Actions -->
+                <StackPanel Grid.Column="2">
+                    <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                <Path Data="{StaticResource IconLock}" Stroke="{StaticResource WarningBrush}" StrokeThickness="1.8"
+                                      Stretch="Uniform" Width="18" Height="18" Margin="0,0,8,0" />
+                                <TextBlock Text="Windows Authentication Integration" Style="{StaticResource CardTitleStyle}" />
+                            </StackPanel>
+
+                            <Border Background="{StaticResource WarningTintBrush}"
+                                    BorderBrush="{StaticResource WarningBrush}"
+                                    BorderThickness="1" CornerRadius="8" Padding="12,9" Margin="0,0,0,10">
+                                <TextBlock Text="{Binding WindowsIntegrationStatus}"
+                                           Foreground="{StaticResource WarningBrush}"
+                                           FontWeight="SemiBold" FontSize="12.5" TextWrapping="Wrap" />
+                            </Border>
+
+                            <Grid Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="150" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Credential Provider" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding CredentialProviderStatus}" Style="{StaticResource FieldValueStyle}" />
+                            </Grid>
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="150" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Current Phase" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding DevelopmentPhaseStatus}" Style="{StaticResource FieldValueStyle}" />
+                            </Grid>
                         </StackPanel>
+                    </Border>
 
-                        <Grid Margin="0,0,0,8">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="155" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="BLE Scanning" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding BluetoothScanningStatus}" Style="{StaticResource FieldValueStyle}" />
-                        </Grid>
-                        <Grid Margin="0,0,0,8">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="155" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Nearby Registered" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding NearbyRegisteredStatus}" Style="{StaticResource FieldValueStyle}" />
-                        </Grid>
-                        <Grid Margin="0,0,0,8">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="155" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Averaged RSSI" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding ProximitySignalText}" Style="{StaticResource FieldValueStyle}" />
-                        </Grid>
-                        <Grid Margin="0,0,0,14">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="155" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Availability" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding ProximityAvailabilityText}" Style="{StaticResource FieldValueStyle}" />
-                        </Grid>
-
-                        <Border Style="{StaticResource CyberInsetBoxStyle}">
-                            <TextBlock Text="Security Notice: Bluetooth RSSI is an approximate discovery signal only and is never treated as proof of physical proximity or authorization to unlock Windows."
-                                       Foreground="{StaticResource SecondaryTextBrush}"
-                                       FontSize="12" TextWrapping="Wrap" />
-                        </Border>
-                    </StackPanel>
-                </Border>
-            </Grid>
-
-            <!-- Row 3: Windows Integration & Quick Actions -->
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="14" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-
-                <!-- Windows Integration Card -->
-                <Border Grid.Column="0" Style="{StaticResource CyberCardStyle}">
-                    <StackPanel>
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
-                            <Path Data="{StaticResource IconLock}" Stroke="{StaticResource WarningBrush}" StrokeThickness="1.8"
-                                  Stretch="Uniform" Width="18" Height="18" Margin="0,0,8,0" />
-                            <TextBlock Text="Windows Authentication Integration" Style="{StaticResource CardTitleStyle}" />
+                    <Border Style="{StaticResource CyberCardStyle}">
+                        <StackPanel>
+                            <TextBlock Text="Quick Actions" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,12" />
+                            <WrapPanel>
+                                <Button Content="Manage Connections" Style="{StaticResource PrimaryButtonStyle}"
+                                        Command="{Binding OpenConnectionsCommand}" Margin="0,0,10,8" />
+                                <Button Content="Devices &amp; QR Pairing" Style="{StaticResource SecondaryButtonStyle}"
+                                        Command="{Binding ManageDevicesCommand}" Margin="0,0,10,8" />
+                                <Button Content="Test Auth Engine" Style="{StaticResource SecondaryButtonStyle}"
+                                        Command="{Binding TestAuthEngineCommand}" Margin="0,0,10,8" />
+                                <Button Content="Activity History" Style="{StaticResource SecondaryButtonStyle}"
+                                        Command="{Binding ViewActivityCommand}" Margin="0,0,10,8" />
+                                <Button Content="Settings" Style="{StaticResource SecondaryButtonStyle}"
+                                        Command="{Binding OpenSettingsCommand}" Margin="0,0,10,8" />
+                            </WrapPanel>
                         </StackPanel>
-
-                        <Border Background="{StaticResource WarningTintBrush}"
-                                BorderBrush="{StaticResource WarningBrush}"
-                                BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,12">
-                            <TextBlock Text="{Binding WindowsIntegrationStatus}"
-                                       Foreground="{StaticResource WarningBrush}"
-                                       FontWeight="SemiBold" FontSize="13" TextWrapping="Wrap" />
-                        </Border>
-
-                        <Grid Margin="0,0,0,8">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="160" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Credential Provider" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding CredentialProviderStatus}" Style="{StaticResource FieldValueStyle}" />
-                        </Grid>
-                        <Grid>
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="160" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Development Phase" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Grid.Column="1" Text="{Binding DevelopmentPhaseStatus}" Style="{StaticResource FieldValueStyle}" />
-                        </Grid>
-                    </StackPanel>
-                </Border>
-
-                <!-- Quick Actions Card -->
-                <Border Grid.Column="2" Style="{StaticResource CyberCardStyle}">
-                    <StackPanel>
-                        <TextBlock Text="Quick Actions" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,14" />
-                        <WrapPanel>
-                            <Button Content="Scan for Devices" Style="{StaticResource PrimaryButtonStyle}"
-                                    Command="{Binding QuickScanCommand}" Margin="0,0,10,10" />
-                            <Button Content="Manage Devices" Style="{StaticResource SecondaryButtonStyle}"
-                                    Command="{Binding ManageDevicesCommand}" Margin="0,0,10,10" />
-                            <Button Content="Test Authentication Engine" Style="{StaticResource SecondaryButtonStyle}"
-                                    Command="{Binding TestAuthEngineCommand}" Margin="0,0,10,10" />
-                            <Button Content="View Activity History" Style="{StaticResource SecondaryButtonStyle}"
-                                    Command="{Binding ViewActivityCommand}" Margin="0,0,10,10" />
-                            <Button Content="Open Settings" Style="{StaticResource SecondaryButtonStyle}"
-                                    Command="{Binding OpenSettingsCommand}" Margin="0,0,10,10" />
-                        </WrapPanel>
-                    </StackPanel>
-                </Border>
+                    </Border>
+                </StackPanel>
             </Grid>
 
         </StackPanel>

@@ -70,16 +70,50 @@ public enum DeviceConnectionState
 }
 
 /// <summary>
-/// Categories for structured authentication and Bluetooth activity history events.
+/// Categories for structured authentication, internet, pairing, and Bluetooth activity history events.
 /// </summary>
 public enum ActivityCategory
 {
     System,
+    Internet,
+    Pairing,
     Bluetooth,
     Device,
     Authentication,
     Security,
     Simulator
+}
+
+/// <summary>
+/// Selected communication transport mode for the Windows PhoneKey client.
+/// </summary>
+public enum ConnectionMode
+{
+    Internet,
+    Bluetooth,
+    Auto
+}
+
+/// <summary>
+/// Exhaustive connection lifecycle states for the PhoneKey Internet backend transport.
+/// Every state reflects real backend communication and authentication results.
+/// </summary>
+public enum InternetConnectionState
+{
+    NotConfigured,
+    Disconnected,
+    Connecting,
+    ServerUnavailable,
+    ServerConnected,
+    RegistrationRequired,
+    Registering,
+    AuthenticationRequired,
+    Authenticating,
+    ConnectedAndAuthenticated,
+    Reconnecting,
+    SessionExpired,
+    DeviceRevoked,
+    ConnectionError
 }
 
 /// <summary>

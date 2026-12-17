@@ -18,7 +18,7 @@ public sealed class ActivityHistoryViewModel : ViewModelBase
     {
         _historyStore = historyStore;
         FilteredEntries = new ObservableCollection<ActivityLogEntry>();
-        CategoryOptions = new[] { "All", "System", "Bluetooth", "Device", "Authentication", "Security", "Simulator" };
+        CategoryOptions = new[] { "All", "System", "Internet", "Pairing", "Bluetooth", "Device", "Authentication", "Security", "Simulator" };
 
         RefreshCommand = new AsyncRelayCommand(LoadAsync);
         ClearHistoryCommand = new AsyncRelayCommand(ClearWithConfirmationAsync);

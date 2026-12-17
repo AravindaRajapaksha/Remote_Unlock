@@ -8,14 +8,18 @@ using PhoneKey.Core.Models;
 namespace PhoneKey.Service.Workers;
 
 /// <summary>
-/// Long-running background worker coordinating Bluetooth capability checks, challenge lifecycle
-/// maintenance, trusted-device integrity verification, and optional background BLE monitoring.
+/// Long-running background worker coordinating Internet backend health monitoring,
+/// single-owner backend WebSocket management (when configured), challenge lifecycle
+/// maintenance, trusted-device HMAC integrity verification, and optional BLE monitoring.
 ///
 /// <para>
-/// Session 0 note: Windows Services run in Session 0, where certain WinRT Bluetooth / radio
-/// prompts behave differently than in an interactive user desktop session. Bluetooth transport
-/// remains abstracted behind <see cref="IBluetoothScanner"/> and <see cref="IPhoneKeyTransport"/>
-/// so interactive helper processes can bridge BLE when needed.
+/// Ownership rule: Uses <see cref="IConnectionOwnershipCoordinator"/> (OS exclusive lock)
+/// so <c>PhoneKey.Service</c> and <c>PhoneKey.App</c> never compete for the same backend
+/// WebSocket session simultaneously. By default (<c>PreferBackgroundServiceConnection = false</c>),
+/// the worker monitors health &amp; integrity while the desktop app owns the active WebSocket;
+/// when <c>PreferBackgroundServiceConnection = true</c>, the background worker owns the
+/// authenticated WebSocket and exposes live state to the desktop app via the ACL-protected
+/// local Named Pipe (<c>\\.\pipe\PhoneKey.LocalStatus.v1</c>).
 /// </para>
 /// </summary>
 public sealed class PhoneKeyBackgroundWorker : BackgroundService
@@ -27,6 +31,7 @@ public sealed class PhoneKeyBackgroundWorker : BackgroundService
     private readonly ISettingsStore _settingsStore;
     private readonly ChallengeManager _challengeManager;
     private readonly IActivityHistoryStore _activityHistory;
+    private readonly IInternetConnectionManager _internetManager;
 
     public PhoneKeyBackgroundWorker(
         ILogger<PhoneKeyBackgroundWorker> logger,
@@ -35,7 +40,8 @@ public sealed class PhoneKeyBackgroundWorker : BackgroundService
         ITrustedDeviceStore deviceStore,
         ISettingsStore settingsStore,
         ChallengeManager challengeManager,
-        IActivityHistoryStore activityHistory)
+        IActivityHistoryStore activityHistory,
+        IInternetConnectionManager internetManager)
     {
         _logger = logger;
         _systemInfo = systemInfo;
@@ -44,6 +50,7 @@ public sealed class PhoneKeyBackgroundWorker : BackgroundService
         _settingsStore = settingsStore;
         _challengeManager = challengeManager;
         _activityHistory = activityHistory;
+        _internetManager = internetManager;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -58,8 +65,8 @@ public sealed class PhoneKeyBackgroundWorker : BackgroundService
         if (sessionId == 0)
         {
             _logger.LogWarning(
-                "Running in Windows Session 0. WinRT Bluetooth Low Energy APIs may have restricted radio visibility; " +
-                "interactive user-session transport delegation is recommended for production BLE operations.");
+                "Running in Windows Session 0. Internet HTTPS/WSS transport operates normally, while WinRT Bluetooth APIs " +
+                "have restricted radio visibility in Session 0.");
         }
 
         _logger.LogInformation("Windows unlock integration status: NOT IMPLEMENTED (credential bypass strictly prohibited).");
@@ -89,18 +96,44 @@ public sealed class PhoneKeyBackgroundWorker : BackgroundService
                         "Trusted device store HMAC integrity verification FAILED. Refusing to trust stored devices.");
                 }
 
-                var capability = await _scanner.GetCapabilityStatusAsync(stoppingToken);
                 var settings = await _settingsStore.LoadAsync(stoppingToken);
 
+                // Single-owner internet backend connection management
+                if (settings.PreferBackgroundServiceConnection)
+                {
+                    if (!_internetManager.CurrentSnapshot.IsWebSocketAuthenticated &&
+                        _internetManager.CurrentSnapshot.State is not InternetConnectionState.DeviceRevoked
+                            and not InternetConnectionState.NotConfigured
+                            and not InternetConnectionState.Reconnecting)
+                    {
+                        var snap = await _internetManager.ConnectAsync(stoppingToken);
+                        _logger.LogInformation(
+                            "Worker Internet Relay State={State} | Owner={Owner} | Message={Message}",
+                            snap.State, snap.IsConnectionOwner, snap.StatusMessage);
+                    }
+                }
+                else
+                {
+                    if (_internetManager.CurrentSnapshot.IsConnectionOwner)
+                    {
+                        await _internetManager.DisconnectAsync(stoppingToken);
+                    }
+                    await _internetManager.TestServerConnectionAsync(stoppingToken);
+                }
+
+                var capability = await _scanner.GetCapabilityStatusAsync(stoppingToken);
+                var netSnap = _internetManager.CurrentSnapshot;
+
                 _logger.LogInformation(
-                    "Health heartbeat | Bluetooth={BtSummary} | ActiveChallenges={ActiveCount} | AutoDiscovery={AutoDiscovery}",
-                    capability.StatusSummary,
-                    _challengeManager.GetActiveChallenges().Count,
-                    settings.AutomaticDiscoveryEnabled);
+                    "Health heartbeat | Internet={InternetState} (Owner={Owner}) | Bluetooth={BtSummary} | ActiveChallenges={ActiveCount}",
+                    netSnap.State,
+                    netSnap.IsConnectionOwner,
+                    capability.CanScanBle ? capability.StatusSummary : "Bluetooth unavailable — Internet connection supported.",
+                    _challengeManager.GetActiveChallenges().Count);
 
                 if (settings.AutomaticDiscoveryEnabled && capability.CanScanBle && !_scanner.IsScanning)
                 {
-                    _logger.LogInformation("Automatic discovery enabled — running bounded BLE scan cycle.");
+                    _logger.LogInformation("Automatic BLE discovery enabled — running bounded scan cycle.");
                     await _scanner.StartScanAsync(
                         TimeSpan.FromSeconds(Math.Min(settings.ScanDurationSeconds, 10)),
                         stoppingToken);
@@ -125,6 +158,7 @@ public sealed class PhoneKeyBackgroundWorker : BackgroundService
             }
         }
 
+        await _internetManager.DisconnectAsync(CancellationToken.None);
         await _scanner.StopScanAsync(CancellationToken.None);
         _logger.LogInformation("PhoneKey Background Service stopped cleanly.");
     }

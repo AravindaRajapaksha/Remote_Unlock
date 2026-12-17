@@ -12,8 +12,9 @@ namespace PhoneKey.Cli;
 
 /// <summary>
 /// Command-line diagnostic and testing tool for PhoneKey Windows.
-/// Shares the exact same core authentication engine, Bluetooth scanner, and integrity-protected
-/// storage as the WPF desktop application and Worker Service.
+/// Shares the exact same core authentication engine, internet backend transport,
+/// CNG/DPAPI device identity, Bluetooth scanner, and integrity-protected storage
+/// as the WPF desktop application and Worker Service.
 /// </summary>
 public static class Program
 {
@@ -43,6 +44,9 @@ public static class Program
             {
                 "status" => await RunStatusAsync(provider),
                 "version" => RunVersion(provider),
+                "server-health" => await RunServerHealthAsync(provider),
+                "register" => await RunRegisterAsync(provider),
+                "connect" => await RunConnectAsync(provider, subArgs),
                 "devices" => await RunDevicesAsync(provider),
                 "scan" => await RunScanAsync(provider, subArgs),
                 "generate-challenge" => RunGenerateChallenge(provider, subArgs),
@@ -68,9 +72,14 @@ public static class Program
         var sys = provider.GetRequiredService<ISystemInfoProvider>().GetSystemInfo();
         var scanner = provider.GetRequiredService<IBluetoothScanner>();
         var store = provider.GetRequiredService<ITrustedDeviceStore>();
-        var transport = provider.GetRequiredService<IPhoneKeyTransport>();
         var startup = provider.GetRequiredService<IStartupManager>();
+        var settingsStore = provider.GetRequiredService<ISettingsStore>();
+        var identityStore = provider.GetRequiredService<IWindowsDeviceIdentityStore>();
+        var internetManager = provider.GetRequiredService<IInternetConnectionManager>();
 
+        var settings = await settingsStore.LoadAsync();
+        var identity = await identityStore.LoadExistingIdentityAsync();
+        var health = await internetManager.TestServerConnectionAsync();
         var bt = await scanner.GetCapabilityStatusAsync();
         bool integrityOk = await store.VerifyStoreIntegrityAsync();
         var devices = integrityOk ? await store.GetAllAsync() : Array.Empty<RegisteredDevice>();
@@ -78,30 +87,121 @@ public static class Program
         Console.WriteLine("=== PhoneKey System Status ===");
         Console.WriteLine($"Application          : PhoneKey v{sys.ApplicationVersion} (Nuranova Solutions)");
         Console.WriteLine($"Computer Name        : {sys.ComputerName}");
-        Console.WriteLine($"Laptop Device ID     : {sys.LaptopDeviceId}");
         Console.WriteLine($"Windows Version      : {sys.WindowsVersion}");
         Console.WriteLine($"Architecture         : {sys.SystemArchitecture}");
         Console.WriteLine($"Runtime              : {sys.RuntimeFramework}");
         Console.WriteLine($"Launch on Sign-In    : {(startup.IsLaunchOnSignInEnabled() ? "Enabled" : "Disabled")}");
         Console.WriteLine();
-        Console.WriteLine("=== Bluetooth Status ===");
+        Console.WriteLine("=== Internet Backend Status (Primary) ===");
+        Console.WriteLine($"Connection Mode      : {settings.ConnectionMode}");
+        Console.WriteLine($"Server Base URL      : {settings.ServerBaseUrl}");
+        Console.WriteLine($"Server Health        : {(health is not null && health.IsHealthy ? $"ONLINE (v{health.Version}, DB: {health.Database}/{health.DatabaseProvider}, ActiveWS: {health.ActiveWebSocketConnections})" : internetManager.CurrentSnapshot.StatusMessage)}");
+        Console.WriteLine($"Windows Unlock Auth  : {(health?.WindowsUnlockAuthority ?? false)}");
+        Console.WriteLine($"Windows Device ID    : {identity?.DeviceId ?? "Not Initialized"}");
+        Console.WriteLine($"Device Registered    : {(identity?.IsRegisteredOnServer == true ? $"Yes ({identity.RegisteredServerUrl})" : "No")}");
+        Console.WriteLine($"Key Protection       : {identity?.KeyStorageProvider ?? "Windows CNG (initialized on register)"}");
+        Console.WriteLine($"Remote Auth Enabled  : {(settings.RemoteAuthorizationEnabled ? "Enabled (Opt-In)" : "Disabled (Safe Default)")}");
+        Console.WriteLine();
+        Console.WriteLine("=== Optional Bluetooth Status ===");
         Console.WriteLine($"Hardware Present     : {(bt.HasBluetoothHardware ? "Yes" : "No")}");
-        Console.WriteLine($"Radio Enabled        : {(bt.IsBluetoothEnabled ? "Yes" : "No")}");
-        Console.WriteLine($"BLE Supported        : {(bt.IsLowEnergySupported ? "Yes" : "No")}");
-        Console.WriteLine($"Central Role         : {(bt.IsCentralRoleSupported ? "Yes" : "No")}");
-        Console.WriteLine($"Adapter Address      : {bt.AdapterAddress ?? "Unavailable"}");
-        Console.WriteLine($"Summary              : {bt.StatusSummary}");
-        if (!string.IsNullOrWhiteSpace(bt.DiagnosticError))
-        {
-            Console.WriteLine($"Diagnostic Note      : {bt.DiagnosticError}");
-        }
+        Console.WriteLine($"Summary              : {(bt.CanScanBle ? bt.StatusSummary : "Bluetooth unavailable — Internet connection supported.")}");
         Console.WriteLine();
         Console.WriteLine("=== Security & Integration Status ===");
         Console.WriteLine($"Trusted Store HMAC   : {(integrityOk ? "VERIFIED" : "INTEGRITY FAILURE (FAIL-CLOSED)")}");
-        Console.WriteLine($"Registered Devices   : {devices.Count}");
-        Console.WriteLine($"Android BLE Protocol : {(transport.IsProtocolSupportedByPeer ? "Connected" : "Pending Android Phase 02 Integration")}");
+        Console.WriteLine($"Locally Pinned Phones: {devices.Count}");
+        Console.WriteLine("Android Client       : Pending Android Phase 05 Internet/QR/Keystore integration");
         Console.WriteLine("Windows Unlock       : Windows unlock integration is not implemented.");
         return integrityOk ? 0 : 1;
+    }
+
+    private static async Task<int> RunServerHealthAsync(IServiceProvider provider)
+    {
+        var internetManager = provider.GetRequiredService<IInternetConnectionManager>();
+        var health = await internetManager.TestServerConnectionAsync();
+        if (health is null)
+        {
+            Console.Error.WriteLine($"Server health check failed: {internetManager.CurrentSnapshot.LastError ?? internetManager.CurrentSnapshot.StatusMessage}");
+            return 1;
+        }
+
+        Console.WriteLine("=== PhoneKey Backend Health ===");
+        Console.WriteLine($"Server URL               : {internetManager.CurrentSnapshot.ServerBaseUrl}");
+        Console.WriteLine($"Status                   : {health.Status}");
+        Console.WriteLine($"Service                  : {health.Service}");
+        Console.WriteLine($"Version                  : {health.Version}");
+        Console.WriteLine($"Protocol Version         : v{health.ProtocolVersion} ({(health.IsProtocolCompatible ? "Compatible" : "INCOMPATIBLE")})");
+        Console.WriteLine($"Database                 : {health.Database} ({health.DatabaseProvider})");
+        Console.WriteLine($"Active WebSocket Clients : {health.ActiveWebSocketConnections}");
+        Console.WriteLine($"Windows Unlock Authority : {health.WindowsUnlockAuthority}");
+        Console.WriteLine($"Server Timestamp (UTC)   : {health.TimestampUtc:O}");
+        return health.IsHealthy && health.IsProtocolCompatible ? 0 : 1;
+    }
+
+    private static async Task<int> RunRegisterAsync(IServiceProvider provider)
+    {
+        var internetManager = provider.GetRequiredService<IInternetConnectionManager>();
+        var identity = await internetManager.EnsureRegisteredAsync();
+        Console.WriteLine("=== Windows Device Registration Verified ===");
+        Console.WriteLine($"Device ID          : {identity.DeviceId}");
+        Console.WriteLine($"Owner Key          : {identity.OwnerKey}");
+        Console.WriteLine($"Display Name       : {identity.DisplayName}");
+        Console.WriteLine($"Registered Server  : {identity.RegisteredServerUrl}");
+        Console.WriteLine($"Key Storage        : {identity.KeyStorageProvider}");
+        Console.WriteLine($"Public Key SHA-256 : {identity.PublicKeyFingerprint}");
+        return 0;
+    }
+
+    private static async Task<int> RunConnectAsync(IServiceProvider provider, string[] args)
+    {
+        int holdSeconds = 5;
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] is "--seconds" or "-s" && int.TryParse(args[i + 1], out int parsed))
+            {
+                holdSeconds = Math.Clamp(parsed, 1, 300);
+            }
+        }
+
+        var internetManager = provider.GetRequiredService<IInternetConnectionManager>();
+        Console.WriteLine("Connecting and authenticating Windows client to PhoneKey backend...");
+        var snap = await internetManager.ConnectAsync();
+
+        Console.WriteLine($"State                     : {snap.State}");
+        Console.WriteLine($"Server URL                : {snap.ServerBaseUrl}");
+        Console.WriteLine($"Windows Device ID         : {snap.WindowsIdentity?.DeviceId ?? "None"}");
+        Console.WriteLine($"WebSocket Authenticated   : {snap.IsWebSocketAuthenticated}");
+        Console.WriteLine($"Paired Smartphones        : {snap.PairedSmartphoneIds.Count} (Online: {snap.OnlinePairedSmartphoneIds.Count})");
+        Console.WriteLine($"Status                    : {snap.StatusMessage}");
+
+        if (!snap.IsWebSocketAuthenticated)
+        {
+            Console.Error.WriteLine($"Connection failed: {snap.LastError ?? snap.StatusMessage}");
+            return 1;
+        }
+
+        var healthDuring = await internetManager.TestServerConnectionAsync();
+        if (healthDuring is not null)
+        {
+            Console.WriteLine($"Live Health Active WS     : {healthDuring.ActiveWebSocketConnections}");
+        }
+
+        Console.WriteLine($"Holding authenticated WebSocket open for {holdSeconds}s...");
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(holdSeconds), cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Clean interrupt
+        }
+
+        await internetManager.DisconnectAsync();
+        await Task.Delay(250);
+        var healthAfter = await internetManager.TestServerConnectionAsync();
+        Console.WriteLine($"Disconnected cleanly. Post-disconnect Active WS: {healthAfter?.ActiveWebSocketConnections.ToString() ?? "Unknown"}");
+        return 0;
     }
 
     private static int RunVersion(IServiceProvider provider)
@@ -126,18 +226,17 @@ public static class Program
         }
 
         var devices = await store.GetAllAsync();
-        Console.WriteLine($"=== Registered Trusted Devices ({devices.Count}) ===");
+        Console.WriteLine($"=== Locally Pinned Trusted Smartphones ({devices.Count}) ===");
         if (devices.Count == 0)
         {
-            Console.WriteLine("No registered smartphones found (Status: Not Registered).");
-            Console.WriteLine("Note: Interactive BLE key registration requires Android Phase 02 BLE peripheral support.");
+            Console.WriteLine("No smartphones paired locally (Status: Not Paired).");
             return 0;
         }
 
         foreach (var d in devices)
         {
             Console.WriteLine($"- {d.Name} [{d.DeviceId}]");
-            Console.WriteLine($"    Status       : {(d.IsEnabled ? "Enabled" : "Disabled")} | Connection: {d.ConnectionState}");
+            Console.WriteLine($"    Status       : {(d.IsEnabled ? "Enabled" : "Disabled")}");
             Console.WriteLine($"    Registered   : {d.RegisteredAtUtc:u}");
             Console.WriteLine($"    Last Verified: {(d.LastVerifiedAuthUtc.HasValue ? d.LastVerifiedAuthUtc.Value.ToString("u") : "Never")}");
             Console.WriteLine($"    Key Format   : {d.PublicKey.Algorithm} ({d.PublicKey.Format})");
@@ -164,8 +263,8 @@ public static class Program
         Console.WriteLine($"Bluetooth Capability: {capability.StatusSummary}");
         if (!capability.CanScanBle)
         {
-            Console.Error.WriteLine($"Cannot run BLE scan: {capability.DiagnosticError ?? capability.StatusSummary}");
-            return 1;
+            Console.WriteLine("Bluetooth unavailable — Internet connection supported.");
+            return 0;
         }
 
         Console.WriteLine($"Scanning real Windows BLE advertisements for {seconds} seconds...");
@@ -194,17 +293,9 @@ public static class Program
         Console.WriteLine($"Discovered {devices.Count} BLE advertisement source(s):");
         foreach (var d in devices.Take(30))
         {
-            string tag = d.AdvertisesPhoneKeyService ? " [PhoneKey Service]" : string.Empty;
-            Console.WriteLine($"  {d.DeviceIdentifier} | RSSI: {d.SignalStrengthDbm,4} dBm | Connectable: {(d.IsConnectable ? "Yes" : "No "),3} | {d.Name}{tag}");
+            Console.WriteLine($"  {d.DeviceIdentifier} | RSSI: {d.SignalStrengthDbm,4} dBm | Connectable: {(d.IsConnectable ? "Yes" : "No "),3} | {d.Name}");
         }
 
-        if (devices.Count > 30)
-        {
-            Console.WriteLine($"  ... and {devices.Count - 30} additional device(s).");
-        }
-
-        Console.WriteLine();
-        Console.WriteLine("Note: RSSI is an approximate radio signal only, never proximity proof. Nearby devices are never trusted automatically.");
         return 0;
     }
 
@@ -319,10 +410,13 @@ public static class Program
         Console.WriteLine("Usage: PhoneKey.Cli <command> [options]");
         Console.WriteLine();
         Console.WriteLine("Commands:");
-        Console.WriteLine("  status                          Display system, Bluetooth, trusted-store, and integration status");
+        Console.WriteLine("  status                          Display system, internet backend, optional Bluetooth, and security status");
         Console.WriteLine("  version                         Display application, runtime, and protocol version");
-        Console.WriteLine("  devices                         List registered trusted smartphones (public keys only)");
-        Console.WriteLine("  scan [--seconds N]              Run a live Windows BLE advertisement scan (default: 8s)");
+        Console.WriteLine("  server-health                   Probe configured PhoneKey backend /api/v1/health endpoint");
+        Console.WriteLine("  register                        Register this Windows device with ECDSA P-256 Proof-of-Possession");
+        Console.WriteLine("  connect [--seconds N]           Establish live authenticated WebSocket session and verify health count");
+        Console.WriteLine("  devices                         List locally pinned trusted smartphones (public keys only)");
+        Console.WriteLine("  scan [--seconds N]              Run optional live Windows BLE advertisement scan (default: 8s)");
         Console.WriteLine("  generate-challenge [--device D] Generate a cryptographic single-use challenge and canonical digest");
         Console.WriteLine("  test-auth                       Run the 12-scenario DEVELOPMENT SIMULATION authentication suite");
         Console.WriteLine("  diagnostics [--export]          Print diagnostics and optionally export a non-sensitive JSON snapshot");

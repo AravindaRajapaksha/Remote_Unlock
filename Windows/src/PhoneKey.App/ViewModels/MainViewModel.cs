@@ -12,10 +12,12 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
     private readonly IActivityHistoryStore _activityHistory;
     private readonly IDeviceDiscoveryService _discoveryService;
     private readonly ISystemInfoProvider _systemInfo;
+    private readonly IInternetConnectionManager _internetManager;
 
     private string _activePageKey = "Dashboard";
     private ViewModelBase _currentPageViewModel;
     private string _trayConnectionSummary = "Disconnected • Windows Unlock Not Implemented";
+    private volatile bool _minimizeToSystemTrayCached = true;
 
     public MainViewModel(
         ISystemInfoProvider systemInfo,
@@ -23,9 +25,12 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
         IDeviceDiscoveryService discoveryService,
         ITrustedDeviceStore deviceStore,
         DeviceRegistrationService registrationService,
-        IPairingService pairingService,
         IAuthenticationEngine authEngine,
+        AuthenticationEngine concreteAuthEngine,
         IPhoneKeyTransport transport,
+        IInternetConnectionManager internetManager,
+        IInternetPairingService internetPairingService,
+        IWindowsDeviceIdentityStore identityStore,
         ISettingsStore settingsStore,
         IActivityHistoryStore activityHistory,
         IStartupManager startupManager,
@@ -37,10 +42,18 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
         _settingsStore = settingsStore;
         _activityHistory = activityHistory;
         _discoveryService = discoveryService;
+        _internetManager = internetManager;
 
         ApplicationVersion = $"v{systemInfo.GetSystemInfo().ApplicationVersion}";
 
-        Bluetooth = new BluetoothViewModel(discoveryService, bluetoothScanner, settingsStore);
+        Connections = new ConnectionsViewModel(
+            internetManager,
+            identityStore,
+            discoveryService,
+            bluetoothScanner,
+            settingsStore,
+            () => UpdateTraySummary());
+
         Dashboard = new DashboardViewModel(
             systemInfo,
             bluetoothScanner,
@@ -48,13 +61,15 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
             authEngine,
             transport,
             settingsStore,
-            NavigateTo,
-            () => Bluetooth.StartScanAsync());
+            internetManager,
+            identityStore,
+            NavigateTo);
 
         Devices = new DevicesViewModel(
             registrationService,
-            pairingService,
             deviceStore,
+            internetManager,
+            internetPairingService,
             () => _ = RefreshAllAsync());
 
         Authentication = new AuthenticationViewModel(
@@ -63,6 +78,7 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
             settingsStore,
             systemInfo,
             transport,
+            internetManager,
             activityHistory);
 
         ActivityHistory = new ActivityHistoryViewModel(activityHistory);
@@ -72,6 +88,7 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
             startupManager,
             deviceStore,
             proximityEvaluator,
+            concreteAuthEngine,
             diagnosticsExporter,
             paths,
             () => _ = RefreshAllAsync(),
@@ -87,13 +104,15 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
         });
 
         _discoveryService.ProximityUpdated += (_, snap) => Dashboard.UpdateProximity(snap);
+        _internetManager.SnapshotChanged += (_, _) => UpdateTraySummary();
     }
 
     public string ApplicationVersion { get; }
+    public bool MinimizeToSystemTrayCached => _minimizeToSystemTrayCached;
 
     public DashboardViewModel Dashboard { get; }
     public DevicesViewModel Devices { get; }
-    public BluetoothViewModel Bluetooth { get; }
+    public ConnectionsViewModel Connections { get; }
     public AuthenticationViewModel Authentication { get; }
     public ActivityHistoryViewModel ActivityHistory { get; }
     public SettingsViewModel Settings { get; }
@@ -110,7 +129,7 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
             {
                 OnPropertyChanged(nameof(IsDashboardActive));
                 OnPropertyChanged(nameof(IsDevicesActive));
-                OnPropertyChanged(nameof(IsBluetoothActive));
+                OnPropertyChanged(nameof(IsConnectionsActive));
                 OnPropertyChanged(nameof(IsAuthenticationActive));
                 OnPropertyChanged(nameof(IsActivityHistoryActive));
                 OnPropertyChanged(nameof(IsSettingsActive));
@@ -121,7 +140,7 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
 
     public bool IsDashboardActive => ActivePageKey == "Dashboard";
     public bool IsDevicesActive => ActivePageKey == "Devices";
-    public bool IsBluetoothActive => ActivePageKey == "Bluetooth";
+    public bool IsConnectionsActive => ActivePageKey == "Connections";
     public bool IsAuthenticationActive => ActivePageKey == "Authentication";
     public bool IsActivityHistoryActive => ActivePageKey == "ActivityHistory";
     public bool IsSettingsActive => ActivePageKey == "Settings";
@@ -142,40 +161,62 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
     public async Task InitializeAsync()
     {
         var sys = _systemInfo.GetSystemInfo();
+        var settings = await _settingsStore.LoadAsync();
+        _minimizeToSystemTrayCached = settings.MinimizeToSystemTray;
+
         await _activityHistory.RecordAsync(
             ActivityCategory.System,
             ActivityOutcome.Info,
             "Application Started",
-            $"PhoneKey Desktop v{sys.ApplicationVersion} launched on {sys.ComputerName} ({sys.WindowsVersion}).");
+            $"PhoneKey Desktop v{sys.ApplicationVersion} launched on {sys.ComputerName} ({sys.WindowsVersion}) in {settings.ConnectionMode} mode.");
 
         await RefreshAllAsync();
+
+        if (settings.AutoConnectOnStartup && !settings.PreferBackgroundServiceConnection)
+        {
+            _ = _internetManager.ConnectAsync();
+        }
     }
 
     public async Task RefreshAllAsync()
     {
+        var settings = await _settingsStore.LoadAsync();
+        _minimizeToSystemTrayCached = settings.MinimizeToSystemTray;
+
         await Dashboard.RefreshAsync();
         await Devices.LoadDevicesAsync();
-        await Bluetooth.RefreshCapabilitiesAndListAsync();
+        await Connections.RefreshAllAsync();
         await Authentication.RefreshAsync();
         await ActivityHistory.LoadAsync();
         await Settings.LoadAsync();
 
-        TrayConnectionSummary = $"{Dashboard.ConnectionStatus} • {Dashboard.BluetoothAvailability}";
+        UpdateTraySummary();
     }
 
-    public async Task<bool> ShouldMinimizeToTrayAsync()
+    public async Task ShutdownAsync()
     {
-        var settings = await _settingsStore.LoadAsync();
-        return settings.MinimizeToSystemTray;
+        try
+        {
+            await _internetManager.DisconnectAsync();
+        }
+        catch
+        {
+            // Best-effort graceful disconnect on app exit
+        }
     }
 
     public void NavigateTo(string pageKey)
     {
+        if (string.Equals(pageKey, "Bluetooth", StringComparison.OrdinalIgnoreCase))
+        {
+            pageKey = "Connections";
+        }
+
         ActivePageKey = pageKey;
         CurrentPageViewModel = pageKey switch
         {
             "Devices" => Devices,
-            "Bluetooth" => Bluetooth,
+            "Connections" => Connections,
             "Authentication" => Authentication,
             "ActivityHistory" => ActivityHistory,
             "Settings" => Settings,
@@ -187,7 +228,7 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
         {
             "Dashboard" => Dashboard.RefreshAsync(),
             "Devices" => Devices.LoadDevicesAsync(),
-            "Bluetooth" => Bluetooth.RefreshCapabilitiesAndListAsync(),
+            "Connections" => Connections.RefreshAllAsync(),
             "Authentication" => Authentication.RefreshAsync(),
             "ActivityHistory" => ActivityHistory.LoadAsync(),
             "Settings" => Settings.LoadAsync(),
@@ -195,8 +236,15 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
         };
     }
 
+    private void UpdateTraySummary()
+    {
+        var snap = _internetManager.CurrentSnapshot;
+        TrayConnectionSummary = $"{ConnectionsViewModel.FormatInternetState(snap.State)} • {snap.ConnectionMode}";
+    }
+
     public void Dispose()
     {
+        Devices.Dispose();
         Authentication.Dispose();
     }
 }

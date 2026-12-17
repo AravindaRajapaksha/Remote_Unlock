@@ -13,6 +13,7 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
     private readonly ISettingsStore _settingsStore;
     private readonly ISystemInfoProvider _systemInfo;
     private readonly IPhoneKeyTransport _transport;
+    private readonly IInternetConnectionManager _internetManager;
     private readonly IActivityHistoryStore _activityHistory;
     private readonly DispatcherTimer _countdownTimer;
 
@@ -36,6 +37,7 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         ISettingsStore settingsStore,
         ISystemInfoProvider systemInfo,
         IPhoneKeyTransport transport,
+        IInternetConnectionManager internetManager,
         IActivityHistoryStore activityHistory)
     {
         _authEngine = authEngine;
@@ -43,6 +45,7 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         _settingsStore = settingsStore;
         _systemInfo = systemInfo;
         _transport = transport;
+        _internetManager = internetManager;
         _activityHistory = activityHistory;
 
         SimulationResults = new ObservableCollection<SimulationScenarioResult>();
@@ -55,9 +58,15 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         RunSingleScenarioCommand = new AsyncRelayCommand(RunSingleScenarioAsync, _ => IsSimulatorEnabled);
 
         _authEngine.StateChanged += (_, s) => Dispatch(() => RefreshEngineSnapshot(s));
+        _internetManager.SnapshotChanged += (_, _) => Dispatch(() => _ = RefreshAsync());
+        _internetManager.RemoteAuthenticationCompleted += (_, outcome) => Dispatch(() =>
+        {
+            LastVerificationResult = $"{outcome.Status}: {outcome.Message}";
+            RefreshEngineSnapshot(_authEngine.CurrentState);
+        });
         _activityHistory.EntryRecorded += (_, entry) =>
         {
-            if (entry.Category is ActivityCategory.Authentication or ActivityCategory.Security or ActivityCategory.Simulator)
+            if (entry.Category is ActivityCategory.Authentication or ActivityCategory.Security or ActivityCategory.Simulator or ActivityCategory.Internet or ActivityCategory.Pairing)
             {
                 Dispatch(() =>
                 {
@@ -139,13 +148,14 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         var selected = devices.FirstOrDefault(d => d.DeviceId == settings.SelectedRegisteredDeviceId)
                        ?? devices.FirstOrDefault();
 
+        var netSnap = _internetManager.CurrentSnapshot;
         SelectedPhoneName = selected is not null
             ? $"{selected.Name} ({(selected.IsEnabled ? "Enabled" : "Disabled")})"
-            : "Not Registered";
+            : "Not Paired";
 
-        ConnectionStatus = _transport.IsProtocolSupportedByPeer
-            ? "Connected"
-            : "Disconnected — Android Phase 02 BLE GATT protocol pending";
+        ConnectionStatus = netSnap.IsWebSocketAuthenticated
+            ? $"Relay Connected & Authenticated ({netSnap.OnlinePairedSmartphoneIds.Count} paired smartphone online; Android Phase 05 pending)"
+            : $"Relay {ConnectionsViewModel.FormatInternetState(netSnap.State)} — Android Phase 05 integration pending";
 
         CanRequestRealFingerprint = selected is { IsEnabled: true, ConnectionState: DeviceConnectionState.Connected }
                                     && _transport.IsProtocolSupportedByPeer;

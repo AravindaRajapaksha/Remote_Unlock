@@ -106,9 +106,9 @@ public partial class MainWindow : Window
         });
     }
 
-    private async void OnWindowStateChanged(object? sender, EventArgs e)
+    private void OnWindowStateChanged(object? sender, EventArgs e)
     {
-        if (WindowState == WindowState.Minimized && await _viewModel.ShouldMinimizeToTrayAsync())
+        if (WindowState == WindowState.Minimized && _viewModel.MinimizeToSystemTrayCached)
         {
             Hide();
         }
@@ -122,9 +122,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Respect user's MinimizeToSystemTray preference cleanly
-        bool minimizeToTray = _viewModel.ShouldMinimizeToTrayAsync().GetAwaiter().GetResult();
-        if (minimizeToTray && _trayIcon is not null)
+        // Respect cached MinimizeToSystemTray preference without blocking the WPF UI thread
+        if (_viewModel.MinimizeToSystemTrayCached && _trayIcon is not null)
         {
             e.Cancel = true;
             Hide();
@@ -134,10 +133,11 @@ public partial class MainWindow : Window
         DisposeTrayIcon();
     }
 
-    public void ExitApplicationExplicitly()
+    public async void ExitApplicationExplicitly()
     {
         _isExplicitExit = true;
         DisposeTrayIcon();
+        await _viewModel.ShutdownAsync();
         _viewModel.Dispose();
         System.Windows.Application.Current.Shutdown();
     }

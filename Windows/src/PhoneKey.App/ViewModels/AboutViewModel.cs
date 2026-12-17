@@ -25,9 +25,9 @@ public sealed class AboutViewModel : ViewModelBase
     public string ProposedGattUuid { get; }
     public string TargetEcosystem => "Samsung Galaxy S21 FE (Android) ↔ Lenovo V14 (Windows 11)";
     public string SecuritySummary =>
-        "PhoneKey uses biometric-backed ECDSA P-256 cryptographic challenge-response authentication. " +
-        "Windows stores only trusted public keys protected by DPAPI-keyed HMAC-SHA256 integrity checks. " +
+        "PhoneKey uses biometric-backed ECDSA P-256 cryptographic challenge-response authentication over HTTPS/WSS internet relay (with optional local Bluetooth). " +
+        "Windows device identity private keys are protected by Windows CNG / DPAPI and never leave the device; trusted smartphone public keys are protected by DPAPI-keyed HMAC-SHA256 integrity checks. " +
         "Raw fingerprint data, Android private keys, and Windows passwords are never stored or transmitted.";
     public string CurrentPhaseNotice =>
-        "Windows Foundation & Authentication Engine Complete • Android Phase 02 BLE GATT Peripheral Pending • Windows Credential Provider Unlock Not Yet Implemented.";
+        "Phase 04 Windows Internet Integration Complete (REST PoP + Authenticated WebSocket + QR Pairing) • Android Phase 05 Internet/Keystore Integration Pending • Windows Credential Provider Unlock Not Yet Implemented.";
 }

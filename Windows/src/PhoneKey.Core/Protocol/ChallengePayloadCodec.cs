@@ -88,6 +88,28 @@ public static class ChallengePayloadCodec
         _ => throw new ArgumentOutOfRangeException(nameof(purpose), purpose, "Unknown authentication purpose.")
     };
 
+    public static bool TryParsePurposeToken(string? wireToken, out AuthenticationPurpose purpose)
+    {
+        switch (wireToken?.Trim().ToUpperInvariant())
+        {
+            case "WORKSTATION_UNLOCK":
+                purpose = AuthenticationPurpose.WorkstationUnlock;
+                return true;
+            case "SESSION_VERIFICATION":
+                purpose = AuthenticationPurpose.SessionVerification;
+                return true;
+            case "DEVICE_PAIRING_CONFIRMATION":
+                purpose = AuthenticationPurpose.DevicePairingConfirmation;
+                return true;
+            case "DEVELOPMENT_SIMULATION":
+                purpose = AuthenticationPurpose.DevelopmentSimulation;
+                return true;
+            default:
+                purpose = default;
+                return false;
+        }
+    }
+
     private static int WriteLengthPrefixed(Span<byte> target, int offset, ReadOnlySpan<byte> value)
     {
         if (value.Length > ushort.MaxValue)

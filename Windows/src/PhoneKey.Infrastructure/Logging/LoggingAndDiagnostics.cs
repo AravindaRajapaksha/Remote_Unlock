@@ -88,19 +88,22 @@ public sealed class DiagnosticsExporter
     private readonly IBluetoothScanner _scanner;
     private readonly ITrustedDeviceStore _deviceStore;
     private readonly IActivityHistoryStore _activityStore;
+    private readonly IInternetConnectionManager? _internetConnection;
 
     public DiagnosticsExporter(
         AppDataPaths paths,
         ISystemInfoProvider systemInfo,
         IBluetoothScanner scanner,
         ITrustedDeviceStore deviceStore,
-        IActivityHistoryStore activityStore)
+        IActivityHistoryStore activityStore,
+        IInternetConnectionManager? internetConnection = null)
     {
         _paths = paths;
         _systemInfo = systemInfo;
         _scanner = scanner;
         _deviceStore = deviceStore;
         _activityStore = activityStore;
+        _internetConnection = internetConnection;
     }
 
     public async Task<string> ExportNonSensitiveDiagnosticsAsync(CancellationToken ct = default)
@@ -110,13 +113,37 @@ public sealed class DiagnosticsExporter
         bool storeIntegrityOk = await _deviceStore.VerifyStoreIntegrityAsync(ct);
         var devices = storeIntegrityOk ? await _deviceStore.GetAllAsync(ct) : Array.Empty<PhoneKey.Core.Models.RegisteredDevice>();
         var recentEvents = await _activityStore.GetRecentAsync(50, ct);
+        var net = _internetConnection?.CurrentSnapshot;
 
         var snapshot = new
         {
             GeneratedAtUtc = DateTimeOffset.UtcNow,
             Product = "PhoneKey (Nuranova Solutions)",
-            Note = "Non-sensitive diagnostics snapshot. Contains no private keys, passwords, or biometric data.",
+            Note = "Non-sensitive diagnostics snapshot. Contains no private keys, session tokens, pairing secrets, passwords, or biometric data.",
             System = sys,
+            Internet = net is null ? null : new
+            {
+                State = net.State.ToString(),
+                net.ServerBaseUrl,
+                ConnectionMode = net.ConnectionMode.ToString(),
+                net.IsServerReachable,
+                net.IsDeviceRegistered,
+                net.IsSessionAuthenticated,
+                net.IsWebSocketConnected,
+                net.IsWebSocketAuthenticated,
+                net.IsConnectionOwner,
+                ServerVersion = net.LastHealth?.Version,
+                Database = net.LastHealth?.Database,
+                DatabaseProvider = net.LastHealth?.DatabaseProvider,
+                ProtocolVersion = net.LastHealth?.ProtocolVersion,
+                WindowsDeviceId = net.WindowsIdentity?.DeviceId,
+                WindowsPublicKeyFingerprint = net.WindowsIdentity?.PublicKeyFingerprint,
+                KeyStorageProvider = net.WindowsIdentity?.KeyStorageProvider,
+                PairedSmartphoneCount = net.PairedSmartphoneIds.Count,
+                OnlinePairedSmartphoneCount = net.OnlinePairedSmartphoneIds.Count,
+                net.LastSuccessfulConnectionUtc,
+                net.StatusMessage
+            },
             Bluetooth = bt,
             TrustedStore = new
             {
@@ -135,7 +162,7 @@ public sealed class DiagnosticsExporter
                 })
             },
             WindowsUnlockStatus = "Not Implemented (Credential Provider intentionally deferred to reviewed later phase)",
-            AndroidBleGattStatus = "Pending Android Phase 02 BLE peripheral & Keystore integration",
+            AndroidIntegrationStatus = "Pending Android Internet/WebSocket & Keystore Phase 05 integration",
             RecentActivityCount = recentEvents.Count,
             RecentActivity = recentEvents
         };

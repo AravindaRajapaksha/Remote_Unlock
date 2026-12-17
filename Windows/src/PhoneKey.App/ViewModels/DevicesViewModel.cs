@@ -1,19 +1,29 @@
 using System.Collections.ObjectModel;
+using System.IO;
 using System.Windows;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using PhoneKey.Core.Authentication;
 using PhoneKey.Core.Interfaces;
 using PhoneKey.Core.Models;
+using QRCoder;
 
 namespace PhoneKey.App.ViewModels;
 
-public sealed class DevicesViewModel : ViewModelBase
+/// <summary>
+/// Manages paired/trusted smartphones (locally HMAC-pinned public keys synced with the PhoneKey
+/// backend server) and interactive short-lived QR-code pairing sessions with explicit user approval.
+/// </summary>
+public sealed class DevicesViewModel : ViewModelBase, IDisposable
 {
     private readonly DeviceRegistrationService _registrationService;
-    private readonly IPairingService _pairingService;
     private readonly ITrustedDeviceStore _store;
+    private readonly IInternetConnectionManager _internetManager;
+    private readonly IInternetPairingService _internetPairingService;
     private readonly Action _onDevicesChanged;
+    private readonly DispatcherTimer _pairingCountdownTimer;
 
-    private RegisteredDevice? _selectedDevice;
+    private DeviceListItem? _selectedDevice;
     private string _statusMessage = string.Empty;
     private bool _hasError;
     private bool _showManualRegistrationForm;
@@ -22,35 +32,82 @@ public sealed class DevicesViewModel : ViewModelBase
     private string _newDeviceBluetoothAddress = string.Empty;
     private string _newPublicKeySpkiBase64 = string.Empty;
     private string _renameInput = string.Empty;
-    private string _inspectedKeySummary = "Select a registered device to inspect its validated X.509 ECDSA P-256 public key.";
+    private string _inspectedKeySummary = "Select a registered smartphone to inspect its validated X.509 ECDSA P-256 public key.";
+
+    // QR Pairing UI state
+    private PairingSessionInfo? _activePairingSession;
+    private BitmapImage? _qrCodeImage;
+    private string _pairingStatusText = "Connect to the PhoneKey server and click 'Create QR Pairing Session' to pair a smartphone.";
+    private string _pairingCountdownText = "--";
+    private IncomingPairingClaim? _pendingClaim;
+    private string _pendingClaimDetails = string.Empty;
+
+    public sealed class DeviceListItem
+    {
+        public required string DeviceId { get; init; }
+        public required string Name { get; init; }
+        public required string DeviceType { get; init; }
+        public required DateTimeOffset RegisteredAtUtc { get; init; }
+        public DateTimeOffset? LastVerifiedAuthUtc { get; init; }
+        public bool IsEnabled { get; init; }
+        public bool IsRevoked { get; init; }
+        public bool IsOnline { get; init; }
+        public bool IsLocallyPinned { get; init; }
+        public required string PublicKeyFingerprint { get; init; }
+        public string? PublicKeyAlgorithm { get; init; }
+        public string? PublicKeyFormat { get; init; }
+        public bool AttestationVerified { get; init; }
+        public string? BluetoothAddress { get; init; }
+
+        public string OnlineStatusLabel => IsRevoked
+            ? "Revoked"
+            : (IsOnline ? "Online" : (IsLocallyPinned ? "Offline (Pinned)" : "Offline (Server)"));
+
+        public string TrustSourceLabel => IsLocallyPinned ? "Pinned Locally (HMAC)" : "Server Only (Unpinned)";
+    }
 
     public DevicesViewModel(
         DeviceRegistrationService registrationService,
-        IPairingService pairingService,
         ITrustedDeviceStore store,
+        IInternetConnectionManager internetManager,
+        IInternetPairingService internetPairingService,
         Action onDevicesChanged)
     {
         _registrationService = registrationService;
-        _pairingService = pairingService;
         _store = store;
+        _internetManager = internetManager;
+        _internetPairingService = internetPairingService;
         _onDevicesChanged = onDevicesChanged;
 
-        Devices = new ObservableCollection<RegisteredDevice>();
-        PairingAvailabilityNotice = pairingService.AvailabilityNotice;
+        Devices = new ObservableCollection<DeviceListItem>();
 
         RefreshCommand = new AsyncRelayCommand(LoadDevicesAsync);
-        StartBlePairingCommand = new AsyncRelayCommand(StartBlePairingAsync);
+        CreatePairingSessionCommand = new AsyncRelayCommand(CreatePairingSessionAsync);
+        CancelPairingSessionCommand = new AsyncRelayCommand(CancelPairingSessionAsync, () => HasActivePairingSession);
+        ApprovePairingClaimCommand = new AsyncRelayCommand(ApprovePendingClaimAsync, () => HasPendingClaim);
+        RejectPairingClaimCommand = new RelayCommand(RejectPendingClaim, () => HasPendingClaim);
+
         ToggleManualFormCommand = new RelayCommand(() => ShowManualRegistrationForm = !ShowManualRegistrationForm);
         RegisterPublicKeyCommand = new AsyncRelayCommand(RegisterManualPublicKeyAsync);
-        RenameDeviceCommand = new AsyncRelayCommand(RenameSelectedDeviceAsync, () => SelectedDevice is not null);
-        ToggleEnabledCommand = new AsyncRelayCommand(ToggleSelectedEnabledAsync, () => SelectedDevice is not null);
-        RemoveDeviceCommand = new AsyncRelayCommand(RemoveSelectedDeviceAsync, () => SelectedDevice is not null);
+        RenameDeviceCommand = new AsyncRelayCommand(RenameSelectedDeviceAsync, () => SelectedDevice is not null && !SelectedDevice.IsRevoked);
+        ToggleEnabledCommand = new AsyncRelayCommand(ToggleSelectedEnabledAsync, () => SelectedDevice is not null && !SelectedDevice.IsRevoked);
+        RemoveDeviceCommand = new AsyncRelayCommand(RevokeAndRemoveSelectedDeviceAsync, () => SelectedDevice is not null);
+
+        _internetPairingService.PairingClaimReceived += (_, claim) => Dispatch(() => ApplyPendingClaim(claim));
+        _internetPairingService.ActiveSessionChanged += (_, session) => Dispatch(() => ApplyPairingSession(session));
+        _internetManager.PairedDeviceStatusChanged += (_, _) => Dispatch(() => _ = LoadDevicesAsync());
+
+        _pairingCountdownTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _pairingCountdownTimer.Tick += (_, _) => UpdatePairingCountdown();
+        _pairingCountdownTimer.Start();
     }
 
-    public ObservableCollection<RegisteredDevice> Devices { get; }
-    public string PairingAvailabilityNotice { get; }
+    public ObservableCollection<DeviceListItem> Devices { get; }
 
-    public RegisteredDevice? SelectedDevice
+    public string AndroidIntegrationNotice =>
+        "Android Phase 05 Internet & QR-code pairing integration is pending. You can generate live short-lived QR sessions against the backend server now; paired smartphone public keys are pinned locally only after explicit Windows approval.";
+
+    public DeviceListItem? SelectedDevice
     {
         get => _selectedDevice;
         set
@@ -83,8 +140,20 @@ public sealed class DevicesViewModel : ViewModelBase
     public string RenameInput { get => _renameInput; set => SetProperty(ref _renameInput, value); }
     public string InspectedKeySummary { get => _inspectedKeySummary; private set => SetProperty(ref _inspectedKeySummary, value); }
 
+    // QR Pairing properties
+    public bool HasActivePairingSession => _activePairingSession is not null;
+    public string ActivePairingId => _activePairingSession?.PairingId ?? "--";
+    public BitmapImage? QrCodeImage { get => _qrCodeImage; private set => SetProperty(ref _qrCodeImage, value); }
+    public string PairingStatusText { get => _pairingStatusText; private set => SetProperty(ref _pairingStatusText, value); }
+    public string PairingCountdownText { get => _pairingCountdownText; private set => SetProperty(ref _pairingCountdownText, value); }
+    public bool HasPendingClaim => _pendingClaim is not null;
+    public string PendingClaimDetails { get => _pendingClaimDetails; private set => SetProperty(ref _pendingClaimDetails, value); }
+
     public AsyncRelayCommand RefreshCommand { get; }
-    public AsyncRelayCommand StartBlePairingCommand { get; }
+    public AsyncRelayCommand CreatePairingSessionCommand { get; }
+    public AsyncRelayCommand CancelPairingSessionCommand { get; }
+    public AsyncRelayCommand ApprovePairingClaimCommand { get; }
+    public RelayCommand RejectPairingClaimCommand { get; }
     public RelayCommand ToggleManualFormCommand { get; }
     public AsyncRelayCommand RegisterPublicKeyCommand { get; }
     public AsyncRelayCommand RenameDeviceCommand { get; }
@@ -99,43 +168,272 @@ public sealed class DevicesViewModel : ViewModelBase
             if (!ok)
             {
                 HasError = true;
-                StatusMessage = "CRITICAL: Trusted device store HMAC integrity verification failed. Unauthorized modification detected.";
+                StatusMessage = "CRITICAL: Local trusted device store HMAC integrity verification failed (fail-closed).";
                 Devices.Clear();
                 OnPropertyChanged(nameof(HasNoDevices));
                 return;
             }
 
-            var list = await _registrationService.GetRegisteredDevicesAsync();
+            var localDevices = await _registrationService.GetRegisteredDevicesAsync();
+            var serverMap = new Dictionary<string, ServerDeviceSummary>(StringComparer.Ordinal);
+            bool syncedFromServer = false;
+
+            if (_internetManager.CurrentSnapshot.IsSessionAuthenticated)
+            {
+                try
+                {
+                    var remoteDevices = await _internetManager.RefreshServerDevicesAsync();
+                    foreach (var rd in remoteDevices.Where(d => string.Equals(d.DeviceType, "ANDROID", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        serverMap[rd.DeviceId] = rd;
+                    }
+                    syncedFromServer = true;
+                }
+                catch
+                {
+                    // Fall back cleanly to local HMAC store when offline
+                }
+            }
+
             string? selectedId = SelectedDevice?.DeviceId;
+            var merged = new List<DeviceListItem>();
+
+            foreach (var local in localDevices)
+            {
+                serverMap.TryGetValue(local.DeviceId, out var remote);
+                merged.Add(new DeviceListItem
+                {
+                    DeviceId = local.DeviceId,
+                    Name = local.Name,
+                    DeviceType = "ANDROID",
+                    RegisteredAtUtc = local.RegisteredAtUtc,
+                    LastVerifiedAuthUtc = local.LastVerifiedAuthUtc,
+                    IsEnabled = local.IsEnabled && (remote?.IsEnabled ?? true),
+                    IsRevoked = remote?.IsRevoked ?? false,
+                    IsOnline = remote?.IsOnline ?? _internetManager.CurrentSnapshot.OnlinePairedSmartphoneIds.Contains(local.DeviceId, StringComparer.Ordinal),
+                    IsLocallyPinned = true,
+                    PublicKeyFingerprint = local.PublicKey.FingerprintSha256,
+                    PublicKeyAlgorithm = local.PublicKey.Algorithm,
+                    PublicKeyFormat = local.PublicKey.Format,
+                    AttestationVerified = local.PublicKey.AttestationVerified,
+                    BluetoothAddress = local.BluetoothAddress
+                });
+                serverMap.Remove(local.DeviceId);
+            }
+
+            // Show server-known owner Android devices not yet pinned locally (never auto-trusted!)
+            foreach (var remote in serverMap.Values)
+            {
+                merged.Add(new DeviceListItem
+                {
+                    DeviceId = remote.DeviceId,
+                    Name = remote.DisplayName,
+                    DeviceType = remote.DeviceType,
+                    RegisteredAtUtc = remote.RegisteredAtUtc,
+                    LastVerifiedAuthUtc = null,
+                    IsEnabled = remote.IsEnabled,
+                    IsRevoked = remote.IsRevoked,
+                    IsOnline = remote.IsOnline,
+                    IsLocallyPinned = false,
+                    PublicKeyFingerprint = remote.PublicKeyFingerprint,
+                    PublicKeyAlgorithm = remote.PublicKeyAlgorithm,
+                    PublicKeyFormat = remote.PublicKeyFormat,
+                    AttestationVerified = false
+                });
+            }
 
             Devices.Clear();
-            foreach (var d in list)
+            foreach (var item in merged)
             {
-                Devices.Add(d);
+                Devices.Add(item);
             }
 
             SelectedDevice = Devices.FirstOrDefault(d => d.DeviceId == selectedId) ?? Devices.FirstOrDefault();
             OnPropertyChanged(nameof(HasNoDevices));
             HasError = false;
-            if (string.IsNullOrWhiteSpace(StatusMessage))
-            {
-                StatusMessage = Devices.Count == 0
-                    ? "No smartphones registered yet. Trusted-device HMAC store integrity verified."
-                    : $"Loaded {Devices.Count} registered device(s) from integrity-protected store.";
-            }
+            StatusMessage = Devices.Count == 0
+                ? (syncedFromServer
+                    ? "No smartphones paired yet (Status: Not Paired). Create a QR pairing session once Android Phase 05 is ready."
+                    : "No smartphones registered locally. Local HMAC store integrity verified.")
+                : $"Loaded {Devices.Count} smartphone record(s) ({(syncedFromServer ? "synced with backend server" : "local HMAC store")}).";
         }
         catch (Exception ex)
         {
             HasError = true;
-            StatusMessage = $"Unable to load trusted devices: {ex.Message}";
+            StatusMessage = $"Unable to load devices: {ex.Message}";
         }
     }
 
-    private async Task StartBlePairingAsync()
+    private async Task CreatePairingSessionAsync()
     {
-        var result = await _pairingService.BeginPairingAsync("pending", "Pending Android Phase 02");
-        HasError = !result.Succeeded;
-        StatusMessage = result.Message;
+        try
+        {
+            if (!_internetManager.CurrentSnapshot.IsWebSocketAuthenticated)
+            {
+                var snap = await _internetManager.ConnectAsync();
+                if (!snap.IsWebSocketAuthenticated)
+                {
+                    HasError = true;
+                    PairingStatusText = $"Connect to the PhoneKey server first: {snap.StatusMessage}";
+                    StatusMessage = PairingStatusText;
+                    return;
+                }
+            }
+
+            var session = await _internetPairingService.CreatePairingSessionAsync(expiresInSeconds: 180);
+            ApplyPairingSession(session);
+            HasError = false;
+            StatusMessage = $"Short-lived QR pairing session '{session.PairingId}' created. Expires in 180s.";
+        }
+        catch (Exception ex)
+        {
+            HasError = true;
+            PairingStatusText = $"Unable to create pairing session: {ex.Message}";
+            StatusMessage = PairingStatusText;
+        }
+    }
+
+    private async Task CancelPairingSessionAsync()
+    {
+        await _internetPairingService.CancelActiveSessionAsync();
+        ApplyPairingSession(null);
+        PairingStatusText = "Pairing session cancelled.";
+        StatusMessage = PairingStatusText;
+    }
+
+    private async Task ApprovePendingClaimAsync()
+    {
+        if (_pendingClaim is null) return;
+
+        var confirm = System.Windows.MessageBox.Show(
+            $"Approve pairing with smartphone '{_pendingClaim.AndroidDisplayName}'?\n\n" +
+            $"Device ID:\n{_pendingClaim.AndroidDeviceId}\n\n" +
+            $"ECDSA P-256 Public Key SHA-256:\n{_pendingClaim.AndroidPublicKeyFingerprint}\n\n" +
+            "Verify this fingerprint matches your smartphone before approving.",
+            "Confirm Smartphone Pairing",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+
+        if (confirm != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            var registered = await _internetPairingService.ApprovePendingClaimAsync();
+            HasError = false;
+            PairingStatusText = $"Approved and locally pinned '{registered.Name}' ({registered.DeviceId}).";
+            StatusMessage = PairingStatusText;
+            ApplyPendingClaim(null);
+            ApplyPairingSession(null);
+            await LoadDevicesAsync();
+            _onDevicesChanged();
+        }
+        catch (Exception ex)
+        {
+            HasError = true;
+            PairingStatusText = $"Pairing approval rejected: {ex.Message}";
+            StatusMessage = PairingStatusText;
+        }
+    }
+
+    private void RejectPendingClaim()
+    {
+        _internetPairingService.RejectPendingClaim();
+        ApplyPendingClaim(null);
+        ApplyPairingSession(null);
+        PairingStatusText = "Incoming smartphone pairing claim rejected and session cancelled.";
+        StatusMessage = PairingStatusText;
+    }
+
+    private void ApplyPairingSession(PairingSessionInfo? session)
+    {
+        _activePairingSession = session;
+        if (session is null)
+        {
+            QrCodeImage = null;
+            PairingCountdownText = "--";
+            if (_pendingClaim is not null)
+            {
+                ApplyPendingClaim(null);
+            }
+        }
+        else
+        {
+            QrCodeImage = RenderQrCodeBitmap(session.QrPayloadJson);
+            PairingStatusText = session.Status == "CLAIM_RECEIVED"
+                ? $"Claim received for {session.PairingId} — inspect smartphone fingerprint below to approve or reject."
+                : $"Active QR session {session.PairingId}. Contains short-lived pairing metadata only (no private keys or session tokens).";
+            UpdatePairingCountdown();
+        }
+
+        OnPropertyChanged(nameof(HasActivePairingSession));
+        OnPropertyChanged(nameof(ActivePairingId));
+        CancelPairingSessionCommand.RaiseCanExecuteChanged();
+    }
+
+    private void ApplyPendingClaim(IncomingPairingClaim? claim)
+    {
+        _pendingClaim = claim;
+        PendingClaimDetails = claim is null
+            ? string.Empty
+            : $"Requesting Phone : {claim.AndroidDisplayName}\n" +
+              $"Android Device ID: {claim.AndroidDeviceId}\n" +
+              $"Pairing Session  : {claim.PairingId}\n" +
+              $"Public Key SHA256: {claim.AndroidPublicKeyFingerprint}";
+
+        OnPropertyChanged(nameof(HasPendingClaim));
+        ApprovePairingClaimCommand.RaiseCanExecuteChanged();
+        RejectPairingClaimCommand.RaiseCanExecuteChanged();
+    }
+
+    private void UpdatePairingCountdown()
+    {
+        if (_activePairingSession is null)
+        {
+            return;
+        }
+
+        var remaining = _activePairingSession.ExpiresAtUtc - DateTimeOffset.UtcNow;
+        if (remaining <= TimeSpan.Zero)
+        {
+            PairingCountdownText = "Expired";
+            PairingStatusText = $"Pairing session {_activePairingSession.PairingId} expired. Create a new QR session.";
+            QrCodeImage = null;
+            _activePairingSession = null;
+            ApplyPendingClaim(null);
+            OnPropertyChanged(nameof(HasActivePairingSession));
+            CancelPairingSessionCommand.RaiseCanExecuteChanged();
+        }
+        else
+        {
+            PairingCountdownText = $"{(int)Math.Ceiling(remaining.TotalSeconds)}s remaining";
+        }
+    }
+
+    private static BitmapImage? RenderQrCodeBitmap(string payloadText)
+    {
+        try
+        {
+            using var generator = new QRCodeGenerator();
+            using var qrData = generator.CreateQrCode(payloadText, QRCodeGenerator.ECCLevel.M);
+            using var pngCode = new PngByteQRCode(qrData);
+            byte[] pngBytes = pngCode.GetGraphic(8);
+
+            using var ms = new MemoryStream(pngBytes);
+            var bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.StreamSource = ms;
+            bitmap.EndInit();
+            bitmap.Freeze();
+            return bitmap;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private async Task RegisterManualPublicKeyAsync()
@@ -156,7 +454,7 @@ public sealed class DevicesViewModel : ViewModelBase
             ShowManualRegistrationForm = false;
 
             HasError = false;
-            StatusMessage = $"Registered '{registered.Name}' with validated ECDSA P-256 public key (Attestation: Not Yet Verified).";
+            StatusMessage = $"Registered '{registered.Name}' with validated ECDSA P-256 public key.";
             await LoadDevicesAsync();
             SelectedDevice = Devices.FirstOrDefault(d => d.DeviceId == registered.DeviceId);
             _onDevicesChanged();
@@ -173,14 +471,28 @@ public sealed class DevicesViewModel : ViewModelBase
         if (SelectedDevice is null) return;
         try
         {
-            var updated = await _registrationService.RenameDeviceAsync(SelectedDevice.DeviceId, RenameInput);
-            if (updated is not null)
+            string targetId = SelectedDevice.DeviceId;
+            if (SelectedDevice.IsLocallyPinned)
             {
-                HasError = false;
-                StatusMessage = $"Renamed device to '{updated.Name}'.";
-                await LoadDevicesAsync();
-                _onDevicesChanged();
+                await _registrationService.RenameDeviceAsync(targetId, RenameInput);
             }
+
+            if (_internetManager.CurrentSnapshot.IsSessionAuthenticated)
+            {
+                try
+                {
+                    await _internetManager.RenameServerDeviceAsync(targetId, RenameInput.Trim());
+                }
+                catch
+                {
+                    // Device may be local-only if manually imported without server registration
+                }
+            }
+
+            HasError = false;
+            StatusMessage = $"Renamed device '{targetId}' to '{RenameInput.Trim()}'.";
+            await LoadDevicesAsync();
+            _onDevicesChanged();
         }
         catch (Exception ex)
         {
@@ -194,15 +506,30 @@ public sealed class DevicesViewModel : ViewModelBase
         if (SelectedDevice is null) return;
         try
         {
+            string targetId = SelectedDevice.DeviceId;
             bool nextEnabled = !SelectedDevice.IsEnabled;
-            var updated = await _registrationService.SetDeviceEnabledAsync(SelectedDevice.DeviceId, nextEnabled);
-            if (updated is not null)
+
+            if (SelectedDevice.IsLocallyPinned)
             {
-                HasError = false;
-                StatusMessage = $"Device '{updated.Name}' is now {(updated.IsEnabled ? "enabled" : "disabled")}.";
-                await LoadDevicesAsync();
-                _onDevicesChanged();
+                await _registrationService.SetDeviceEnabledAsync(targetId, nextEnabled);
             }
+
+            if (_internetManager.CurrentSnapshot.IsSessionAuthenticated)
+            {
+                try
+                {
+                    await _internetManager.SetServerDeviceEnabledAsync(targetId, nextEnabled);
+                }
+                catch
+                {
+                    // Local-only device
+                }
+            }
+
+            HasError = false;
+            StatusMessage = $"Device '{SelectedDevice.Name}' is now {(nextEnabled ? "enabled" : "disabled")}.";
+            await LoadDevicesAsync();
+            _onDevicesChanged();
         }
         catch (Exception ex)
         {
@@ -211,13 +538,14 @@ public sealed class DevicesViewModel : ViewModelBase
         }
     }
 
-    private async Task RemoveSelectedDeviceAsync()
+    private async Task RevokeAndRemoveSelectedDeviceAsync()
     {
         if (SelectedDevice is null) return;
 
         var confirm = System.Windows.MessageBox.Show(
-            $"Permanently remove registered device '{SelectedDevice.Name}' and delete its stored public key?",
-            "Remove Trusted Device",
+            $"Revoke and remove smartphone '{SelectedDevice.Name}' ({SelectedDevice.DeviceId})?\n\n" +
+            "This deletes its pinned public key locally and revokes its pairing/sessions on the backend server if connected.",
+            "Revoke & Remove Device",
             MessageBoxButton.YesNo,
             MessageBoxImage.Warning);
 
@@ -229,9 +557,23 @@ public sealed class DevicesViewModel : ViewModelBase
         try
         {
             string name = SelectedDevice.Name;
-            await _registrationService.RemoveDeviceAsync(SelectedDevice.DeviceId);
+            string id = SelectedDevice.DeviceId;
+
+            if (_internetManager.CurrentSnapshot.IsSessionAuthenticated && !SelectedDevice.IsRevoked)
+            {
+                try
+                {
+                    await _internetManager.RevokeServerDeviceAsync(id, "Revoked by user from Windows PhoneKey");
+                }
+                catch
+                {
+                    // Ignore if device was local-only
+                }
+            }
+
+            await _registrationService.RemoveDeviceAsync(id);
             HasError = false;
-            StatusMessage = $"Removed trusted device '{name}'.";
+            StatusMessage = $"Revoked and removed trusted device '{name}'.";
             await LoadDevicesAsync();
             _onDevicesChanged();
         }
@@ -246,17 +588,28 @@ public sealed class DevicesViewModel : ViewModelBase
     {
         if (SelectedDevice is null)
         {
-            InspectedKeySummary = "Select a registered device to inspect its validated X.509 ECDSA P-256 public key.";
+            InspectedKeySummary = "Select a registered smartphone to inspect its validated X.509 ECDSA P-256 public key.";
             return;
         }
 
-        var pk = SelectedDevice.PublicKey;
         InspectedKeySummary =
-            $"Device ID     : {SelectedDevice.DeviceId}\n" +
-            $"Algorithm     : {pk.Algorithm} ({pk.Format})\n" +
-            $"SHA-256 FP    : {pk.FingerprintSha256}\n" +
-            $"Imported UTC  : {pk.ImportedAtUtc:yyyy-MM-dd HH:mm:ss} UTC\n" +
-            $"Key Attestation: {(pk.AttestationVerified ? "Hardware-Backed Verified" : "Not Yet Verified (Android Key Attestation pending Phase 02)")}\n" +
-            $"BLE Address   : {SelectedDevice.BluetoothAddress ?? "Not assigned"}";
+            $"Device ID      : {SelectedDevice.DeviceId}\n" +
+            $"Trust Source   : {SelectedDevice.TrustSourceLabel}\n" +
+            $"Live Status    : {SelectedDevice.OnlineStatusLabel} | Enabled: {SelectedDevice.IsEnabled}\n" +
+            $"Algorithm      : {SelectedDevice.PublicKeyAlgorithm ?? "EC-P256"} ({SelectedDevice.PublicKeyFormat ?? "X.509-SPKI-DER"})\n" +
+            $"SHA-256 FP     : {SelectedDevice.PublicKeyFingerprint}\n" +
+            $"Key Attestation: {(SelectedDevice.AttestationVerified ? "Hardware-Backed Verified" : "Not Yet Verified (Android Phase 05 pending)")}";
+    }
+
+    private static void Dispatch(Action action)
+    {
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.CheckAccess()) action();
+        else dispatcher.Invoke(action);
+    }
+
+    public void Dispose()
+    {
+        _pairingCountdownTimer.Stop();
     }
 }

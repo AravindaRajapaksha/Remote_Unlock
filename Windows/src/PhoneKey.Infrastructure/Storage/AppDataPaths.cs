@@ -12,6 +12,9 @@ public sealed class AppDataPaths
     public string SettingsFilePath { get; }
     public string ActivityHistoryFilePath { get; }
     public string LaptopIdentityFilePath { get; }
+    public string WindowsIdentityMetadataFilePath { get; }
+    public string WindowsIdentityKeyFallbackPath { get; }
+    public string InternetSessionFilePath { get; }
     public string LogsDirectory { get; }
 
     public AppDataPaths(string? customRootDirectory = null)
@@ -28,6 +31,9 @@ public sealed class AppDataPaths
         SettingsFilePath = Path.Combine(RootDirectory, "settings.json");
         ActivityHistoryFilePath = Path.Combine(RootDirectory, "activity-history.json");
         LaptopIdentityFilePath = Path.Combine(RootDirectory, "laptop-id.txt");
+        WindowsIdentityMetadataFilePath = Path.Combine(RootDirectory, "windows-identity.json");
+        WindowsIdentityKeyFallbackPath = Path.Combine(RootDirectory, "windows-identity.key.dpapi");
+        InternetSessionFilePath = Path.Combine(RootDirectory, "internet-session.dpapi");
         LogsDirectory = Path.Combine(RootDirectory, "logs");
 
         Directory.CreateDirectory(RootDirectory);

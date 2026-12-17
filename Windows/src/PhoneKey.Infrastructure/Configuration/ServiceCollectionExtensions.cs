@@ -4,6 +4,7 @@ using PhoneKey.Core.Authentication;
 using PhoneKey.Core.Cryptography;
 using PhoneKey.Core.Interfaces;
 using PhoneKey.Infrastructure.Bluetooth;
+using PhoneKey.Infrastructure.Internet;
 using PhoneKey.Infrastructure.Logging;
 using PhoneKey.Infrastructure.Storage;
 using PhoneKey.Infrastructure.System;
@@ -40,22 +41,37 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<DeviceRegistrationService>();
         services.AddSingleton<ProximityEvaluator>(sp => new ProximityEvaluator(sp.GetRequiredService<IClock>()));
 
-        // Bluetooth & pending Android Phase 02 transport
+        // Optional Bluetooth transport (BLE hardware is NOT required in Internet mode)
         services.AddSingleton<IBluetoothScanner, WindowsBluetoothScanner>();
         services.AddSingleton<IDeviceDiscoveryService, WindowsDeviceDiscoveryService>();
         services.AddSingleton<IPhoneKeyTransport, PendingPhoneKeyTransport>();
         services.AddSingleton<IPairingService, PendingPairingService>();
 
         // Production AuthenticationEngine (strictly rejects simulated devices & purposes)
-        services.AddSingleton<IAuthenticationEngine>(sp => new AuthenticationEngine(
-            sp.GetRequiredService<ChallengeManager>(),
-            sp.GetRequiredService<ITrustedDeviceStore>(),
-            sp.GetRequiredService<ISignatureVerificationService>(),
-            sp.GetRequiredService<IClock>(),
-            sp.GetRequiredService<IPhoneKeyTransport>(),
-            sp.GetRequiredService<IActivityHistoryStore>(),
-            sp.GetService<ILogger<AuthenticationEngine>>(),
-            isSimulationEngine: false));
+        services.AddSingleton<AuthenticationEngine>(sp =>
+        {
+            var settings = sp.GetRequiredService<ISettingsStore>().LoadAsync().GetAwaiter().GetResult();
+            return new AuthenticationEngine(
+                sp.GetRequiredService<ChallengeManager>(),
+                sp.GetRequiredService<ITrustedDeviceStore>(),
+                sp.GetRequiredService<ISignatureVerificationService>(),
+                sp.GetRequiredService<IClock>(),
+                sp.GetRequiredService<IPhoneKeyTransport>(),
+                sp.GetRequiredService<IActivityHistoryStore>(),
+                sp.GetService<ILogger<AuthenticationEngine>>(),
+                isSimulationEngine: false,
+                requestCooldown: TimeSpan.FromSeconds(settings.AuthRequestCooldownSeconds));
+        });
+        services.AddSingleton<IAuthenticationEngine>(sp => sp.GetRequiredService<AuthenticationEngine>());
+
+        // Phase 04 Internet Transport, Device Identity, Session Management & QR Pairing
+        services.AddSingleton<IWindowsDeviceIdentityStore, WindowsDeviceIdentityStore>();
+        services.AddSingleton<IInternetSessionStore, DpapiSessionTokenStore>();
+        services.AddSingleton<IBackendApiClient, PhoneKeyBackendApiClient>();
+        services.AddSingleton<IPhoneKeyWebSocketClient, PhoneKeyWebSocketClient>();
+        services.AddSingleton<IConnectionOwnershipCoordinator, ConnectionOwnershipCoordinator>();
+        services.AddSingleton<IInternetConnectionManager, InternetConnectionManager>();
+        services.AddSingleton<IInternetPairingService, InternetPairingService>();
 
         return services;
     }

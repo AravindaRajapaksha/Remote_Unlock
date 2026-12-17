@@ -10,7 +10,7 @@
                 </Grid.ColumnDefinitions>
                 <StackPanel>
                     <TextBlock Text="Settings" Style="{StaticResource PageTitleStyle}" />
-                    <TextBlock Text="Configure general preferences, Bluetooth discovery thresholds, authentication timeouts, and developer tools."
+                    <TextBlock Text="Configure Internet backend server security, connection preferences, authentication bounds, optional Bluetooth, and diagnostics."
                                Style="{StaticResource PageSubtitleStyle}" />
                 </StackPanel>
                 <Button Grid.Column="1" Content="Save Settings" Style="{StaticResource PrimaryButtonStyle}"
@@ -19,6 +19,81 @@
 
             <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="0,0,0,14">
                 <TextBlock Text="{Binding StatusMessage}" Foreground="{StaticResource PrimaryAccentBrush}" FontSize="12.5" TextWrapping="Wrap" />
+            </Border>
+
+            <!-- Internet Backend Server Settings (Primary) -->
+            <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="Internet Backend Connection (Primary)" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,12" />
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="2*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="150" />
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Backend Server Base URL" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <TextBox Text="{Binding ServerBaseUrl, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource CyberTextBoxStyle}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Connection Mode" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <ComboBox ItemsSource="{Binding ConnectionModeOptions}" SelectedItem="{Binding ConnectionMode}"
+                                      Style="{StaticResource CyberComboBoxStyle}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="4">
+                            <TextBlock Text="Timeout (5–60 sec)" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <TextBox Text="{Binding InternetConnectionTimeoutSeconds}" Style="{StaticResource CyberTextBoxStyle}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="0,0,0,12">
+                        <TextBlock Text="{Binding ServerUrlPolicyHint}" Style="{StaticResource MonoValueStyle}" Foreground="{StaticResource PrimaryAccentBrush}" TextWrapping="Wrap" />
+                    </Border>
+
+                    <Grid Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Owner Account Key (paired devices must share owner key)" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <TextBox Text="{Binding OwnerKey, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource CyberTextBoxStyle}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Owner Display Name" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <TextBox Text="{Binding OwnerDisplayName, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource CyberTextBoxStyle}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <CheckBox Content="Allow unencrypted HTTP/WS for local loopback development only (127.0.0.1 / localhost)"
+                              IsChecked="{Binding AllowInsecureLoopbackHttp}"
+                              Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,4" />
+                    <TextBlock Text="Non-loopback servers always require HTTPS and WSS with normal OS certificate validation (no automatic fallback)."
+                               Style="{StaticResource PageSubtitleStyle}" Margin="50,0,0,10" />
+
+                    <CheckBox Content="Automatically reconnect WebSocket with bounded exponential backoff + jitter"
+                              IsChecked="{Binding InternetAutoReconnectEnabled}"
+                              Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,10" />
+
+                    <CheckBox Content="Automatically connect to PhoneKey server when application starts"
+                              IsChecked="{Binding AutoConnectOnStartup}"
+                              Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,10" />
+
+                    <CheckBox Content="Allow incoming remote authentication requests from locally pinned paired smartphones"
+                              IsChecked="{Binding RemoteAuthorizationEnabled}"
+                              Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,4" />
+                    <TextBlock Text="Disabled by default for security. Even when enabled, Windows independently verifies ECDSA P-256 signatures and does NOT unlock Windows."
+                               Style="{StaticResource PageSubtitleStyle}" Margin="50,0,0,10" />
+
+                    <CheckBox Content="Prefer PhoneKey Background Service to own the active backend WebSocket connection"
+                              IsChecked="{Binding PreferBackgroundServiceConnection}"
+                              Style="{StaticResource CyberToggleStyle}" />
+                </StackPanel>
             </Border>
 
             <!-- General Settings -->
@@ -48,10 +123,10 @@
                 </StackPanel>
             </Border>
 
-            <!-- Bluetooth Settings -->
+            <!-- Optional Bluetooth Settings -->
             <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,14">
                 <StackPanel>
-                    <TextBlock Text="Bluetooth &amp; Discovery" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,12" />
+                    <TextBlock Text="Optional Bluetooth &amp; Discovery" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,12" />
 
                     <Grid Margin="0,0,0,12">
                         <Grid.ColumnDefinitions>
@@ -67,7 +142,7 @@
                             <TextBox Text="{Binding ScanDurationSeconds}" Style="{StaticResource CyberTextBoxStyle}" />
                         </StackPanel>
                         <StackPanel Grid.Column="2">
-                            <TextBlock Text="Connection Timeout (5–60 sec)" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <TextBlock Text="BLE Timeout (5–60 sec)" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
                             <TextBox Text="{Binding ConnectionTimeoutSeconds}" Style="{StaticResource CyberTextBoxStyle}" />
                         </StackPanel>
                         <StackPanel Grid.Column="4">
@@ -79,7 +154,7 @@
                     <CheckBox Content="Enable automatic periodic BLE discovery (approximate signal monitoring only)"
                               IsChecked="{Binding AutomaticDiscoveryEnabled}"
                               Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,10" />
-                    <CheckBox Content="Allow automatic reconnection attempts with cooldown protection"
+                    <CheckBox Content="Allow optional BLE reconnection attempts with cooldown protection"
                               IsChecked="{Binding AutoReconnectEnabled}"
                               Style="{StaticResource CyberToggleStyle}" />
                 </StackPanel>
@@ -122,16 +197,16 @@
             <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,14">
                 <StackPanel>
                     <TextBlock Text="Future Windows Authentication Integration (Disabled)" Style="{StaticResource CardTitleStyle}" Margin="0,0,0,6" />
-                    <TextBlock Text="These capabilities remain strictly disabled until the Phase 02 Android BLE protocol and a supported, independently audited Windows authentication integration are complete."
+                    <TextBlock Text="These capabilities remain strictly disabled until Android Internet integration and a supported, independently audited Windows authentication integration are complete."
                                Style="{StaticResource PageSubtitleStyle}" Margin="0,0,0,12" />
 
-                    <CheckBox Content="Phone proximity authentication (Unavailable — pending Phase 02+)"
+                    <CheckBox Content="Phone proximity authentication (Unavailable — pending audited integration)"
                               IsChecked="{Binding EnableProximityUnlock, Mode=OneWay}"
                               IsEnabled="False" Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,10" />
                     <CheckBox Content="Windows sign-in / workstation unlock integration (Unavailable — not implemented)"
                               IsChecked="{Binding EnableWindowsSignInIntegration, Mode=OneWay}"
                               IsEnabled="False" Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,10" />
-                    <CheckBox Content="Automatic workstation lock when phone departs (Unavailable — pending audited proximity policy)"
+                    <CheckBox Content="Automatic workstation lock when phone departs (Unavailable — pending audited policy)"
                               IsChecked="{Binding EnableAutoLockOnDeparture, Mode=OneWay}"
                               IsEnabled="False" Style="{StaticResource CyberToggleStyle}" />
                 </StackPanel>

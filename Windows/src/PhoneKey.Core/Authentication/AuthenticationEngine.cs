@@ -35,7 +35,7 @@ public sealed class AuthenticationEngine : IAuthenticationEngine
     private readonly IClock _clock;
     private readonly ILogger<AuthenticationEngine>? _logger;
     private readonly bool _isSimulationEngine;
-    private readonly TimeSpan _requestCooldown;
+    private TimeSpan _requestCooldown;
 
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastRequestPerDevice = new(StringComparer.Ordinal);
     private readonly object _stateLock = new();
@@ -83,6 +83,14 @@ public sealed class AuthenticationEngine : IAuthenticationEngine
         get { lock (_stateLock) return _lastOutcome; }
     }
 
+    public void UpdateRequestCooldown(TimeSpan cooldown)
+    {
+        lock (_stateLock)
+        {
+            _requestCooldown = cooldown < TimeSpan.Zero ? TimeSpan.Zero : cooldown;
+        }
+    }
+
     public async Task<AuthenticationChallenge> IssueChallengeAsync(
         string laptopDeviceId,
         string smartphoneDeviceId,
@@ -97,9 +105,15 @@ public sealed class AuthenticationEngine : IAuthenticationEngine
             throw new InvalidOperationException("Development simulation purpose is prohibited on the production authentication engine.");
         }
 
-        if (_requestCooldown > TimeSpan.Zero &&
+        TimeSpan cooldown;
+        lock (_stateLock)
+        {
+            cooldown = _requestCooldown;
+        }
+
+        if (cooldown > TimeSpan.Zero &&
             _lastRequestPerDevice.TryGetValue(smartphoneDeviceId, out var lastIssued) &&
-            (_clock.UtcNow - lastIssued) < _requestCooldown)
+            (_clock.UtcNow - lastIssued) < cooldown)
         {
             throw new InvalidOperationException(
                 $"Authentication request cooldown active. Please wait before issuing another request for '{smartphoneDeviceId}'.");

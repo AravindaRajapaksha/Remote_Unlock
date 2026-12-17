@@ -20,8 +20,8 @@
         <DataTemplate DataType="{x:Type vm:DevicesViewModel}">
             <views:DevicesView />
         </DataTemplate>
-        <DataTemplate DataType="{x:Type vm:BluetoothViewModel}">
-            <views:BluetoothView />
+        <DataTemplate DataType="{x:Type vm:ConnectionsViewModel}">
+            <views:ConnectionsView />
         </DataTemplate>
         <DataTemplate DataType="{x:Type vm:AuthenticationViewModel}">
             <views:AuthenticationView />
@@ -106,12 +106,12 @@
                     </RadioButton>
 
                     <RadioButton GroupName="MainNav" Style="{StaticResource NavItemStyle}"
-                                 IsChecked="{Binding IsBluetoothActive, Mode=OneWay}"
-                                 Command="{Binding NavigateCommand}" CommandParameter="Bluetooth">
+                                 IsChecked="{Binding IsConnectionsActive, Mode=OneWay}"
+                                 Command="{Binding NavigateCommand}" CommandParameter="Connections">
                         <StackPanel Orientation="Horizontal">
-                            <Path Data="{StaticResource IconBluetooth}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
+                            <Path Data="{StaticResource IconGlobe}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
                                   StrokeThickness="1.7" Stretch="Uniform" Width="16" Height="16" Margin="0,0,11,0" />
-                            <TextBlock Text="Bluetooth" VerticalAlignment="Center" />
+                            <TextBlock Text="Connections" VerticalAlignment="Center" />
                         </StackPanel>
                     </RadioButton>
 

@@ -20,6 +20,20 @@ public static class PhoneKeyProtocolConstants
     /// </summary>
     public const string ChallengeDomainSeparator = "PHONEKEY-AUTH-CHALLENGE-V1";
 
+    /// <summary>
+    /// Domain separators for PhoneKey Internet backend Proof-of-Possession (PoP) payloads.
+    /// Byte-for-byte aligned with Server/src/models/protocol.ts.
+    /// </summary>
+    public const string PopRegisterDomain = "PHONEKEY-DEVICE-REGISTER-V1";
+    public const string PopSessionLoginDomain = "PHONEKEY-SESSION-LOGIN-V1";
+    public const string PopPairingClaimDomain = "PHONEKEY-PAIRING-CLAIM-V1";
+    public const string PopPairingConfirmDomain = "PHONEKEY-PAIRING-CONFIRM-V1";
+
+    public const string DefaultDevelopmentServerUrl = "http://127.0.0.1:8443";
+    public const string ApiBasePath = "/api/v1";
+    public const string WebSocketPath = "/ws";
+    public const int MaxWebSocketMessageBytes = 8192;
+
     public const int MinimumNonceLengthBytes = 32;
     public const int DefaultNonceLengthBytes = 32;
     public const int MaximumNonceLengthBytes = 64;

@@ -13,5 +13,7 @@
     <Geometry x:Key="IconLaptop">M4,5 H20 A1,1 0 0 1 21,6 V16 H3 V6 A1,1 0 0 1 4,5 Z M1,18 H23</Geometry>
     <Geometry x:Key="IconSignal">M5,17 A10,10 0 0 1 19,17 M8,14 A6,6 0 0 1 16,14 M11,19 A1,1 0 1 0 13,19 A1,1 0 1 0 11,19</Geometry>
     <Geometry x:Key="IconLock">M7,11 V8 A5,5 0 0 1 17,8 V11 M5,11 H19 V21 H5 Z</Geometry>
+    <Geometry x:Key="IconGlobe">M12,2 A10,10 0 1 0 12,22 A10,10 0 1 0 12,2 Z M2,12 H22 M12,2 C15.2,5.2 15.2,18.8 12,22 C8.8,18.8 8.8,5.2 12,2</Geometry>
+    <Geometry x:Key="IconQrCode">M3,3 H9 V9 H3 Z M15,3 H21 V9 H15 Z M3,15 H9 V21 H3 Z M14,14 H17 V17 H14 Z M18,18 H21 V21 H18 Z M18,14 H21 V16 H18 Z M14,18 H16 V21 H14 Z</Geometry>
 
 </ResourceDictionary>

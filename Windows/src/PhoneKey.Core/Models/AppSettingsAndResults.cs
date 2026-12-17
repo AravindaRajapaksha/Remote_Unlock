@@ -26,7 +26,19 @@ public sealed class AppSettings
     public bool EnableNotifications { get; set; } = true;
     public string ThemePreference { get; set; } = "CyberDark";
 
-    // Bluetooth
+    // Internet Backend Connection (Phase 04 — primary transport, Bluetooth not required)
+    public ConnectionMode ConnectionMode { get; set; } = ConnectionMode.Internet;
+    public string ServerBaseUrl { get; set; } = "http://127.0.0.1:8443";
+    public bool AllowInsecureLoopbackHttp { get; set; } = true;
+    public string OwnerKey { get; set; } = string.Empty;
+    public string OwnerDisplayName { get; set; } = string.Empty;
+    public int InternetConnectionTimeoutSeconds { get; set; } = 15;
+    public bool InternetAutoReconnectEnabled { get; set; } = true;
+    public bool AutoConnectOnStartup { get; set; } = false;
+    public bool RemoteAuthorizationEnabled { get; set; } = false;
+    public bool PreferBackgroundServiceConnection { get; set; } = false;
+
+    // Bluetooth (optional secondary transport)
     public int ScanDurationSeconds { get; set; } = 15;
     public bool AutomaticDiscoveryEnabled { get; set; } = false;
     public int ConnectionTimeoutSeconds { get; set; } = 15;
@@ -56,6 +68,15 @@ public sealed class AppSettings
     /// </summary>
     public void Normalize()
     {
+        ServerBaseUrl = string.IsNullOrWhiteSpace(ServerBaseUrl)
+            ? string.Empty
+            : ServerBaseUrl.Trim().TrimEnd('/');
+        InternetConnectionTimeoutSeconds = Math.Clamp(InternetConnectionTimeoutSeconds, 5, 60);
+        OwnerKey = SanitizeSafeIdentifier(OwnerKey, BuildDefaultOwnerKey());
+        OwnerDisplayName = string.IsNullOrWhiteSpace(OwnerDisplayName)
+            ? Environment.UserName
+            : OwnerDisplayName.Trim();
+
         ScanDurationSeconds = Math.Clamp(ScanDurationSeconds, 5, 60);
         ConnectionTimeoutSeconds = Math.Clamp(ConnectionTimeoutSeconds, 5, 60);
         ChallengeTimeoutSeconds = Math.Clamp(ChallengeTimeoutSeconds, 15, 120);
@@ -69,6 +90,27 @@ public sealed class AppSettings
         EnableProximityUnlock = false;
         EnableWindowsSignInIntegration = false;
         EnableAutoLockOnDeparture = false;
+    }
+
+    public static string BuildDefaultOwnerKey()
+    {
+        string rawUser = string.IsNullOrWhiteSpace(Environment.UserName) ? "local" : Environment.UserName.ToLowerInvariant();
+        return SanitizeSafeIdentifier($"owner_{rawUser}", "owner_local");
+    }
+
+    private static string SanitizeSafeIdentifier(string? value, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return fallback;
+        }
+
+        var chars = value.Trim()
+            .Where(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or ':' or '-')
+            .Take(64)
+            .ToArray();
+
+        return chars.Length >= 3 ? new string(chars) : fallback;
     }
 }
 
