@@ -1,0 +1,1848 @@
+package com.nuranova.phonekey.network;
+
+import android.content.Context;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.lifecycle.LiveData;
+import androidx.lifecycle.MutableLiveData;
+
+import com.nuranova.phonekey.BuildConfig;
+import com.nuranova.phonekey.model.ActivityLogItem;
+import com.nuranova.phonekey.model.AppSettings;
+import com.nuranova.phonekey.model.AuthChallenge;
+import com.nuranova.phonekey.model.AuthResponse;
+import com.nuranova.phonekey.model.BackendApiException;
+import com.nuranova.phonekey.model.ConnectionState;
+import com.nuranova.phonekey.model.DeviceSession;
+import com.nuranova.phonekey.model.PairedComputer;
+import com.nuranova.phonekey.model.PairingQrData;
+import com.nuranova.phonekey.model.RemoteAuthState;
+import com.nuranova.phonekey.model.ServerHealthStatus;
+import com.nuranova.phonekey.notifications.PhoneKeyNotificationHelper;
+import com.nuranova.phonekey.protocol.Base64Compat;
+import com.nuranova.phonekey.protocol.ChallengePayloadCodec;
+import com.nuranova.phonekey.protocol.IsoTimestampParser;
+import com.nuranova.phonekey.protocol.ProofOfPossessionCodec;
+import com.nuranova.phonekey.protocol.ProtocolConstants;
+import com.nuranova.phonekey.protocol.ReconnectBackoffPolicy;
+import com.nuranova.phonekey.protocol.ServerUrlPolicy;
+import com.nuranova.phonekey.security.AndroidBiometricCryptoProvider;
+import com.nuranova.phonekey.security.AndroidKeystoreKeyManager;
+import com.nuranova.phonekey.security.DeviceIdentityManager;
+import com.nuranova.phonekey.security.EncryptedSessionStore;
+import com.nuranova.phonekey.storage.ActivityHistoryRepository;
+import com.nuranova.phonekey.storage.SettingsRepository;
+import com.nuranova.phonekey.storage.TrustedComputerStore;
+import com.nuranova.phonekey.utils.DeviceUtils;
+
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Centralized background-threaded orchestrator for PhoneKey Android Internet Integration.
+ * Owns server health checks, Android Keystore PoP registration, encrypted session lifecycle and
+ * proactive rotation, authenticated WebSocket connectivity, bounded exponential reconnection with
+ * jitter, QR-code pairing claims, trusted computer tracking, and biometric-authorized challenge signing.
+ */
+public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.Listener {
+
+    public static final class ConnectionSnapshot {
+        public final ConnectionState state;
+        public final String serverBaseUrl;
+        public final boolean serverReachable;
+        public final boolean deviceRegistered;
+        public final boolean sessionAuthenticated;
+        public final boolean webSocketAuthenticated;
+        @Nullable public final ServerHealthStatus lastHealth;
+        @Nullable public final String sessionExpiresAtUtc;
+        @Nullable public final Long lastSuccessfulConnectionMillis;
+        public final String statusMessage;
+        @Nullable public final String lastError;
+        public final int pairedComputerCount;
+        public final int onlineComputerCount;
+
+        public ConnectionSnapshot(
+                @NonNull ConnectionState state,
+                @NonNull String serverBaseUrl,
+                boolean serverReachable,
+                boolean deviceRegistered,
+                boolean sessionAuthenticated,
+                boolean webSocketAuthenticated,
+                @Nullable ServerHealthStatus lastHealth,
+                @Nullable String sessionExpiresAtUtc,
+                @Nullable Long lastSuccessfulConnectionMillis,
+                @NonNull String statusMessage,
+                @Nullable String lastError,
+                int pairedComputerCount,
+                int onlineComputerCount
+        ) {
+            this.state = state;
+            this.serverBaseUrl = serverBaseUrl;
+            this.serverReachable = serverReachable;
+            this.deviceRegistered = deviceRegistered;
+            this.sessionAuthenticated = sessionAuthenticated;
+            this.webSocketAuthenticated = webSocketAuthenticated;
+            this.lastHealth = lastHealth;
+            this.sessionExpiresAtUtc = sessionExpiresAtUtc;
+            this.lastSuccessfulConnectionMillis = lastSuccessfulConnectionMillis;
+            this.statusMessage = statusMessage;
+            this.lastError = lastError;
+            this.pairedComputerCount = pairedComputerCount;
+            this.onlineComputerCount = onlineComputerCount;
+        }
+    }
+
+    public static final class RemoteAuthSnapshot {
+        public final RemoteAuthState state;
+        @Nullable public final PairedComputer selectedComputer;
+        @Nullable public final AuthChallenge activeChallenge;
+        public final long remainingChallengeMillis;
+        public final String headline;
+        public final String detailMessage;
+        public final boolean verified;
+        public final String lastResultSummary;
+
+        public RemoteAuthSnapshot(
+                @NonNull RemoteAuthState state,
+                @Nullable PairedComputer selectedComputer,
+                @Nullable AuthChallenge activeChallenge,
+                long remainingChallengeMillis,
+                @NonNull String headline,
+                @NonNull String detailMessage,
+                boolean verified,
+                @NonNull String lastResultSummary
+        ) {
+            this.state = state;
+            this.selectedComputer = selectedComputer;
+            this.activeChallenge = activeChallenge;
+            this.remainingChallengeMillis = remainingChallengeMillis;
+            this.headline = headline;
+            this.detailMessage = detailMessage;
+            this.verified = verified;
+            this.lastResultSummary = lastResultSummary;
+        }
+    }
+
+    /**
+     * Represents an explicit cryptographic signing operation awaiting foreground
+     * {@code BiometricPrompt.CryptoObject} unlock on the user's fingerprint sensor.
+     */
+    public static final class PendingBiometricSignRequest {
+        public enum OperationType {
+            DEVICE_REGISTER,
+            SESSION_LOGIN,
+            PAIRING_CLAIM,
+            AUTH_CHALLENGE
+        }
+
+        public final String requestId;
+        public final OperationType operationType;
+        public final String promptTitle;
+        public final String promptSubtitle;
+        public final String promptDescription;
+        public final byte[] canonicalPayloadBytes;
+        @Nullable public final AuthChallenge authChallenge;
+        @Nullable public final PairingQrData pairingQrData;
+        @Nullable public final String registrationTimestampIso;
+        @Nullable public final String registrationNonceBase64;
+        @Nullable public final String loginNonceId;
+        public final long expiresAtUtcMillis;
+
+        public PendingBiometricSignRequest(
+                @NonNull String requestId,
+                @NonNull OperationType operationType,
+                @NonNull String promptTitle,
+                @NonNull String promptSubtitle,
+                @NonNull String promptDescription,
+                @NonNull byte[] canonicalPayloadBytes,
+                @Nullable AuthChallenge authChallenge,
+                @Nullable PairingQrData pairingQrData,
+                @Nullable String registrationTimestampIso,
+                @Nullable String registrationNonceBase64,
+                @Nullable String loginNonceId,
+                long expiresAtUtcMillis
+        ) {
+            this.requestId = requestId;
+            this.operationType = operationType;
+            this.promptTitle = promptTitle;
+            this.promptSubtitle = promptSubtitle;
+            this.promptDescription = promptDescription;
+            this.canonicalPayloadBytes = canonicalPayloadBytes;
+            this.authChallenge = authChallenge;
+            this.pairingQrData = pairingQrData;
+            this.registrationTimestampIso = registrationTimestampIso;
+            this.registrationNonceBase64 = registrationNonceBase64;
+            this.loginNonceId = loginNonceId;
+            this.expiresAtUtcMillis = expiresAtUtcMillis;
+        }
+    }
+
+    private final Context appContext;
+    private final SettingsRepository settingsRepository;
+    private final DeviceIdentityManager identityManager;
+    private final AndroidKeystoreKeyManager keyManager;
+    private final AndroidBiometricCryptoProvider cryptoProvider;
+    private final EncryptedSessionStore sessionStore;
+    private final TrustedComputerStore trustedComputerStore;
+    private final ActivityHistoryRepository activityHistory;
+    private final PhoneKeyNotificationHelper notificationHelper;
+    private final PhoneKeyApiClient apiClient;
+    private final PhoneKeyWebSocketClient wsClient;
+    private final ReconnectBackoffPolicy backoffPolicy = new ReconnectBackoffPolicy();
+    private final SecureRandom secureRandom = new SecureRandom();
+
+    private final ExecutorService networkExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "PhoneKey-Network");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, r -> {
+        Thread t = new Thread(r, "PhoneKey-Scheduler");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private final MutableLiveData<ConnectionSnapshot> connectionLiveData = new MutableLiveData<>();
+    private final MutableLiveData<List<PairedComputer>> computersLiveData = new MutableLiveData<>(new ArrayList<>());
+    private final MutableLiveData<RemoteAuthSnapshot> remoteAuthLiveData = new MutableLiveData<>();
+    private final MutableLiveData<List<ActivityLogItem>> activityLiveData = new MutableLiveData<>(new ArrayList<>());
+    private final MutableLiveData<PendingBiometricSignRequest> biometricRequestLiveData = new MutableLiveData<>(null);
+    private final MutableLiveData<String> pairingFeedbackLiveData = new MutableLiveData<>(null);
+
+    private final AtomicInteger reconnectAttempt = new AtomicInteger(0);
+    private final Map<String, PairingQrData> pendingPairingsById = new HashMap<>();
+
+    @Nullable private ScheduledFuture<?> reconnectFuture;
+    @Nullable private ScheduledFuture<?> sessionRotationFuture;
+    @Nullable private ScheduledFuture<?> challengeTimerFuture;
+
+    private volatile boolean appInForeground = false;
+    private volatile boolean userDisconnected = false;
+    @Nullable private volatile AuthChallenge activeChallenge = null;
+    @Nullable private volatile String lastAuthResultSummary = "No remote authentication completed yet.";
+
+    private volatile ConnectionSnapshot currentSnapshot;
+    private volatile RemoteAuthSnapshot currentAuthSnapshot;
+
+    public PhoneKeyConnectionManager(
+            @NonNull Context context,
+            @NonNull SettingsRepository settingsRepository,
+            @NonNull DeviceIdentityManager identityManager,
+            @NonNull AndroidKeystoreKeyManager keyManager,
+            @NonNull EncryptedSessionStore sessionStore,
+            @NonNull TrustedComputerStore trustedComputerStore,
+            @NonNull ActivityHistoryRepository activityHistory,
+            @NonNull PhoneKeyNotificationHelper notificationHelper
+    ) {
+        this.appContext = context.getApplicationContext();
+        this.settingsRepository = settingsRepository;
+        this.identityManager = identityManager;
+        this.keyManager = keyManager;
+        this.cryptoProvider = new AndroidBiometricCryptoProvider(keyManager);
+        this.sessionStore = sessionStore;
+        this.trustedComputerStore = trustedComputerStore;
+        this.activityHistory = activityHistory;
+        this.notificationHelper = notificationHelper;
+        this.apiClient = new PhoneKeyApiClient();
+        this.wsClient = new PhoneKeyWebSocketClient(this);
+
+        AppSettings initial = settingsRepository.load();
+        List<PairedComputer> localComputers = trustedComputerStore.getAll();
+        boolean reg = identityManager.isRegisteredForServer(initial.getServerBaseUrl());
+        DeviceSession savedSession = sessionStore.load();
+        boolean hasValidSession = savedSession != null && !savedSession.isExpired(System.currentTimeMillis());
+
+        ConnectionState initState = initial.getServerBaseUrl().isEmpty()
+                ? ConnectionState.NOT_CONFIGURED
+                : (identityManager.isRevoked() ? ConnectionState.DEVICE_REVOKED : ConnectionState.DISCONNECTED);
+
+        currentSnapshot = new ConnectionSnapshot(
+                initState,
+                initial.getServerBaseUrl(),
+                false,
+                reg,
+                hasValidSession,
+                false,
+                null,
+                savedSession != null ? savedSession.getExpiresAtUtcIso() : null,
+                null,
+                initial.getServerBaseUrl().isEmpty()
+                        ? "Configure your HTTPS PhoneKey server address in Settings."
+                        : "Ready to connect.",
+                null,
+                localComputers.size(),
+                0
+        );
+        connectionLiveData.postValue(currentSnapshot);
+        computersLiveData.postValue(localComputers);
+        activityLiveData.postValue(activityHistory.getAll());
+
+        currentAuthSnapshot = new RemoteAuthSnapshot(
+                RemoteAuthState.SERVER_DISCONNECTED,
+                resolveSelectedComputer(localComputers),
+                null,
+                0L,
+                "Server Disconnected",
+                "Connect to your PhoneKey backend server to authorize a paired Windows computer.",
+                false,
+                lastAuthResultSummary
+        );
+        remoteAuthLiveData.postValue(currentAuthSnapshot);
+    }
+
+    @NonNull public LiveData<ConnectionSnapshot> getConnectionState() { return connectionLiveData; }
+    @NonNull public LiveData<List<PairedComputer>> getPairedComputers() { return computersLiveData; }
+    @NonNull public LiveData<RemoteAuthSnapshot> getRemoteAuthState() { return remoteAuthLiveData; }
+    @NonNull public LiveData<List<ActivityLogItem>> getActivityHistory() { return activityLiveData; }
+    @NonNull public LiveData<PendingBiometricSignRequest> getPendingBiometricSignRequest() { return biometricRequestLiveData; }
+    @NonNull public LiveData<String> getPairingFeedback() { return pairingFeedbackLiveData; }
+
+    @NonNull public ConnectionSnapshot getCurrentConnectionSnapshot() { return currentSnapshot; }
+    @NonNull public RemoteAuthSnapshot getCurrentRemoteAuthSnapshot() { return currentAuthSnapshot; }
+    @NonNull public AndroidBiometricCryptoProvider getCryptoProvider() { return cryptoProvider; }
+    @NonNull public DeviceIdentityManager getIdentityManager() { return identityManager; }
+    @NonNull public SettingsRepository getSettingsRepository() { return settingsRepository; }
+    @NonNull public TrustedComputerStore getTrustedComputerStore() { return trustedComputerStore; }
+
+    public void setAppInForeground(boolean foreground) {
+        this.appInForeground = foreground;
+        if (foreground) {
+            notificationHelper.cancelAuthNotification();
+            // If an unexpired challenge arrived while backgrounded, surface biometric prompt now
+            AuthChallenge pending = activeChallenge;
+            if (pending != null && !pending.isExpired(System.currentTimeMillis())
+                    && currentAuthSnapshot.state == RemoteAuthState.FINGERPRINT_REQUIRED
+                    && biometricRequestLiveData.getValue() == null) {
+                emitChallengeSignRequest(pending);
+            }
+        }
+    }
+
+    public void clearPairingFeedback() {
+        pairingFeedbackLiveData.postValue(null);
+    }
+
+    public void selectComputer(@NonNull String deviceId) {
+        trustedComputerStore.setSelectedComputerId(deviceId);
+        List<PairedComputer> list = computersLiveData.getValue();
+        updateBaselineAuthState(list != null ? list : trustedComputerStore.getAll());
+    }
+
+    public void recordLocalBiometricActivity(boolean success, @NonNull String title, @NonNull String detail) {
+        recordActivity(
+                ActivityLogItem.Category.BIOMETRIC,
+                success ? ActivityLogItem.Outcome.SUCCESS : ActivityLogItem.Outcome.WARNING,
+                title,
+                detail,
+                null
+        );
+    }
+
+    public void clearActivityHistory() {
+        activityHistory.clear();
+        activityLiveData.postValue(activityHistory.getAll());
+    }
+
+    // -------------------------------------------------------------------------
+    // Server Health, Registration, Session Login & WebSocket Connection
+    // -------------------------------------------------------------------------
+
+    public void testServerConnection() {
+        networkExecutor.execute(() -> {
+            AppSettings settings = settingsRepository.load();
+            ServerUrlPolicy.ValidationResult vr = validateSettingsUrl(settings);
+            if (!vr.isValid() || vr.getEndpoints() == null) {
+                updateConnection(
+                        settings.getServerBaseUrl().isEmpty() ? ConnectionState.NOT_CONFIGURED : ConnectionState.CONNECTION_ERROR,
+                        settings.getServerBaseUrl(), false, currentSnapshot.deviceRegistered,
+                        currentSnapshot.sessionAuthenticated, currentSnapshot.webSocketAuthenticated,
+                        null, currentSnapshot.sessionExpiresAtUtc, currentSnapshot.lastSuccessfulConnectionMillis,
+                        vr.getErrorMessage() != null ? vr.getErrorMessage() : "Invalid server URL.",
+                        vr.getErrorMessage()
+                );
+                return;
+            }
+
+            ServerUrlPolicy.ResolvedEndpoints ep = vr.getEndpoints();
+            try {
+                ServerHealthStatus health = apiClient.getHealth(ep.getApiBaseUrl(), settings.getConnectionTimeoutSeconds());
+                boolean reg = identityManager.isRegisteredForServer(ep.getNormalizedBaseUrl());
+
+                if (!health.isProtocolCompatible()) {
+                    String err = "Incompatible server protocol v" + health.getProtocolVersion()
+                            + " (Android requires v" + ProtocolConstants.CURRENT_PROTOCOL_VERSION + ").";
+                    updateConnection(ConnectionState.CONNECTION_ERROR, ep.getNormalizedBaseUrl(), true, reg,
+                            currentSnapshot.sessionAuthenticated, currentSnapshot.webSocketAuthenticated,
+                            health, currentSnapshot.sessionExpiresAtUtc, currentSnapshot.lastSuccessfulConnectionMillis,
+                            err, err);
+                    return;
+                }
+
+                if (!health.isHealthy()) {
+                    String err = "Server degraded (status=" + health.getStatus() + ", db=" + health.getDatabase() + ").";
+                    updateConnection(ConnectionState.SERVER_UNAVAILABLE, ep.getNormalizedBaseUrl(), false, reg,
+                            currentSnapshot.sessionAuthenticated, currentSnapshot.webSocketAuthenticated,
+                            health, currentSnapshot.sessionExpiresAtUtc, currentSnapshot.lastSuccessfulConnectionMillis,
+                            err, err);
+                    return;
+                }
+
+                ConnectionState next = wsClient.isAuthenticated()
+                        ? ConnectionState.CONNECTED_AND_AUTHENTICATED
+                        : (identityManager.isRevoked() ? ConnectionState.DEVICE_REVOKED : ConnectionState.SERVER_CONNECTED);
+
+                updateConnection(next, ep.getNormalizedBaseUrl(), true, reg,
+                        currentSnapshot.sessionAuthenticated, wsClient.isAuthenticated(),
+                        health, currentSnapshot.sessionExpiresAtUtc, currentSnapshot.lastSuccessfulConnectionMillis,
+                        "Server online (v" + health.getVersion() + ", DB: " + health.getDatabase()
+                                + "/" + health.getDatabaseProvider() + ", WS clients: "
+                                + health.getActiveWebSocketConnections() + ").",
+                        null);
+
+                recordActivity(ActivityLogItem.Category.INTERNET, ActivityLogItem.Outcome.SUCCESS,
+                        "Server Health Verified",
+                        "Connected to " + ep.getNormalizedBaseUrl() + " (db=" + health.getDatabase()
+                                + "/" + health.getDatabaseProvider() + ", activeWS=" + health.getActiveWebSocketConnections() + ").",
+                        null);
+            } catch (Exception e) {
+                String msg = "Server unavailable at " + ep.getNormalizedBaseUrl() + ": " + safeMsg(e);
+                updateConnection(
+                        wsClient.isAuthenticated() ? currentSnapshot.state : ConnectionState.SERVER_UNAVAILABLE,
+                        ep.getNormalizedBaseUrl(), false,
+                        identityManager.isRegisteredForServer(ep.getNormalizedBaseUrl()),
+                        currentSnapshot.sessionAuthenticated, wsClient.isAuthenticated(),
+                        null, currentSnapshot.sessionExpiresAtUtc, currentSnapshot.lastSuccessfulConnectionMillis,
+                        "Unable to reach PhoneKey server.",
+                        msg
+                );
+            }
+        });
+    }
+
+    /**
+     * Initiates legitimate Android device registration using Android Keystore ECDSA P-256
+     * Proof-of-Possession verified via foreground BiometricPrompt CryptoObject.
+     */
+    public void beginDeviceRegistration() {
+        networkExecutor.execute(() -> {
+            AppSettings settings = settingsRepository.load();
+            ServerUrlPolicy.ValidationResult vr = validateSettingsUrl(settings);
+            if (!vr.isValid() || vr.getEndpoints() == null) {
+                updateConnection(ConnectionState.CONNECTION_ERROR, settings.getServerBaseUrl(), false, false,
+                        false, false, null, null, currentSnapshot.lastSuccessfulConnectionMillis,
+                        vr.getErrorMessage() != null ? vr.getErrorMessage() : "Invalid URL", vr.getErrorMessage());
+                return;
+            }
+            ServerUrlPolicy.ResolvedEndpoints ep = vr.getEndpoints();
+
+            try {
+                // 1. Verify server is reachable & protocol-compatible first
+                ServerHealthStatus health = apiClient.getHealth(ep.getApiBaseUrl(), settings.getConnectionTimeoutSeconds());
+                if (!health.isHealthy() || !health.isProtocolCompatible()) {
+                    throw new IllegalStateException("Backend server is unhealthy or protocol incompatible.");
+                }
+
+                // 2. Provision BOTH Android Keystore EC P-256 keys (biometric auth + transport identity)
+                keyManager.ensureBiometricAuthKeyExists();
+                keyManager.ensureDeviceIdentityKeyExists();
+
+                String deviceId = identityManager.getOrCreateDeviceId();
+                String fingerprint = keyManager.getPublicKeyFingerprint(AndroidKeystoreKeyManager.ALIAS_BIOMETRIC_AUTH);
+                String timestampIso = IsoTimestampParser.formatUtcIso(System.currentTimeMillis());
+                byte[] nonceBytes = new byte[ProtocolConstants.MIN_NONCE_BYTES];
+                secureRandom.nextBytes(nonceBytes);
+                String nonceBase64 = Base64Compat.encode(nonceBytes);
+
+                byte[] popPayload = ProofOfPossessionCodec.encodeRegistrationPayload(
+                        settings.getOwnerKey(),
+                        deviceId,
+                        "ANDROID",
+                        fingerprint,
+                        timestampIso,
+                        nonceBase64
+                );
+
+                updateConnection(ConnectionState.REGISTERING, ep.getNormalizedBaseUrl(), true, false,
+                        false, false, health, null, currentSnapshot.lastSuccessfulConnectionMillis,
+                        "Touch fingerprint sensor to sign Proof-of-Possession registration.", null);
+
+                biometricRequestLiveData.postValue(new PendingBiometricSignRequest(
+                        wsClient.generateCorrelationId("reg"),
+                        PendingBiometricSignRequest.OperationType.DEVICE_REGISTER,
+                        "Register PhoneKey Device",
+                        "Proof-of-Possession Key Verification",
+                        "Verify your fingerprint to authorize registering " + DeviceUtils.getDeviceDisplayName()
+                                + " (" + deviceId + ") with " + ep.getNormalizedBaseUrl() + ".",
+                        popPayload,
+                        null,
+                        null,
+                        timestampIso,
+                        nonceBase64,
+                        null,
+                        System.currentTimeMillis() + 120_000L
+                ));
+            } catch (Exception e) {
+                String msg = "Registration preparation failed: " + safeMsg(e);
+                updateConnection(ConnectionState.CONNECTION_ERROR, ep.getNormalizedBaseUrl(),
+                        currentSnapshot.serverReachable, false, false, false,
+                        currentSnapshot.lastHealth, null, currentSnapshot.lastSuccessfulConnectionMillis,
+                        msg, msg);
+            }
+        });
+    }
+
+    /**
+     * Initiates fresh Proof-of-Possession session authentication (when session expired or missing).
+     */
+    public void beginSessionReauthentication() {
+        networkExecutor.execute(() -> {
+            AppSettings settings = settingsRepository.load();
+            ServerUrlPolicy.ValidationResult vr = validateSettingsUrl(settings);
+            if (!vr.isValid() || vr.getEndpoints() == null) {
+                return;
+            }
+            ServerUrlPolicy.ResolvedEndpoints ep = vr.getEndpoints();
+
+            try {
+                String deviceId = identityManager.getOrCreateDeviceId();
+                updateConnection(ConnectionState.AUTHENTICATING, ep.getNormalizedBaseUrl(), true, true,
+                        false, false, currentSnapshot.lastHealth, null, currentSnapshot.lastSuccessfulConnectionMillis,
+                        "Requesting session login challenge...", null);
+
+                PhoneKeyApiClient.SessionChallengeResult ch = apiClient.requestSessionLoginChallenge(
+                        ep.getApiBaseUrl(),
+                        deviceId,
+                        settings.getConnectionTimeoutSeconds()
+                );
+
+                byte[] popPayload = ProofOfPossessionCodec.encodeSessionLoginPayload(
+                        deviceId,
+                        ch.nonceId,
+                        ch.nonceBase64
+                );
+
+                long expMs = IsoTimestampParser.parseToEpochMillis(ch.expiresAtUtc);
+                biometricRequestLiveData.postValue(new PendingBiometricSignRequest(
+                        wsClient.generateCorrelationId("lgn"),
+                        PendingBiometricSignRequest.OperationType.SESSION_LOGIN,
+                        "Authenticate PhoneKey Session",
+                        "Proof-of-Possession Session Login",
+                        "Verify your fingerprint to establish a fresh short-lived backend session.",
+                        popPayload,
+                        null,
+                        null,
+                        null,
+                        null,
+                        ch.nonceId,
+                        expMs
+                ));
+            } catch (BackendApiException apiEx) {
+                handleApiAuthError(apiEx, ep.getNormalizedBaseUrl());
+            } catch (Exception e) {
+                String msg = "Session login challenge failed: " + safeMsg(e);
+                updateConnection(ConnectionState.CONNECTION_ERROR, ep.getNormalizedBaseUrl(),
+                        currentSnapshot.serverReachable, currentSnapshot.deviceRegistered,
+                        false, false, currentSnapshot.lastHealth, null,
+                        currentSnapshot.lastSuccessfulConnectionMillis, msg, msg);
+            }
+        });
+    }
+
+    /**
+     * Establishes an authenticated WebSocket connection using the stored (or rotated) short-lived
+     * session token without requiring fingerprint prompts for routine connections or heartbeats.
+     */
+    public void connect() {
+        userDisconnected = false;
+        cancelReconnectTask();
+        networkExecutor.execute(() -> connectInternal(false));
+    }
+
+    public void disconnect() {
+        userDisconnected = true;
+        cancelReconnectTask();
+        cancelSessionRotationTask();
+        cancelActiveChallenge("Disconnected by user");
+        wsClient.disconnect("Disconnected by Android user");
+
+        updateConnection(ConnectionState.DISCONNECTED, currentSnapshot.serverBaseUrl,
+                currentSnapshot.serverReachable, currentSnapshot.deviceRegistered,
+                currentSnapshot.sessionAuthenticated, false,
+                currentSnapshot.lastHealth, currentSnapshot.sessionExpiresAtUtc,
+                currentSnapshot.lastSuccessfulConnectionMillis,
+                "Disconnected from PhoneKey server.", null);
+
+        recordActivity(ActivityLogItem.Category.INTERNET, ActivityLogItem.Outcome.INFO,
+                "Server Disconnected", "Disconnected cleanly from PhoneKey relay server.", null);
+        updateBaselineAuthState(trustedComputerStore.getAll());
+    }
+
+    private void connectInternal(boolean isReconnect) {
+        AppSettings settings = settingsRepository.load();
+        ServerUrlPolicy.ValidationResult vr = validateSettingsUrl(settings);
+        if (!vr.isValid() || vr.getEndpoints() == null) {
+            updateConnection(
+                    settings.getServerBaseUrl().isEmpty() ? ConnectionState.NOT_CONFIGURED : ConnectionState.CONNECTION_ERROR,
+                    settings.getServerBaseUrl(), false, false, false, false, null, null,
+                    currentSnapshot.lastSuccessfulConnectionMillis,
+                    vr.getErrorMessage() != null ? vr.getErrorMessage() : "Server address not configured.",
+                    vr.getErrorMessage()
+            );
+            return;
+        }
+
+        ServerUrlPolicy.ResolvedEndpoints ep = vr.getEndpoints();
+
+        if (identityManager.isRevoked()) {
+            updateConnection(ConnectionState.DEVICE_REVOKED, ep.getNormalizedBaseUrl(), false, true,
+                    false, false, null, null, currentSnapshot.lastSuccessfulConnectionMillis,
+                    "This Android device has been revoked. Reset keys in Settings to re-enroll.",
+                    "DEVICE_REVOKED");
+            return;
+        }
+
+        updateConnection(isReconnect ? ConnectionState.RECONNECTING : ConnectionState.CONNECTING,
+                ep.getNormalizedBaseUrl(), currentSnapshot.serverReachable,
+                identityManager.isRegisteredForServer(ep.getNormalizedBaseUrl()),
+                currentSnapshot.sessionAuthenticated, false,
+                currentSnapshot.lastHealth, currentSnapshot.sessionExpiresAtUtc,
+                currentSnapshot.lastSuccessfulConnectionMillis,
+                isReconnect ? "Reconnecting to " + ep.getNormalizedBaseUrl() + "..." : "Connecting to " + ep.getNormalizedBaseUrl() + "...",
+                null);
+
+        try {
+            ServerHealthStatus health = apiClient.getHealth(ep.getApiBaseUrl(), settings.getConnectionTimeoutSeconds());
+            if (!health.isProtocolCompatible()) {
+                String msg = "Server protocol v" + health.getProtocolVersion() + " is incompatible with Android client v1.";
+                updateConnection(ConnectionState.CONNECTION_ERROR, ep.getNormalizedBaseUrl(), true,
+                        identityManager.isRegisteredForServer(ep.getNormalizedBaseUrl()),
+                        false, false, health, null, currentSnapshot.lastSuccessfulConnectionMillis, msg, msg);
+                return;
+            }
+            if (!health.isHealthy()) {
+                String msg = "Backend health degraded (" + health.getStatus() + ").";
+                updateConnection(ConnectionState.SERVER_UNAVAILABLE, ep.getNormalizedBaseUrl(), false,
+                        identityManager.isRegisteredForServer(ep.getNormalizedBaseUrl()),
+                        false, false, health, null, currentSnapshot.lastSuccessfulConnectionMillis, msg, msg);
+                if (isReconnect) {
+                    scheduleReconnectIfAllowed(msg);
+                }
+                return;
+            }
+
+            if (!identityManager.isRegisteredForServer(ep.getNormalizedBaseUrl())) {
+                updateConnection(ConnectionState.REGISTRATION_REQUIRED, ep.getNormalizedBaseUrl(), true, false,
+                        false, false, health, null, currentSnapshot.lastSuccessfulConnectionMillis,
+                        "Server reachable. Tap 'Register Device' to register this Android smartphone.", null);
+                updateBaselineAuthState(trustedComputerStore.getAll());
+                return;
+            }
+
+            DeviceSession session = sessionStore.load();
+            long now = System.currentTimeMillis();
+            if (session == null || session.getServerUrl() == null
+                    || !session.getServerUrl().equalsIgnoreCase(ep.getNormalizedBaseUrl())
+                    || session.isExpired(now)) {
+                updateConnection(
+                        session != null ? ConnectionState.SESSION_EXPIRED : ConnectionState.AUTHENTICATION_REQUIRED,
+                        ep.getNormalizedBaseUrl(), true, true, false, false,
+                        health, null, currentSnapshot.lastSuccessfulConnectionMillis,
+                        "Session expired or missing. Tap 'Reauthenticate' to verify device possession.",
+                        null
+                );
+                return;
+            }
+
+            // Proactive fingerprint-free session rotation when within 5 minutes of expiry
+            if (session.shouldRotate(now, 5 * 60_000L)) {
+                try {
+                    session = apiClient.rotateSession(
+                            ep.getApiBaseUrl(),
+                            ep.getNormalizedBaseUrl(),
+                            session.getSessionToken(),
+                            settings.getConnectionTimeoutSeconds()
+                    );
+                    sessionStore.save(session);
+                } catch (BackendApiException rotateEx) {
+                    if (rotateEx.getHttpStatusCode() == 401) {
+                        sessionStore.clear();
+                        updateConnection(ConnectionState.SESSION_EXPIRED, ep.getNormalizedBaseUrl(), true, true,
+                                false, false, health, null, currentSnapshot.lastSuccessfulConnectionMillis,
+                                "Session expired during rotation. Tap 'Reauthenticate'.", rotateEx.getServerMessage());
+                        return;
+                    }
+                }
+            }
+
+            updateConnection(ConnectionState.AUTHENTICATING, ep.getNormalizedBaseUrl(), true, true,
+                    true, false, health, session.getExpiresAtUtcIso(),
+                    currentSnapshot.lastSuccessfulConnectionMillis,
+                    "Opening authenticated WebSocket to " + ep.getWebSocketUrl() + "...", null);
+
+            wsClient.connect(ep.getWebSocketUrl(), session.getSessionToken(), settings.getConnectionTimeoutSeconds());
+        } catch (Exception e) {
+            String msg = "Unable to connect to " + ep.getNormalizedBaseUrl() + ": " + safeMsg(e);
+            updateConnection(ConnectionState.SERVER_UNAVAILABLE, ep.getNormalizedBaseUrl(), false,
+                    identityManager.isRegisteredForServer(ep.getNormalizedBaseUrl()),
+                    currentSnapshot.sessionAuthenticated, false,
+                    null, currentSnapshot.sessionExpiresAtUtc, currentSnapshot.lastSuccessfulConnectionMillis,
+                    "PhoneKey backend server is unavailable.", msg);
+            if (isReconnect) {
+                scheduleReconnectIfAllowed(msg);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // QR-Code Pairing Workflow
+    // -------------------------------------------------------------------------
+
+    /**
+     * Step 1 after user scans QR & explicitly confirms the Windows computer name + fingerprint:
+     * validates local pinning rules (blocks silent key substitution) and prepares PoP claim signing.
+     */
+    public void beginPairingClaim(@NonNull PairingQrData qrData) {
+        networkExecutor.execute(() -> {
+            if (qrData.isExpired(System.currentTimeMillis())) {
+                pairingFeedbackLiveData.postValue("Pairing QR session has expired. Create a fresh QR code on Windows.");
+                return;
+            }
+            AppSettings settings = settingsRepository.load();
+            ServerUrlPolicy.ValidationResult vr = validateSettingsUrl(settings);
+            if (!vr.isValid() || vr.getEndpoints() == null) {
+                pairingFeedbackLiveData.postValue("Configure and connect to your PhoneKey server before pairing.");
+                return;
+            }
+            if (!identityManager.isRegisteredForServer(vr.getEndpoints().getNormalizedBaseUrl())) {
+                pairingFeedbackLiveData.postValue("Register this Android device with the server before pairing a computer.");
+                return;
+            }
+            DeviceSession session = sessionStore.load();
+            if (session == null || session.isExpired(System.currentTimeMillis())) {
+                pairingFeedbackLiveData.postValue("Active session required before pairing. Connect or Reauthenticate first.");
+                return;
+            }
+
+            // Security check: refuse silent replacement of an already-pinned Windows computer key
+            PairedComputer existing = trustedComputerStore.getById(qrData.getWindowsDeviceId());
+            if (existing != null && !existing.getPublicKeyFingerprint().equalsIgnoreCase(qrData.getWindowsPublicKeyFingerprint())) {
+                String blocked = "Blocked silent key substitution for '" + existing.getDisplayName()
+                        + "'. Remove the existing computer pairing explicitly before re-pairing.";
+                recordActivity(ActivityLogItem.Category.SECURITY, ActivityLogItem.Outcome.FAILURE,
+                        "Key Substitution Blocked", blocked, existing.getDisplayName());
+                pairingFeedbackLiveData.postValue(blocked);
+                return;
+            }
+
+            try {
+                String androidDeviceId = identityManager.getOrCreateDeviceId();
+                String androidFp = keyManager.getPublicKeyFingerprint(AndroidKeystoreKeyManager.ALIAS_BIOMETRIC_AUTH);
+                byte[] claimPop = ProofOfPossessionCodec.encodePairingClaimPayload(
+                        qrData.getPairingId(),
+                        qrData.getPairingSecret(),
+                        androidDeviceId,
+                        qrData.getWindowsDeviceId(),
+                        androidFp
+                );
+
+                biometricRequestLiveData.postValue(new PendingBiometricSignRequest(
+                        wsClient.generateCorrelationId("pair"),
+                        PendingBiometricSignRequest.OperationType.PAIRING_CLAIM,
+                        "Confirm Computer Pairing",
+                        "Pair with " + qrData.getWindowsDisplayName(),
+                        "Touch fingerprint sensor to prove key possession and send pairing request to "
+                                + qrData.getWindowsDisplayName() + " (" + qrData.getWindowsDeviceId() + ").",
+                        claimPop,
+                        null,
+                        qrData,
+                        null,
+                        null,
+                        null,
+                        qrData.getExpiresAtUtcMillis()
+                ));
+            } catch (Exception e) {
+                pairingFeedbackLiveData.postValue("Unable to prepare pairing proof: " + safeMsg(e));
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Remote Authentication Request Workflow
+    // -------------------------------------------------------------------------
+
+    public void requestAuthenticationForSelectedComputer(@NonNull String purpose) {
+        networkExecutor.execute(() -> {
+            if (!wsClient.isAuthenticated()) {
+                postAuthState(RemoteAuthState.SERVER_DISCONNECTED, currentAuthSnapshot.selectedComputer, null,
+                        "Server Disconnected", "Connect to the PhoneKey server before requesting authentication.", false);
+                return;
+            }
+
+            List<PairedComputer> computers = computersLiveData.getValue();
+            PairedComputer target = resolveSelectedComputer(computers != null ? computers : trustedComputerStore.getAll());
+            if (target == null) {
+                postAuthState(RemoteAuthState.NO_PAIRED_COMPUTER, null, null,
+                        "No Paired Computer", "Scan a Windows QR pairing code to pair a computer first.", false);
+                return;
+            }
+            if (!target.isLocallyPinned()) {
+                postAuthState(RemoteAuthState.ERROR, target, null,
+                        "Untrusted Computer", "This computer is not locally pinned via verified QR pairing.", false);
+                return;
+            }
+            if (!target.isOnline()) {
+                postAuthState(RemoteAuthState.COMPUTER_OFFLINE, target, null,
+                        "Computer Offline", target.getDisplayName() + " is not currently connected to the relay server.", false);
+                return;
+            }
+            if (!ProtocolConstants.ALLOWED_PRODUCTION_PURPOSES.contains(purpose)) {
+                postAuthState(RemoteAuthState.ERROR, target, null,
+                        "Unauthorized Purpose", "Authentication purpose '" + purpose + "' is not permitted.", false);
+                return;
+            }
+
+            cancelActiveChallenge("Starting fresh authentication request");
+            postAuthState(RemoteAuthState.REQUESTING_AUTHENTICATION, target, null,
+                    "Requesting Authentication",
+                    "Requesting a fresh cryptographic challenge from " + target.getDisplayName() + "...",
+                    false);
+
+            String corrId = wsClient.generateCorrelationId("areq");
+            boolean sent = wsClient.sendAuthSessionRequest(target.getDeviceId(), purpose, corrId);
+            if (!sent) {
+                postAuthState(RemoteAuthState.CONNECTION_LOST, target, null,
+                        "Connection Lost", "Unable to send authentication request over WebSocket.", false);
+                return;
+            }
+
+            postAuthState(RemoteAuthState.WAITING_FOR_CHALLENGE, target, null,
+                    "Waiting for Challenge",
+                    "Waiting for " + target.getDisplayName() + " to generate a fresh single-use challenge...",
+                    false);
+
+            recordActivity(ActivityLogItem.Category.AUTHENTICATION, ActivityLogItem.Outcome.INFO,
+                    "Authentication Requested",
+                    "Requested " + purpose + " challenge from " + target.getDisplayName() + ".",
+                    target.getDisplayName());
+        });
+    }
+
+    public void cancelActiveAuthentication() {
+        networkExecutor.execute(() -> {
+            AuthChallenge ch = activeChallenge;
+            cancelActiveChallenge("Cancelled by Android user");
+            if (ch != null && wsClient.isAuthenticated()) {
+                wsClient.sendAuthCancel(ch.getAuthSessionId(), "Cancelled by user on Android", ch.getCorrelationId());
+            }
+            postAuthState(RemoteAuthState.AUTHENTICATION_CANCELLED, currentAuthSnapshot.selectedComputer, null,
+                    "Authentication Cancelled", "Pending authentication request was cancelled.", false);
+            recordActivity(ActivityLogItem.Category.AUTHENTICATION, ActivityLogItem.Outcome.WARNING,
+                    "Fingerprint Authentication Cancelled", "User cancelled pending authentication.",
+                    currentAuthSnapshot.selectedComputer != null ? currentAuthSnapshot.selectedComputer.getDisplayName() : null);
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Completion / Cancellation Callbacks from Foreground BiometricPrompt
+    // -------------------------------------------------------------------------
+
+    /**
+     * Called by foreground UI ONLY after {@code BiometricPrompt} unlocked the Android Keystore
+     * {@code CryptoObject} and signed {@code request.canonicalPayloadBytes} into ASN.1 DER bytes.
+     */
+    public void submitBiometricSignedOperation(
+            @NonNull PendingBiometricSignRequest request,
+            @NonNull byte[] derSignatureBytes
+    ) {
+        biometricRequestLiveData.postValue(null);
+        networkExecutor.execute(() -> {
+            if (System.currentTimeMillis() >= request.expiresAtUtcMillis) {
+                if (request.operationType == PendingBiometricSignRequest.OperationType.AUTH_CHALLENGE) {
+                    handleChallengeExpired();
+                } else {
+                    pairingFeedbackLiveData.postValue("Operation expired before submission.");
+                }
+                return;
+            }
+
+            String signatureBase64 = Base64Compat.encode(derSignatureBytes);
+            AppSettings settings = settingsRepository.load();
+            ServerUrlPolicy.ValidationResult vr = validateSettingsUrl(settings);
+            if (!vr.isValid() || vr.getEndpoints() == null) {
+                return;
+            }
+            ServerUrlPolicy.ResolvedEndpoints ep = vr.getEndpoints();
+
+            switch (request.operationType) {
+                case DEVICE_REGISTER:
+                    completeRegistrationOnServer(settings, ep, request, signatureBase64);
+                    break;
+                case SESSION_LOGIN:
+                    completeSessionLoginOnServer(settings, ep, request, signatureBase64);
+                    break;
+                case PAIRING_CLAIM:
+                    completePairingClaimOnServer(settings, ep, request, signatureBase64);
+                    break;
+                case AUTH_CHALLENGE:
+                    completeAuthChallengeResponse(request, signatureBase64);
+                    break;
+            }
+        });
+    }
+
+    public void onBiometricPromptFailedAttempt(@NonNull PendingBiometricSignRequest request) {
+        if (request.operationType == PendingBiometricSignRequest.OperationType.AUTH_CHALLENGE) {
+            postAuthState(RemoteAuthState.FINGERPRINT_REJECTED, currentAuthSnapshot.selectedComputer, activeChallenge,
+                    "Fingerprint Rejected", "Fingerprint was not recognized. Try again on the sensor.", false);
+        }
+    }
+
+    public void onBiometricPromptCancelled(@NonNull PendingBiometricSignRequest request, @Nullable String reason) {
+        biometricRequestLiveData.postValue(null);
+        if (request.operationType == PendingBiometricSignRequest.OperationType.AUTH_CHALLENGE) {
+            cancelActiveAuthentication();
+        } else if (request.operationType == PendingBiometricSignRequest.OperationType.PAIRING_CLAIM) {
+            pairingFeedbackLiveData.postValue("Pairing cancelled before fingerprint authorization.");
+        } else {
+            updateConnection(
+                    identityManager.isRegisteredForServer(currentSnapshot.serverBaseUrl)
+                            ? ConnectionState.AUTHENTICATION_REQUIRED
+                            : ConnectionState.REGISTRATION_REQUIRED,
+                    currentSnapshot.serverBaseUrl,
+                    currentSnapshot.serverReachable,
+                    currentSnapshot.deviceRegistered,
+                    currentSnapshot.sessionAuthenticated,
+                    wsClient.isAuthenticated(),
+                    currentSnapshot.lastHealth,
+                    currentSnapshot.sessionExpiresAtUtc,
+                    currentSnapshot.lastSuccessfulConnectionMillis,
+                    "Fingerprint verification cancelled" + (reason != null ? ": " + reason : "."),
+                    null
+            );
+        }
+    }
+
+    public void onBiometricPromptError(@NonNull PendingBiometricSignRequest request, @NonNull String message) {
+        biometricRequestLiveData.postValue(null);
+        if (request.operationType == PendingBiometricSignRequest.OperationType.AUTH_CHALLENGE) {
+            AuthChallenge ch = activeChallenge;
+            cancelActiveChallenge(message);
+            if (ch != null && wsClient.isAuthenticated()) {
+                wsClient.sendAuthCancel(ch.getAuthSessionId(), message, ch.getCorrelationId());
+            }
+            postAuthState(RemoteAuthState.ERROR, currentAuthSnapshot.selectedComputer, null,
+                    "Biometric Error", message, false);
+        } else {
+            pairingFeedbackLiveData.postValue("Biometric error: " + message);
+            updateConnection(ConnectionState.CONNECTION_ERROR, currentSnapshot.serverBaseUrl,
+                    currentSnapshot.serverReachable, currentSnapshot.deviceRegistered,
+                    currentSnapshot.sessionAuthenticated, wsClient.isAuthenticated(),
+                    currentSnapshot.lastHealth, currentSnapshot.sessionExpiresAtUtc,
+                    currentSnapshot.lastSuccessfulConnectionMillis, message, message);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Paired Computer Management (List, Rename, Revoke)
+    // -------------------------------------------------------------------------
+
+    public void refreshComputersFromServer() {
+        networkExecutor.execute(() -> {
+            AppSettings settings = settingsRepository.load();
+            ServerUrlPolicy.ValidationResult vr = validateSettingsUrl(settings);
+            DeviceSession session = sessionStore.load();
+            if (!vr.isValid() || vr.getEndpoints() == null || session == null
+                    || session.isExpired(System.currentTimeMillis())) {
+                computersLiveData.postValue(trustedComputerStore.getAll());
+                return;
+            }
+
+            try {
+                List<PhoneKeyApiClient.ServerDeviceRecord> remoteDevices = apiClient.listDevices(
+                        vr.getEndpoints().getApiBaseUrl(),
+                        session.getSessionToken(),
+                        settings.getConnectionTimeoutSeconds()
+                );
+                mergeAndPublishComputers(remoteDevices);
+            } catch (BackendApiException apiEx) {
+                handleApiAuthError(apiEx, vr.getEndpoints().getNormalizedBaseUrl());
+            } catch (Exception ignored) {
+                computersLiveData.postValue(trustedComputerStore.getAll());
+            }
+        });
+    }
+
+    public void renamePairedComputer(@NonNull String deviceId, @NonNull String newName) {
+        networkExecutor.execute(() -> {
+            String trimmed = newName.trim();
+            if (trimmed.isEmpty()) {
+                return;
+            }
+            trustedComputerStore.updateDisplayName(deviceId, trimmed);
+            AppSettings settings = settingsRepository.load();
+            ServerUrlPolicy.ValidationResult vr = validateSettingsUrl(settings);
+            DeviceSession session = sessionStore.load();
+            if (vr.isValid() && vr.getEndpoints() != null && session != null && !session.isExpired(System.currentTimeMillis())) {
+                try {
+                    apiClient.renameDevice(
+                            vr.getEndpoints().getApiBaseUrl(),
+                            session.getSessionToken(),
+                            deviceId,
+                            trimmed,
+                            settings.getConnectionTimeoutSeconds()
+                    );
+                } catch (Exception ignored) {
+                    // Local update persisted; server sync retries on refresh
+                }
+            }
+            refreshComputersFromServer();
+        });
+    }
+
+    public void removeOrRevokeComputer(@NonNull String deviceId, boolean revokeOnServer) {
+        networkExecutor.execute(() -> {
+            PairedComputer existing = trustedComputerStore.getById(deviceId);
+            String name = existing != null ? existing.getDisplayName() : deviceId;
+            if (revokeOnServer) {
+                AppSettings settings = settingsRepository.load();
+                ServerUrlPolicy.ValidationResult vr = validateSettingsUrl(settings);
+                DeviceSession session = sessionStore.load();
+                if (vr.isValid() && vr.getEndpoints() != null && session != null && !session.isExpired(System.currentTimeMillis())) {
+                    try {
+                        apiClient.revokeDevice(
+                                vr.getEndpoints().getApiBaseUrl(),
+                                session.getSessionToken(),
+                                deviceId,
+                                "Revoked from PhoneKey Android app",
+                                settings.getConnectionTimeoutSeconds()
+                        );
+                    } catch (Exception ignored) {
+                        // Proceed with local removal
+                    }
+                }
+            }
+            trustedComputerStore.remove(deviceId);
+            recordActivity(ActivityLogItem.Category.PAIRING, ActivityLogItem.Outcome.WARNING,
+                    "Computer Removed", "Removed paired computer '" + name + "' (" + deviceId + ").", name);
+            List<PairedComputer> updated = trustedComputerStore.getAll();
+            computersLiveData.postValue(updated);
+            updateBaselineAuthState(updated);
+            refreshComputersFromServer();
+        });
+    }
+
+    public void resetDeviceIdentityAndKeys() {
+        networkExecutor.execute(() -> {
+            disconnect();
+            identityManager.resetIdentityAndKeys();
+            trustedComputerStore.clearAll();
+            computersLiveData.postValue(new ArrayList<>());
+            recordActivity(ActivityLogItem.Category.SECURITY, ActivityLogItem.Outcome.WARNING,
+                    "Device Identity & Keys Reset",
+                    "Deleted Android Keystore keys, cleared encrypted session, and generated a new device ID. Re-registration and pairing are required.",
+                    null);
+            updateConnection(ConnectionState.REGISTRATION_REQUIRED, currentSnapshot.serverBaseUrl,
+                    currentSnapshot.serverReachable, false, false, false,
+                    currentSnapshot.lastHealth, null, null,
+                    "Device identity & keys reset. Register device again to connect.", null);
+            updateBaselineAuthState(new ArrayList<>());
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Server Call Completions
+    // -------------------------------------------------------------------------
+
+    private void completeRegistrationOnServer(
+            @NonNull AppSettings settings,
+            @NonNull ServerUrlPolicy.ResolvedEndpoints ep,
+            @NonNull PendingBiometricSignRequest req,
+            @NonNull String signatureBase64
+    ) {
+        try {
+            String deviceId = identityManager.getOrCreateDeviceId();
+            String spkiBase64 = keyManager.getPublicKeySpkiBase64(AndroidKeystoreKeyManager.ALIAS_BIOMETRIC_AUTH);
+
+            PhoneKeyApiClient.RegistrationResult res = apiClient.registerAndroidDevice(
+                    ep.getApiBaseUrl(),
+                    ep.getNormalizedBaseUrl(),
+                    settings.getOwnerKey(),
+                    settings.getOwnerDisplayName(),
+                    deviceId,
+                    DeviceUtils.getDeviceDisplayName(),
+                    spkiBase64,
+                    req.registrationTimestampIso != null ? req.registrationTimestampIso : IsoTimestampParser.formatUtcIso(System.currentTimeMillis()),
+                    req.registrationNonceBase64 != null ? req.registrationNonceBase64 : "",
+                    signatureBase64,
+                    settings.getConnectionTimeoutSeconds()
+            );
+
+            identityManager.markRegistered(ep.getNormalizedBaseUrl(), settings.getOwnerKey(), res.registeredAtUtc);
+            sessionStore.save(res.session);
+
+            recordActivity(ActivityLogItem.Category.INTERNET, ActivityLogItem.Outcome.SUCCESS,
+                    "Device Registered",
+                    "Registered Android device '" + DeviceUtils.getDeviceDisplayName() + "' (" + deviceId + ") with ECDSA P-256 PoP.",
+                    null);
+
+            updateConnection(ConnectionState.SERVER_CONNECTED, ep.getNormalizedBaseUrl(), true, true,
+                    true, false, currentSnapshot.lastHealth, res.session.getExpiresAtUtcIso(),
+                    currentSnapshot.lastSuccessfulConnectionMillis,
+                    "Device registered. Connecting authenticated WebSocket...", null);
+
+            connectInternal(false);
+        } catch (BackendApiException apiEx) {
+            if (apiEx.getHttpStatusCode() == 409
+                    && ("DEVICE_ALREADY_EXISTS".equals(apiEx.getErrorCode())
+                    || "DUPLICATE_PUBLIC_KEY".equals(apiEx.getErrorCode()))) {
+                identityManager.markRegistered(ep.getNormalizedBaseUrl(), settings.getOwnerKey(),
+                        IsoTimestampParser.formatUtcIso(System.currentTimeMillis()));
+                beginSessionReauthentication();
+                return;
+            }
+            handleApiAuthError(apiEx, ep.getNormalizedBaseUrl());
+        } catch (Exception e) {
+            String msg = "Device registration failed: " + safeMsg(e);
+            updateConnection(ConnectionState.CONNECTION_ERROR, ep.getNormalizedBaseUrl(),
+                    currentSnapshot.serverReachable, false, false, false,
+                    currentSnapshot.lastHealth, null, currentSnapshot.lastSuccessfulConnectionMillis, msg, msg);
+        }
+    }
+
+    private void completeSessionLoginOnServer(
+            @NonNull AppSettings settings,
+            @NonNull ServerUrlPolicy.ResolvedEndpoints ep,
+            @NonNull PendingBiometricSignRequest req,
+            @NonNull String signatureBase64
+    ) {
+        try {
+            DeviceSession session = apiClient.verifySessionLogin(
+                    ep.getApiBaseUrl(),
+                    ep.getNormalizedBaseUrl(),
+                    identityManager.getOrCreateDeviceId(),
+                    req.loginNonceId != null ? req.loginNonceId : "",
+                    signatureBase64,
+                    settings.getConnectionTimeoutSeconds()
+            );
+            sessionStore.save(session);
+            recordActivity(ActivityLogItem.Category.INTERNET, ActivityLogItem.Outcome.SUCCESS,
+                    "Session Authenticated", "Established fresh short-lived device session via PoP.", null);
+            connectInternal(false);
+        } catch (BackendApiException apiEx) {
+            handleApiAuthError(apiEx, ep.getNormalizedBaseUrl());
+        } catch (Exception e) {
+            String msg = "Session authentication failed: " + safeMsg(e);
+            updateConnection(ConnectionState.CONNECTION_ERROR, ep.getNormalizedBaseUrl(),
+                    currentSnapshot.serverReachable, true, false, false,
+                    currentSnapshot.lastHealth, null, currentSnapshot.lastSuccessfulConnectionMillis, msg, msg);
+        }
+    }
+
+    private void completePairingClaimOnServer(
+            @NonNull AppSettings settings,
+            @NonNull ServerUrlPolicy.ResolvedEndpoints ep,
+            @NonNull PendingBiometricSignRequest req,
+            @NonNull String signatureBase64
+    ) {
+        PairingQrData qr = req.pairingQrData;
+        DeviceSession session = sessionStore.load();
+        if (qr == null || session == null) {
+            pairingFeedbackLiveData.postValue("Pairing session context missing.");
+            return;
+        }
+        try {
+            PhoneKeyApiClient.PairingClaimResult res = apiClient.claimPairingSession(
+                    ep.getApiBaseUrl(),
+                    session.getSessionToken(),
+                    qr.getPairingId(),
+                    qr.getPairingSecret(),
+                    signatureBase64,
+                    settings.getConnectionTimeoutSeconds()
+            );
+
+            if (!res.windowsPublicKeyFingerprint.equalsIgnoreCase(qr.getWindowsPublicKeyFingerprint())) {
+                pairingFeedbackLiveData.postValue("SECURITY ALERT: Server returned a mismatched Windows key fingerprint. Pairing aborted.");
+                return;
+            }
+
+            synchronized (pendingPairingsById) {
+                pendingPairingsById.put(qr.getPairingId(), qr);
+            }
+            pairingFeedbackLiveData.postValue(
+                    "Pairing claim sent to " + qr.getWindowsDisplayName()
+                            + ". Approve this smartphone on your Windows PhoneKey app to complete pairing."
+            );
+            recordActivity(ActivityLogItem.Category.PAIRING, ActivityLogItem.Outcome.INFO,
+                    "Pairing Claim Submitted",
+                    "Submitted PoP pairing claim for Windows computer '" + qr.getWindowsDisplayName()
+                            + "'. Awaiting explicit Windows approval.",
+                    qr.getWindowsDisplayName());
+        } catch (BackendApiException apiEx) {
+            pairingFeedbackLiveData.postValue("Pairing rejected: " + apiEx.getServerMessage());
+        } catch (Exception e) {
+            pairingFeedbackLiveData.postValue("Pairing request failed: " + safeMsg(e));
+        }
+    }
+
+    private void completeAuthChallengeResponse(
+            @NonNull PendingBiometricSignRequest req,
+            @NonNull String signatureBase64
+    ) {
+        AuthChallenge ch = req.authChallenge;
+        if (ch == null || activeChallenge == null || !ch.getChallengeId().equals(activeChallenge.getChallengeId())) {
+            postAuthState(RemoteAuthState.CHALLENGE_EXPIRED, currentAuthSnapshot.selectedComputer, null,
+                    "Challenge Expired", "Authentication challenge is no longer active.", false);
+            return;
+        }
+        if (ch.isExpired(System.currentTimeMillis())) {
+            handleChallengeExpired();
+            return;
+        }
+
+        postAuthState(RemoteAuthState.SENDING_RESPONSE, currentAuthSnapshot.selectedComputer, ch,
+                "Sending Response", "Transmitting biometric-signed ECDSA P-256 response to Windows...", false);
+
+        AuthResponse response = new AuthResponse(
+                ProtocolConstants.CURRENT_PROTOCOL_VERSION,
+                ch.getChallengeId(),
+                identityManager.getOrCreateDeviceId(),
+                ProtocolConstants.SUPPORTED_SIGNATURE_ALGORITHM,
+                signatureBase64,
+                IsoTimestampParser.formatUtcIso(System.currentTimeMillis())
+        );
+
+        boolean sent = wsClient.sendAuthResponse(ch.getAuthSessionId(), response, ch.getCorrelationId());
+        if (!sent) {
+            cancelActiveChallenge("WebSocket disconnected while sending response");
+            postAuthState(RemoteAuthState.CONNECTION_LOST, currentAuthSnapshot.selectedComputer, null,
+                    "Connection Lost", "WebSocket disconnected before signed response could be delivered.", false);
+            return;
+        }
+
+        postAuthState(RemoteAuthState.WAITING_FOR_WINDOWS_VERIFICATION, currentAuthSnapshot.selectedComputer, ch,
+                "Waiting for Windows Verification",
+                "Signed response sent. Waiting for Windows to independently verify the ECDSA P-256 signature...",
+                false);
+
+        recordActivity(ActivityLogItem.Category.AUTHENTICATION, ActivityLogItem.Outcome.INFO,
+                "Signed Response Transmitted",
+                "Transmitted biometric-backed ECDSA P-256 signature for challenge " + ch.getChallengeId() + ".",
+                currentAuthSnapshot.selectedComputer != null ? currentAuthSnapshot.selectedComputer.getDisplayName() : null);
+    }
+
+    // -------------------------------------------------------------------------
+    // PhoneKeyWebSocketClient.Listener Implementation
+    // -------------------------------------------------------------------------
+
+    @Override
+    public void onAuthenticated(
+            @NonNull String deviceId,
+            @NonNull String displayName,
+            @NonNull List<String> pairedDeviceIds,
+            @NonNull List<String> onlinePairedDeviceIds
+    ) {
+        reconnectAttempt.set(0);
+        cancelReconnectTask();
+        long now = System.currentTimeMillis();
+
+        DeviceSession session = sessionStore.load();
+        updateConnection(ConnectionState.CONNECTED_AND_AUTHENTICATED, currentSnapshot.serverBaseUrl,
+                true, true, true, true, currentSnapshot.lastHealth,
+                session != null ? session.getExpiresAtUtcIso() : currentSnapshot.sessionExpiresAtUtc,
+                now, "Connected and authenticated as " + displayName + " (" + deviceId + ").", null);
+
+        recordActivity(ActivityLogItem.Category.INTERNET, ActivityLogItem.Outcome.SUCCESS,
+                "Server Connected",
+                "Authenticated WebSocket established (" + pairedDeviceIds.size() + " paired, "
+                        + onlinePairedDeviceIds.size() + " online).",
+                null);
+
+        startSessionRotationLoop();
+        refreshComputersFromServer();
+    }
+
+    @Override
+    public void onAuthenticationRejected(@NonNull String errorCode, @NonNull String message) {
+        if ("DEVICE_REVOKED".equals(errorCode)) {
+            identityManager.markRevoked();
+            updateConnection(ConnectionState.DEVICE_REVOKED, currentSnapshot.serverBaseUrl,
+                    true, true, false, false, currentSnapshot.lastHealth, null,
+                    currentSnapshot.lastSuccessfulConnectionMillis,
+                    "This Android device was revoked on the server.", message);
+            return;
+        }
+
+        if ("INVALID_OR_EXPIRED_SESSION".equals(errorCode)) {
+            sessionStore.clear();
+            updateConnection(ConnectionState.SESSION_EXPIRED, currentSnapshot.serverBaseUrl,
+                    true, true, false, false, currentSnapshot.lastHealth, null,
+                    currentSnapshot.lastSuccessfulConnectionMillis,
+                    "Session expired. Tap 'Reauthenticate' to sign in again.", message);
+            return;
+        }
+
+        updateConnection(ConnectionState.CONNECTION_ERROR, currentSnapshot.serverBaseUrl,
+                true, currentSnapshot.deviceRegistered, false, false, currentSnapshot.lastHealth, null,
+                currentSnapshot.lastSuccessfulConnectionMillis, message, errorCode + ": " + message);
+    }
+
+    @Override
+    public void onDeviceStatusUpdate(
+            @NonNull String deviceId,
+            @Nullable String deviceType,
+            @Nullable String displayName,
+            boolean online,
+            boolean revoked,
+            @Nullable String lastSeenAtUtc
+    ) {
+        List<PairedComputer> current = computersLiveData.getValue();
+        List<PairedComputer> updated = new ArrayList<>(current != null ? current : trustedComputerStore.getAll());
+        boolean changed = false;
+        for (int i = 0; i < updated.size(); i++) {
+            PairedComputer pc = updated.get(i);
+            if (pc.getDeviceId().equals(deviceId)) {
+                updated.set(i, revoked ? pc.withRevoked() : pc.withOnline(online, lastSeenAtUtc));
+                changed = true;
+                break;
+            }
+        }
+        if (changed) {
+            computersLiveData.postValue(updated);
+            updateConnectionCounts(updated);
+            updateBaselineAuthState(updated);
+        }
+    }
+
+    @Override
+    public void onPairingNotification(
+            @NonNull String event,
+            @NonNull String pairingId,
+            @NonNull String windowsDeviceId,
+            @Nullable String windowsPublicKeyFingerprint,
+            @Nullable String androidDeviceId
+    ) {
+        if ("PAIRING_CONFIRMED".equals(event)) {
+            PairingQrData pendingQr;
+            synchronized (pendingPairingsById) {
+                pendingQr = pendingPairingsById.remove(pairingId);
+            }
+            if (pendingQr != null) {
+                if (windowsPublicKeyFingerprint != null
+                        && !windowsPublicKeyFingerprint.equalsIgnoreCase(pendingQr.getWindowsPublicKeyFingerprint())) {
+                    pairingFeedbackLiveData.postValue("SECURITY ERROR: Confirmed Windows key fingerprint did not match QR code!");
+                    return;
+                }
+                try {
+                    PairedComputer pinned = new PairedComputer(
+                            pendingQr.getWindowsDeviceId(),
+                            pendingQr.getWindowsDisplayName(),
+                            pendingQr.getWindowsPublicKeyFingerprint(),
+                            true,
+                            false,
+                            true,
+                            true,
+                            IsoTimestampParser.formatUtcIso(System.currentTimeMillis()),
+                            IsoTimestampParser.formatUtcIso(System.currentTimeMillis())
+                    );
+                    trustedComputerStore.pinApprovedComputer(pinned);
+                    trustedComputerStore.setSelectedComputerId(pinned.getDeviceId());
+                    recordActivity(ActivityLogItem.Category.PAIRING, ActivityLogItem.Outcome.SUCCESS,
+                            "Computer Paired",
+                            "Windows approved pairing with '" + pinned.getDisplayName() + "' (" + pinned.getDeviceId() + "). Public key pinned locally.",
+                            pinned.getDisplayName());
+                    pairingFeedbackLiveData.postValue("Paired successfully with " + pinned.getDisplayName() + "!");
+                    refreshComputersFromServer();
+                } catch (SecurityException secEx) {
+                    pairingFeedbackLiveData.postValue(secEx.getMessage());
+                }
+            }
+        } else if ("PAIRING_CANCELLED".equals(event)) {
+            synchronized (pendingPairingsById) {
+                pendingPairingsById.remove(pairingId);
+            }
+            pairingFeedbackLiveData.postValue("Pairing session was rejected or cancelled on Windows.");
+        }
+    }
+
+    @Override
+    public void onAuthChallengeReceived(@NonNull AuthChallenge challenge) {
+        String myDeviceId = identityManager.getOrCreateDeviceId();
+        if (!myDeviceId.equals(challenge.getSmartphoneDeviceId())) {
+            wsClient.sendAuthCancel(challenge.getAuthSessionId(), "Challenge target device mismatch", challenge.getCorrelationId());
+            return;
+        }
+        if (!ProtocolConstants.ALLOWED_PRODUCTION_PURPOSES.contains(challenge.getPurpose())) {
+            wsClient.sendAuthCancel(challenge.getAuthSessionId(), "Unauthorized authentication purpose", challenge.getCorrelationId());
+            return;
+        }
+        PairedComputer trusted = trustedComputerStore.getById(challenge.getLaptopDeviceId());
+        if (trusted == null || !trusted.isLocallyPinned()) {
+            wsClient.sendAuthCancel(challenge.getAuthSessionId(), "Issuing computer is not locally pinned/trusted", challenge.getCorrelationId());
+            recordActivity(ActivityLogItem.Category.SECURITY, ActivityLogItem.Outcome.FAILURE,
+                    "Untrusted Challenge Rejected",
+                    "Rejected AUTH_CHALLENGE from unpinned Windows device '" + challenge.getLaptopDeviceId() + "'.",
+                    null);
+            return;
+        }
+        if (challenge.isExpired(System.currentTimeMillis())) {
+            postAuthState(RemoteAuthState.CHALLENGE_EXPIRED, trusted, null,
+                    "Challenge Expired", "Received challenge had already expired.", false);
+            return;
+        }
+
+        activeChallenge = challenge;
+        startChallengeCountdownTimer(challenge, trusted);
+
+        postAuthState(RemoteAuthState.FINGERPRINT_REQUIRED, trusted, challenge,
+                "Fingerprint Required",
+                trusted.getDisplayName() + " issued a fresh challenge (" + challenge.getPurpose() + "). Authenticate with your fingerprint to sign.",
+                false);
+
+        if (appInForeground) {
+            emitChallengeSignRequest(challenge);
+        } else if (settingsRepository.load().isNotificationsEnabled()) {
+            // Respect Android background restrictions: show user-visible notification instead of background prompt
+            notificationHelper.notifyIncomingChallenge(trusted.getDisplayName(), challenge.getPurpose());
+        }
+    }
+
+    @Override
+    public void onAuthVerificationResult(
+            @NonNull String authSessionId,
+            boolean verified,
+            @NonNull String status,
+            @NonNull String message
+    ) {
+        cancelChallengeTimerOnly();
+        activeChallenge = null;
+        PairedComputer pc = currentAuthSnapshot.selectedComputer;
+        String pcName = pc != null ? pc.getDisplayName() : "Windows";
+
+        if (verified) {
+            lastAuthResultSummary = ProtocolConstants.VERIFIED_STATUS_HEADLINE
+                    + " " + ProtocolConstants.WINDOWS_UNLOCK_NOT_IMPLEMENTED;
+            postAuthState(RemoteAuthState.AUTHORIZATION_VERIFIED, pc, null,
+                    ProtocolConstants.VERIFIED_STATUS_HEADLINE,
+                    ProtocolConstants.WINDOWS_UNLOCK_NOT_IMPLEMENTED + "\n(" + pcName + ": " + status + ")",
+                    true);
+            recordActivity(ActivityLogItem.Category.AUTHENTICATION, ActivityLogItem.Outcome.SUCCESS,
+                    "Authorization Verified",
+                    pcName + " independently verified ECDSA P-256 signature. " + ProtocolConstants.WINDOWS_UNLOCK_NOT_IMPLEMENTED,
+                    pcName);
+        } else {
+            lastAuthResultSummary = "Rejected (" + status + "): " + message;
+            postAuthState(RemoteAuthState.AUTHORIZATION_REJECTED, pc, null,
+                    "Authorization Rejected",
+                    pcName + " rejected authentication (" + status + "): " + message,
+                    false);
+            recordActivity(ActivityLogItem.Category.SECURITY, ActivityLogItem.Outcome.FAILURE,
+                    "Authorization Rejected",
+                    pcName + " rejected signature (" + status + "): " + message,
+                    pcName);
+        }
+    }
+
+    @Override
+    public void onAuthCancelled(@NonNull String authSessionId, @Nullable String reason) {
+        cancelActiveChallenge(reason != null ? reason : "Cancelled by Windows");
+        postAuthState(RemoteAuthState.AUTHENTICATION_CANCELLED, currentAuthSnapshot.selectedComputer, null,
+                "Authentication Cancelled", reason != null ? reason : "Cancelled by Windows.", false);
+    }
+
+    @Override
+    public void onAuthExpired(@NonNull String authSessionId, @Nullable String message) {
+        handleChallengeExpired();
+    }
+
+    @Override
+    public void onServerError(@NonNull String code, @NonNull String message, @Nullable String authSessionId) {
+        if ("DEVICE_REVOKED".equals(code)) {
+            onAuthenticationRejected(code, message);
+            return;
+        }
+        if (authSessionId != null || "TARGET_DEVICE_OFFLINE".equals(code) || "DEVICES_NOT_PAIRED".equals(code)) {
+            cancelActiveChallenge(message);
+            postAuthState(
+                    "TARGET_DEVICE_OFFLINE".equals(code) ? RemoteAuthState.COMPUTER_OFFLINE : RemoteAuthState.ERROR,
+                    currentAuthSnapshot.selectedComputer, null,
+                    code, message, false
+            );
+        }
+        recordActivity(ActivityLogItem.Category.INTERNET, ActivityLogItem.Outcome.WARNING,
+                "Server Notice (" + code + ")", message, null);
+    }
+
+    @Override
+    public void onDisconnected(boolean intentional, @NonNull String reason) {
+        cancelSessionRotationTask();
+        if (activeChallenge != null) {
+            cancelActiveChallenge("Connection lost");
+            postAuthState(RemoteAuthState.CONNECTION_LOST, currentAuthSnapshot.selectedComputer, null,
+                    "Connection Lost", "WebSocket disconnected during authentication: " + reason, false);
+        } else {
+            updateBaselineAuthState(trustedComputerStore.getAll());
+        }
+
+        if (intentional || userDisconnected
+                || currentSnapshot.state == ConnectionState.DEVICE_REVOKED
+                || currentSnapshot.state == ConnectionState.SESSION_EXPIRED) {
+            return;
+        }
+
+        recordActivity(ActivityLogItem.Category.INTERNET, ActivityLogItem.Outcome.WARNING,
+                "Connection Lost", reason, null);
+        scheduleReconnectIfAllowed(reason);
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers (Timers, Reconnect, Merge, State Publishing)
+    // -------------------------------------------------------------------------
+
+    private void emitChallengeSignRequest(@NonNull AuthChallenge challenge) {
+        PairedComputer trusted = trustedComputerStore.getById(challenge.getLaptopDeviceId());
+        String pcName = trusted != null ? trusted.getDisplayName() : challenge.getLaptopDeviceId();
+        byte[] canonicalBytes = ChallengePayloadCodec.encodeCanonicalSignableBytes(challenge);
+
+        biometricRequestLiveData.postValue(new PendingBiometricSignRequest(
+                challenge.getChallengeId(),
+                PendingBiometricSignRequest.OperationType.AUTH_CHALLENGE,
+                "Authorize " + pcName,
+                "Purpose: " + challenge.getPurpose(),
+                "Verify your fingerprint to sign the fresh single-use cryptographic challenge from "
+                        + pcName + ". (Windows unlock integration is not implemented.)",
+                canonicalBytes,
+                challenge,
+                null,
+                null,
+                null,
+                null,
+                challenge.getExpiresAtUtcMillis()
+        ));
+    }
+
+    private void startChallengeCountdownTimer(@NonNull AuthChallenge challenge, @NonNull PairedComputer computer) {
+        cancelChallengeTimerOnly();
+        challengeTimerFuture = scheduler.scheduleAtFixedRate(() -> {
+            AuthChallenge cur = activeChallenge;
+            if (cur == null || !cur.getChallengeId().equals(challenge.getChallengeId())) {
+                cancelChallengeTimerOnly();
+                return;
+            }
+            long rem = cur.getRemainingMillis(System.currentTimeMillis());
+            if (rem <= 0L) {
+                handleChallengeExpired();
+                return;
+            }
+            RemoteAuthSnapshot snap = currentAuthSnapshot;
+            currentAuthSnapshot = new RemoteAuthSnapshot(
+                    snap.state, computer, cur, rem, snap.headline, snap.detailMessage, snap.verified, lastAuthResultSummary
+            );
+            remoteAuthLiveData.postValue(currentAuthSnapshot);
+        }, 0L, 1L, TimeUnit.SECONDS);
+    }
+
+    private void handleChallengeExpired() {
+        cancelChallengeTimerOnly();
+        activeChallenge = null;
+        biometricRequestLiveData.postValue(null);
+        postAuthState(RemoteAuthState.CHALLENGE_EXPIRED, currentAuthSnapshot.selectedComputer, null,
+                "Challenge Expired", "The cryptographic challenge expired before completion. Request a new challenge.", false);
+    }
+
+    private void cancelActiveChallenge(@NonNull String reason) {
+        cancelChallengeTimerOnly();
+        activeChallenge = null;
+        biometricRequestLiveData.postValue(null);
+    }
+
+    private void cancelChallengeTimerOnly() {
+        if (challengeTimerFuture != null) {
+            challengeTimerFuture.cancel(false);
+            challengeTimerFuture = null;
+        }
+    }
+
+    private void startSessionRotationLoop() {
+        cancelSessionRotationTask();
+        sessionRotationFuture = scheduler.scheduleWithFixedDelay(() -> {
+            if (!wsClient.isAuthenticated()) {
+                return;
+            }
+            DeviceSession cur = sessionStore.load();
+            if (cur == null) {
+                return;
+            }
+            if (!cur.shouldRotate(System.currentTimeMillis(), 10 * 60_000L)) {
+                return;
+            }
+            AppSettings settings = settingsRepository.load();
+            ServerUrlPolicy.ValidationResult vr = validateSettingsUrl(settings);
+            if (!vr.isValid() || vr.getEndpoints() == null) {
+                return;
+            }
+            try {
+                DeviceSession rotated = apiClient.rotateSession(
+                        vr.getEndpoints().getApiBaseUrl(),
+                        vr.getEndpoints().getNormalizedBaseUrl(),
+                        cur.getSessionToken(),
+                        settings.getConnectionTimeoutSeconds()
+                );
+                sessionStore.save(rotated);
+                updateConnection(currentSnapshot.state, currentSnapshot.serverBaseUrl, true, true,
+                        true, wsClient.isAuthenticated(), currentSnapshot.lastHealth,
+                        rotated.getExpiresAtUtcIso(), currentSnapshot.lastSuccessfulConnectionMillis,
+                        currentSnapshot.statusMessage, null);
+            } catch (Exception ignored) {
+                // Next cycle or reconnect will handle session expiration safely
+            }
+        }, 2, 2, TimeUnit.MINUTES);
+    }
+
+    private void cancelSessionRotationTask() {
+        if (sessionRotationFuture != null) {
+            sessionRotationFuture.cancel(false);
+            sessionRotationFuture = null;
+        }
+    }
+
+    private void scheduleReconnectIfAllowed(@NonNull String reason) {
+        AppSettings settings = settingsRepository.load();
+        if (!settings.isAutoReconnectEnabled() || userDisconnected || identityManager.isRevoked()) {
+            updateConnection(ConnectionState.DISCONNECTED, currentSnapshot.serverBaseUrl,
+                    false, currentSnapshot.deviceRegistered, currentSnapshot.sessionAuthenticated, false,
+                    currentSnapshot.lastHealth, currentSnapshot.sessionExpiresAtUtc,
+                    currentSnapshot.lastSuccessfulConnectionMillis,
+                    "Disconnected (auto-reconnect disabled).", reason);
+            return;
+        }
+
+        int attempt = reconnectAttempt.incrementAndGet();
+        long delayMs = backoffPolicy.computeDelayMillis(attempt);
+
+        updateConnection(ConnectionState.RECONNECTING, currentSnapshot.serverBaseUrl,
+                false, currentSnapshot.deviceRegistered, currentSnapshot.sessionAuthenticated, false,
+                currentSnapshot.lastHealth, currentSnapshot.sessionExpiresAtUtc,
+                currentSnapshot.lastSuccessfulConnectionMillis,
+                "Connection lost. Reconnecting in " + (delayMs / 1000L) + "s (attempt " + attempt + ")...",
+                reason);
+
+        cancelReconnectTask();
+        reconnectFuture = scheduler.schedule(() -> networkExecutor.execute(() -> connectInternal(true)),
+                delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelReconnectTask() {
+        if (reconnectFuture != null) {
+            reconnectFuture.cancel(false);
+            reconnectFuture = null;
+        }
+    }
+
+    private void mergeAndPublishComputers(@NonNull List<PhoneKeyApiClient.ServerDeviceRecord> remoteDevices) {
+        String myId = identityManager.getOrCreateDeviceId();
+        Set<String> serverPairedIds = new HashSet<>();
+        Map<String, PhoneKeyApiClient.ServerDeviceRecord> windowsById = new HashMap<>();
+
+        for (PhoneKeyApiClient.ServerDeviceRecord r : remoteDevices) {
+            if (myId.equals(r.deviceId)) {
+                serverPairedIds.addAll(r.pairedWithDeviceIds);
+            } else if ("WINDOWS".equalsIgnoreCase(r.deviceType)) {
+                windowsById.put(r.deviceId, r);
+            }
+        }
+
+        List<PairedComputer> localPinned = trustedComputerStore.getAll();
+        List<PairedComputer> merged = new ArrayList<>();
+        Set<String> seenIds = new HashSet<>();
+
+        for (PairedComputer local : localPinned) {
+            seenIds.add(local.getDeviceId());
+            PhoneKeyApiClient.ServerDeviceRecord r = windowsById.get(local.getDeviceId());
+            if (r != null) {
+                boolean keyMatches = local.getPublicKeyFingerprint().equalsIgnoreCase(r.publicKeyFingerprint);
+                merged.add(new PairedComputer(
+                        local.getDeviceId(),
+                        r.displayName,
+                        local.getPublicKeyFingerprint(),
+                        r.isEnabled && keyMatches,
+                        r.isRevoked || !keyMatches,
+                        r.isOnline && keyMatches && !r.isRevoked && serverPairedIds.contains(local.getDeviceId()),
+                        true,
+                        r.lastSeenAtUtc,
+                        local.getPairedAtUtc()
+                ));
+            } else {
+                merged.add(local.withOnline(false, local.getLastSeenAtUtc()));
+            }
+        }
+
+        // Surface server-paired Windows computers not yet pinned locally (marked unpinned, never auto-trusted!)
+        for (String pairedId : serverPairedIds) {
+            if (!seenIds.contains(pairedId) && windowsById.containsKey(pairedId)) {
+                PhoneKeyApiClient.ServerDeviceRecord r = windowsById.get(pairedId);
+                if (r != null && !r.isRevoked) {
+                    merged.add(new PairedComputer(
+                            r.deviceId, r.displayName, r.publicKeyFingerprint, r.isEnabled,
+                            false, r.isOnline, false, r.lastSeenAtUtc, r.registeredAtUtc
+                    ));
+                }
+            }
+        }
+
+        computersLiveData.postValue(merged);
+        updateConnectionCounts(merged);
+        updateBaselineAuthState(merged);
+    }
+
+    private void updateConnectionCounts(@NonNull List<PairedComputer> computers) {
+        int paired = 0;
+        int online = 0;
+        for (PairedComputer pc : computers) {
+            if (!pc.isRevoked()) {
+                paired++;
+                if (pc.isOnline()) {
+                    online++;
+                }
+            }
+        }
+        ConnectionSnapshot s = currentSnapshot;
+        currentSnapshot = new ConnectionSnapshot(
+                s.state, s.serverBaseUrl, s.serverReachable, s.deviceRegistered,
+                s.sessionAuthenticated, s.webSocketAuthenticated, s.lastHealth,
+                s.sessionExpiresAtUtc, s.lastSuccessfulConnectionMillis, s.statusMessage,
+                s.lastError, paired, online
+        );
+        connectionLiveData.postValue(currentSnapshot);
+    }
+
+    private void updateBaselineAuthState(@NonNull List<PairedComputer> computers) {
+        if (activeChallenge != null) {
+            return;
+        }
+        PairedComputer selected = resolveSelectedComputer(computers);
+        if (!wsClient.isAuthenticated()) {
+            postAuthState(
+                    currentSnapshot.deviceRegistered ? RemoteAuthState.SERVER_DISCONNECTED : RemoteAuthState.DEVICE_NOT_REGISTERED,
+                    selected, null,
+                    currentSnapshot.deviceRegistered ? "Server Disconnected" : "Device Not Registered",
+                    "Connect to the PhoneKey server to request cryptographic authentication.",
+                    false
+            );
+        } else if (selected == null) {
+            postAuthState(RemoteAuthState.NO_PAIRED_COMPUTER, null, null,
+                    "No Paired Computer", "Scan a Windows QR pairing code from the Computers tab.", false);
+        } else if (!selected.isOnline()) {
+            postAuthState(RemoteAuthState.COMPUTER_OFFLINE, selected, null,
+                    "Computer Offline", selected.getDisplayName() + " is currently offline.", false);
+        } else {
+            postAuthState(RemoteAuthState.IDLE, selected, null,
+                    "Ready to Authorize", selected.getDisplayName() + " is online and ready for fingerprint-backed verification.", false);
+        }
+    }
+
+    @Nullable
+    private PairedComputer resolveSelectedComputer(@NonNull List<PairedComputer> list) {
+        String selectedId = trustedComputerStore.getSelectedComputerId();
+        if (selectedId != null) {
+            for (PairedComputer pc : list) {
+                if (pc.getDeviceId().equals(selectedId)) {
+                    return pc;
+                }
+            }
+        }
+        return list.isEmpty() ? null : list.get(0);
+    }
+
+    private void handleApiAuthError(@NonNull BackendApiException apiEx, @NonNull String serverUrl) {
+        if ("DEVICE_REVOKED".equals(apiEx.getErrorCode())) {
+            identityManager.markRevoked();
+            updateConnection(ConnectionState.DEVICE_REVOKED, serverUrl, true, true, false, false,
+                    currentSnapshot.lastHealth, null, currentSnapshot.lastSuccessfulConnectionMillis,
+                    "This Android device was revoked on the server.", apiEx.getServerMessage());
+        } else if (apiEx.getHttpStatusCode() == 401) {
+            sessionStore.clear();
+            updateConnection(ConnectionState.SESSION_EXPIRED, serverUrl, true, true, false, false,
+                    currentSnapshot.lastHealth, null, currentSnapshot.lastSuccessfulConnectionMillis,
+                    "Session expired. Tap 'Reauthenticate' to establish a fresh session.", apiEx.getServerMessage());
+        } else {
+            updateConnection(ConnectionState.CONNECTION_ERROR, serverUrl, true, currentSnapshot.deviceRegistered,
+                    currentSnapshot.sessionAuthenticated, wsClient.isAuthenticated(), currentSnapshot.lastHealth,
+                    currentSnapshot.sessionExpiresAtUtc, currentSnapshot.lastSuccessfulConnectionMillis,
+                    apiEx.getServerMessage(), apiEx.getMessage());
+        }
+    }
+
+    private ServerUrlPolicy.ValidationResult validateSettingsUrl(@NonNull AppSettings settings) {
+        return ServerUrlPolicy.validateAndResolve(
+                settings.getServerBaseUrl(),
+                BuildConfig.DEBUG,
+                settings.isAllowDebugLoopbackHttp()
+        );
+    }
+
+    private void updateConnection(
+            @NonNull ConnectionState state,
+            @NonNull String serverBaseUrl,
+            boolean serverReachable,
+            boolean deviceRegistered,
+            boolean sessionAuthenticated,
+            boolean webSocketAuthenticated,
+            @Nullable ServerHealthStatus lastHealth,
+            @Nullable String sessionExpiresAtUtc,
+            @Nullable Long lastSuccessfulConnectionMillis,
+            @NonNull String statusMessage,
+            @Nullable String lastError
+    ) {
+        currentSnapshot = new ConnectionSnapshot(
+                state, serverBaseUrl, serverReachable, deviceRegistered, sessionAuthenticated,
+                webSocketAuthenticated, lastHealth, sessionExpiresAtUtc, lastSuccessfulConnectionMillis,
+                statusMessage, lastError, currentSnapshot.pairedComputerCount, currentSnapshot.onlineComputerCount
+        );
+        connectionLiveData.postValue(currentSnapshot);
+    }
+
+    private void postAuthState(
+            @NonNull RemoteAuthState state,
+            @Nullable PairedComputer selected,
+            @Nullable AuthChallenge challenge,
+            @NonNull String headline,
+            @NonNull String detail,
+            boolean verified
+    ) {
+        long rem = challenge != null ? challenge.getRemainingMillis(System.currentTimeMillis()) : 0L;
+        currentAuthSnapshot = new RemoteAuthSnapshot(
+                state, selected, challenge, rem, headline, detail, verified, lastAuthResultSummary
+        );
+        remoteAuthLiveData.postValue(currentAuthSnapshot);
+    }
+
+    private void recordActivity(
+            @NonNull ActivityLogItem.Category category,
+            @NonNull ActivityLogItem.Outcome outcome,
+            @NonNull String title,
+            @NonNull String description,
+            @Nullable String computerName
+    ) {
+        activityHistory.record(category, outcome, title, description, computerName);
+        activityLiveData.postValue(activityHistory.getAll());
+    }
+
+    @NonNull
+    private static String safeMsg(@NonNull Throwable t) {
+        return t.getMessage() != null && !t.getMessage().trim().isEmpty()
+                ? t.getMessage().trim()
+                : t.getClass().getSimpleName();
+    }
+}

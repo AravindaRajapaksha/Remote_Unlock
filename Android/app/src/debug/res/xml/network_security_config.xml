@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    DEBUG-ONLY Network Security Configuration:
+    - Blocks cleartext traffic to all remote hosts.
+    - Permits cleartext HTTP / WS strictly for local loopback (127.0.0.1 / localhost)
+      to support authorized USB development testing via: adb reverse tcp:8443 tcp:8443
+    - Production release builds NEVER include this file and reject all cleartext HTTP / WS.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

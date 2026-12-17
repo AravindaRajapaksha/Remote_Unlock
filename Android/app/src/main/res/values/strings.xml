@@ -3,8 +3,28 @@
     <!-- Branding -->
     <string name="app_name">PhoneKey</string>
     <string name="app_tagline">Your Phone. Your Key.</string>
-    <string name="phase_badge">PHASE 01 • BIOMETRIC</string>
-    <string name="security_footer_note">Hardware-backed Android BiometricPrompt • Zero biometric data stored</string>
+    <string name="phase_badge">PHASE 05 • INTERNET</string>
+    <string name="developer_name">Nuranova Solutions</string>
+    <string name="security_footer_note">Android Keystore EC P-256 + BiometricPrompt • Zero biometric data stored</string>
+
+    <!-- Navigation -->
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_computers">Computers</string>
+    <string name="nav_connections">Connections</string>
+    <string name="nav_auth">Auth</string>
+    <string name="nav_authentication_full">Authentication</string>
+    <string name="nav_activity">Activity</string>
+    <string name="nav_settings">Settings</string>
+    <string name="cd_open_menu">Open navigation drawer</string>
+    <string name="cd_open_settings">Open Settings</string>
+
+    <!-- Phase 05 Internet & Pairing Strings -->
+    <string name="unlock_not_implemented_notice">Windows unlock integration is not implemented.</string>
+    <string name="verified_remote_headline">Fingerprint authorization verified.</string>
+    <string name="local_biometric_test_badge">LOCAL SELF-TEST ONLY — NOT REMOTE AUTHENTICATION</string>
+    <string name="bluetooth_not_required_note">Internet mode active — Bluetooth, USB, and shared Wi-Fi are not required.</string>
+    <string name="qr_scanner_hint">Point your camera at the short-lived pairing QR code displayed in PhoneKey Windows.</string>
+    <string name="camera_permission_denied">Camera permission is required to scan a Windows pairing QR code.</string>
 
     <!-- Main Screen Actions -->
     <string name="btn_authenticate">Authenticate with Fingerprint</string>

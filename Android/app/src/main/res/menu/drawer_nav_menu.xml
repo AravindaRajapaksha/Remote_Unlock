@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <group android:checkableBehavior="single">
+        <item
+            android:id="@+id/drawer_dashboard"
+            android:icon="@drawable/ic_nav_dashboard"
+            android:title="@string/nav_dashboard" />
+        <item
+            android:id="@+id/drawer_computers"
+            android:icon="@drawable/ic_nav_computers"
+            android:title="@string/nav_computers" />
+        <item
+            android:id="@+id/drawer_connections"
+            android:icon="@drawable/ic_nav_connections"
+            android:title="@string/nav_connections" />
+        <item
+            android:id="@+id/drawer_auth"
+            android:icon="@drawable/ic_fingerprint_cyber"
+            android:title="@string/nav_authentication_full" />
+        <item
+            android:id="@+id/drawer_activity"
+            android:icon="@drawable/ic_nav_activity"
+            android:title="@string/nav_activity" />
+        <item
+            android:id="@+id/drawer_settings"
+            android:icon="@drawable/ic_settings"
+            android:title="@string/nav_settings" />
+    </group>
+</menu>

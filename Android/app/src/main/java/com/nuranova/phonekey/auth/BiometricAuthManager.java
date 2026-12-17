@@ -142,12 +142,50 @@ public final class BiometricAuthManager implements DefaultLifecycleObserver {
         callback.onAuthenticationStarted();
 
         if (cryptoObject != null) {
-            // Phase 02 path: unlocks the Android Keystore Signature bound to this biometric session.
+            // Phase 02+ path: unlocks the Android Keystore Signature bound to this biometric session.
             biometricPrompt.authenticate(promptInfo, cryptoObject);
         } else {
             // Phase 01 path: genuine strong biometric authentication with no placeholder keys.
             biometricPrompt.authenticate(promptInfo);
         }
+    }
+
+    /**
+     * Displays the native Android strong biometric dialog bound to an explicit
+     * {@link BiometricPrompt.CryptoObject} with contextual prompt text (for example, showing the
+     * target Windows computer name and authentication purpose).
+     *
+     * <p>Never falls back to biometric-only authentication when a {@code CryptoObject} is required.
+     */
+    public void authenticateWithCryptoObject(
+            @NonNull BiometricPrompt.CryptoObject cryptoObject,
+            @NonNull String title,
+            @NonNull String subtitle,
+            @NonNull String description
+    ) {
+        Objects.requireNonNull(cryptoObject, "cryptoObject must not be null");
+        if (isAuthenticating || activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+
+        BiometricAvailability availability = checkBiometricAvailability();
+        if (!availability.isReady()) {
+            return;
+        }
+
+        BiometricPrompt.PromptInfo promptInfo = new BiometricPrompt.PromptInfo.Builder()
+                .setTitle(title)
+                .setSubtitle(subtitle)
+                .setDescription(description)
+                .setNegativeButtonText(activity.getString(R.string.prompt_negative_cancel))
+                .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
+                .setConfirmationRequired(false)
+                .build();
+
+        isAuthenticating = true;
+        consecutiveFailureCount = 0;
+        callback.onAuthenticationStarted();
+        biometricPrompt.authenticate(promptInfo, cryptoObject);
     }
 
     /**
