@@ -22,6 +22,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.net.InetAddress;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -48,7 +49,7 @@ public class ApiAndWebSocketClientTest {
     @Before
     public void setUp() throws Exception {
         mockServer = new MockWebServer();
-        mockServer.start();
+        mockServer.start(InetAddress.getByName("127.0.0.1"), 0);
         apiClient = new PhoneKeyApiClient();
     }
 
@@ -59,7 +60,7 @@ public class ApiAndWebSocketClientTest {
 
     @Test
     public void apiClient_healthRegisterRotateAndUnauthorizedErrorHandling() throws Exception {
-        String baseUrl = mockServer.url("").toString().replaceAll("/+$", "");
+        String baseUrl = "http://127.0.0.1:" + mockServer.getPort();
         String apiBase = baseUrl + "/api/v1";
 
         // 1. Health check
@@ -190,7 +191,7 @@ public class ApiAndWebSocketClientTest {
             @Override public void onDisconnected(boolean intentional, @NonNull String reason) {}
         });
 
-        String wsUrl = mockServer.url("/ws").toString().replace("http://", "ws://");
+        String wsUrl = "ws://127.0.0.1:" + mockServer.getPort() + "/ws";
 
         // URL with query credentials MUST be rejected
         assertThrows(IllegalArgumentException.class,
@@ -263,7 +264,13 @@ public class ApiAndWebSocketClientTest {
 
         // 3. Verify non-loopback Keep-Alive path ALSO recovers transparently when the server
         //    drops a pooled TCP socket after sending response #1 (SocketPolicy.DISCONNECT_AT_END)
-        String hostnameApiBase = mockServer.url("").toString().replaceAll("/+$", "") + "/api/v1";
+        PhoneKeyApiClient keepAliveTestClient = new PhoneKeyApiClient(new okhttp3.OkHttpClient.Builder()
+                .connectionPool(new okhttp3.ConnectionPool(5, 3, java.util.concurrent.TimeUnit.SECONDS))
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .retryOnConnectionFailure(true)
+                .build(), false);
+        String hostnameApiBase = "http://localhost:" + mockServer.getPort() + "/api/v1";
         mockServer.enqueue(new MockResponse()
                 .setResponseCode(200)
                 .setHeader("Connection", "keep-alive")
@@ -275,7 +282,7 @@ public class ApiAndWebSocketClientTest {
                 .setHeader("Connection", "keep-alive")
                 .setBody(healthJson));
 
-        assertTrue(apiClient.getHealth(hostnameApiBase, 15).isHealthy());
-        assertTrue(apiClient.getHealth(hostnameApiBase, 15).isHealthy());
+        assertTrue(keepAliveTestClient.getHealth(hostnameApiBase, 15).isHealthy());
+        assertTrue(keepAliveTestClient.getHealth(hostnameApiBase, 15).isHealthy());
     }
 }

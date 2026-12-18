@@ -81,7 +81,8 @@ public sealed class InternetPairingService : IInternetPairingService
                 settings.ServerBaseUrl,
                 settings.AllowInsecureLoopbackHttp,
                 out var endpoints,
-                out string policyError) || endpoints is null)
+                out string policyError,
+                connectionProfile: settings.ConnectionProfile) || endpoints is null)
         {
             throw new InvalidOperationException(policyError);
         }
@@ -172,7 +173,8 @@ public sealed class InternetPairingService : IInternetPairingService
                 settings.ServerBaseUrl,
                 settings.AllowInsecureLoopbackHttp,
                 out var endpoints,
-                out string policyError) || endpoints is null)
+                out string policyError,
+                connectionProfile: settings.ConnectionProfile) || endpoints is null)
         {
             throw new InvalidOperationException(policyError);
         }
@@ -265,7 +267,8 @@ public sealed class InternetPairingService : IInternetPairingService
                     settings.ServerBaseUrl,
                     settings.AllowInsecureLoopbackHttp,
                     out var endpoints,
-                    out _) && endpoints is not null)
+                    out _,
+                    connectionProfile: settings.ConnectionProfile) && endpoints is not null)
             {
                 string token = await _connectionManager.GetValidAccessTokenAsync(cancellationToken);
                 await _apiClient.CancelPairingSessionAsync(

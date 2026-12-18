@@ -3,6 +3,7 @@ package com.nuranova.phonekey.network;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import com.nuranova.phonekey.BuildConfig;
 import com.nuranova.phonekey.model.AuthChallenge;
 import com.nuranova.phonekey.model.AuthResponse;
 import com.nuranova.phonekey.protocol.IsoTimestampParser;
@@ -26,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import okhttp3.ConnectionPool;
+import okhttp3.ConnectionSpec;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Request;
@@ -95,6 +97,7 @@ public final class PhoneKeyWebSocketClient {
 
     private final OkHttpClient baseClient;
     private final Listener listener;
+    @Nullable private final PinnedLocalTlsSupport.LocalTlsConfigProvider localTlsConfigProvider;
     private final ScheduledExecutorService heartbeatScheduler =
             Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(r, "PhoneKey-WsHeartbeat");
@@ -114,6 +117,13 @@ public final class PhoneKeyWebSocketClient {
     private volatile long heartbeatIntervalMs = 25_000L;
 
     public PhoneKeyWebSocketClient(@NonNull Listener listener) {
+        this(listener, null);
+    }
+
+    public PhoneKeyWebSocketClient(
+            @NonNull Listener listener,
+            @Nullable PinnedLocalTlsSupport.LocalTlsConfigProvider localTlsConfigProvider
+    ) {
         this(new OkHttpClient.Builder()
                 // Dedicated zero-idle pool ensures every WebSocket HTTP/1.1 Upgrade opens a
                 // fresh TCP socket and never collides with a stale server-closed keep-alive socket.
@@ -122,12 +132,21 @@ public final class PhoneKeyWebSocketClient {
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .retryOnConnectionFailure(true)
-                .build(), listener);
+                .build(), listener, localTlsConfigProvider);
     }
 
     public PhoneKeyWebSocketClient(@NonNull OkHttpClient baseClient, @NonNull Listener listener) {
+        this(baseClient, listener, null);
+    }
+
+    public PhoneKeyWebSocketClient(
+            @NonNull OkHttpClient baseClient,
+            @NonNull Listener listener,
+            @Nullable PinnedLocalTlsSupport.LocalTlsConfigProvider localTlsConfigProvider
+    ) {
         this.baseClient = baseClient;
         this.listener = listener;
+        this.localTlsConfigProvider = localTlsConfigProvider;
     }
 
     public boolean isConnected() {
@@ -153,6 +172,12 @@ public final class PhoneKeyWebSocketClient {
             throw new IllegalArgumentException("Session credentials or query parameters are prohibited in WebSocket URLs.");
         }
 
+        boolean isWss = "wss".equalsIgnoreCase(uri.getScheme());
+        boolean loopbackCleartext = isLoopbackCleartextWs(uri);
+        if (!isWss && (!BuildConfig.DEBUG || !loopbackCleartext)) {
+            throw new IllegalArgumentException("Unencrypted WebSocket (ws://) is strictly prohibited. Use WSS over TLS.");
+        }
+
         if (!connectingOrOpen.compareAndSet(false, true)) {
             return false; // Duplicate connection prevented
         }
@@ -167,9 +192,20 @@ public final class PhoneKeyWebSocketClient {
                     .readTimeout(0, TimeUnit.MILLISECONDS) // Required for long-lived WebSockets
                     .retryOnConnectionFailure(true);
 
-            if (isLoopbackCleartextWs(uri)) {
+            if (isWss) {
+                builder.connectionSpecs(Collections.singletonList(ConnectionSpec.MODERN_TLS));
+                if (localTlsConfigProvider != null && uri.getHost() != null) {
+                    PinnedLocalTlsSupport.PinnedTlsBundle pinned = localTlsConfigProvider.getPinnedTlsForHost(uri.getHost());
+                    if (pinned != null) {
+                        builder.sslSocketFactory(pinned.sslSocketFactory, pinned.trustManager)
+                                .hostnameVerifier(pinned.hostnameVerifier)
+                                .proxy(Proxy.NO_PROXY);
+                    }
+                }
+            } else {
                 // Debug ADB-reverse loopback WS: force pure HTTP/1.1 Upgrade & bypass device proxy
-                builder.protocols(Collections.singletonList(Protocol.HTTP_1_1))
+                builder.connectionSpecs(Collections.singletonList(ConnectionSpec.CLEARTEXT))
+                        .protocols(Collections.singletonList(Protocol.HTTP_1_1))
                         .proxy(Proxy.NO_PROXY);
             }
 
@@ -244,6 +280,23 @@ public final class PhoneKeyWebSocketClient {
             payload.put("authSessionId", authSessionId);
             payload.put("reason", reason != null && !reason.trim().isEmpty() ? reason : "Cancelled on Android");
             return sendEnvelope(ProtocolConstants.WS_AUTH_CANCEL, correlationId, payload);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Updates the authenticated WebSocket's bound session token in-band after REST rotation
+     * so long-lived production WSS sessions stay authenticated without dropping.
+     */
+    public boolean sendSessionRefresh(@NonNull String newSessionToken) {
+        if (!isAuthenticated() || newSessionToken.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("sessionToken", newSessionToken.trim());
+            return sendEnvelope(ProtocolConstants.WS_SESSION_REFRESH, generateCorrelationId("ref"), payload);
         } catch (Exception e) {
             return false;
         }
@@ -411,6 +464,7 @@ public final class PhoneKeyWebSocketClient {
             }
 
             case ProtocolConstants.WS_HEARTBEAT_ACK:
+            case ProtocolConstants.WS_SESSION_REFRESH_ACK:
                 // Activity timestamp already updated
                 break;
 

@@ -112,11 +112,14 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
             if (existing is not null && VerifyPrivateKeyExistsLocked(existing))
             {
                 bool changed = false;
-                if (!existing.IsRegisteredOnServer &&
-                    !string.Equals(existing.OwnerKey, ownerKey.Trim(), StringComparison.Ordinal))
+                if (!string.Equals(existing.OwnerKey, ownerKey.Trim(), StringComparison.Ordinal))
                 {
-                    existing.OwnerKey = ownerKey.Trim();
-                    changed = true;
+                    // Allow updating OwnerKey whenever unregistered or migrating to a new server
+                    if (!existing.IsRegisteredOnServer)
+                    {
+                        existing.OwnerKey = ownerKey.Trim();
+                        changed = true;
+                    }
                 }
 
                 if (!string.Equals(existing.DisplayName, safeDisplayName, StringComparison.Ordinal))

@@ -210,10 +210,10 @@ public final class WebSocketEnvelopeCodec {
             JSONObject json = new JSONObject(rawJson);
             String status = json.optString("status", "").trim();
             String service = json.optString("service", "").trim();
-            String version = json.optString("version", "unknown").trim();
+            String version = json.optString("version", "production").trim();
             int protocolVersion = json.optInt("protocolVersion", 0);
             String database = json.optString("database", "").trim();
-            String databaseProvider = json.optString("databaseProvider", "unknown").trim();
+            String databaseProvider = json.optString("databaseProvider", "protected").trim();
             int activeWs = json.optInt("activeWebSocketConnections", 0);
             boolean unlockAuth = json.optBoolean("windowsUnlockAuthority", false);
             String timestampUtc = json.optString("timestampUtc", "").trim();

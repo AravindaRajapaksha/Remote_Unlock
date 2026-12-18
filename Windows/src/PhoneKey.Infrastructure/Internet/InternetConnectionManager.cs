@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using Microsoft.Extensions.Logging;
 using PhoneKey.Core.Authentication;
@@ -45,6 +47,8 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
     private CancellationTokenSource? _reconnectCts;
     private CancellationTokenSource? _sessionRenewalCts;
     private CancellationTokenSource? _challengeExpiryCts;
+    private string? _pendingEnrollmentToken;
+    private DateTimeOffset _lastNetworkChangeHandledUtc = DateTimeOffset.MinValue;
     private volatile bool _userRequestedDisconnect;
     private volatile bool _disposed;
 
@@ -94,6 +98,62 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         _wsClient.AuthLifecycleReceived += (_, evt) => _ = HandleIncomingAuthLifecycleAsync(evt);
         _wsClient.ServerErrorReceived += OnWsServerErrorReceived;
         _wsClient.Disconnected += OnWsUnexpectedDisconnect;
+
+        NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+        NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+    }
+
+    public void SetPendingEnrollmentToken(string? enrollmentToken)
+    {
+        lock (_snapshotLock)
+        {
+            _pendingEnrollmentToken = string.IsNullOrWhiteSpace(enrollmentToken)
+                ? null
+                : enrollmentToken.Trim();
+        }
+    }
+
+    public async Task PrepareServerMigrationAsync(
+        string newServerBaseUrl,
+        string? newOwnerKey = null,
+        CancellationToken cancellationToken = default)
+    {
+        await DisconnectAsync(cancellationToken);
+        await _sessionStore.ClearAsync(cancellationToken);
+
+        var existingIdentity = await _identityStore.LoadExistingIdentityAsync(cancellationToken);
+        string normalizedTarget = newServerBaseUrl.Trim().TrimEnd('/');
+        if (existingIdentity is not null &&
+            (!string.Equals(existingIdentity.RegisteredServerUrl, normalizedTarget, StringComparison.OrdinalIgnoreCase) ||
+             (!string.IsNullOrWhiteSpace(newOwnerKey) &&
+              !string.Equals(existingIdentity.OwnerKey, newOwnerKey.Trim(), StringComparison.Ordinal))))
+        {
+            // Preserves Windows CNG/DPAPI cryptographic keypair and DeviceId while clearing old server binding
+            await _identityStore.ResetRegistrationStateAsync(cancellationToken);
+        }
+
+        UpdateSnapshot(s => s with
+        {
+            State = InternetConnectionState.Disconnected,
+            ServerBaseUrl = normalizedTarget,
+            IsServerReachable = false,
+            IsDeviceRegistered = false,
+            IsSessionAuthenticated = false,
+            IsWebSocketConnected = false,
+            IsWebSocketAuthenticated = false,
+            SessionExpiresAtUtc = null,
+            OnlinePairedSmartphoneIds = Array.Empty<string>(),
+            StatusMessage = $"Prepared migration to {normalizedTarget}. Existing device keys and pinned smartphones preserved; click Connect to register.",
+            LastError = null
+        });
+
+        await RecordActivitySafeAsync(
+            ActivityCategory.Internet,
+            ActivityOutcome.Info,
+            "Server Migration Prepared",
+            $"Cleared previous server session token and prepared migration to '{normalizedTarget}'. Existing Windows cryptographic identity key preserved.",
+            null,
+            cancellationToken);
     }
 
     public event EventHandler<InternetConnectionSnapshot>? SnapshotChanged;
@@ -124,7 +184,8 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 settings.ServerBaseUrl,
                 settings.AllowInsecureLoopbackHttp,
                 out var endpoints,
-                out string policyError))
+                out string policyError,
+                connectionProfile: settings.ConnectionProfile))
         {
             var nextState = string.IsNullOrWhiteSpace(settings.ServerBaseUrl)
                 ? InternetConnectionState.NotConfigured
@@ -140,6 +201,25 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 IsDeviceRegistered = existingIdentity?.IsRegisteredOnServer ?? false,
                 StatusMessage = policyError,
                 LastError = policyError
+            });
+            return null;
+        }
+
+        if (settings.ConnectionProfile == NetworkConnectionProfile.LocalWifi &&
+            settings.PinnedLocalServer is null)
+        {
+            const string pinMissingMsg =
+                "Local Wi-Fi Mode requires an explicitly enrolled server certificate pin. Open Connections and click 'Enroll & Trust Local Server' first.";
+            UpdateSnapshot(s => s with
+            {
+                State = InternetConnectionState.ConnectionError,
+                ServerBaseUrl = endpoints!.NormalizedBaseUrl,
+                ConnectionMode = settings.ConnectionMode,
+                IsServerReachable = false,
+                WindowsIdentity = existingIdentity ?? s.WindowsIdentity,
+                IsDeviceRegistered = existingIdentity?.IsRegisteredOnServer ?? false,
+                StatusMessage = pinMissingMsg,
+                LastError = pinMissingMsg
             });
             return null;
         }
@@ -239,23 +319,30 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or TimeoutException)
         {
-            string msg = $"Server unavailable at {endpoints.NormalizedBaseUrl}: {ex.Message}";
+            bool isTlsError = ContainsTlsAuthenticationException(ex);
+            string msg = isTlsError
+                ? $"TLS certificate validation failed for {endpoints.NormalizedBaseUrl}: {ExtractTlsFailureReason(ex)}"
+                : $"Server unavailable at {endpoints.NormalizedBaseUrl}: {ex.Message}";
             UpdateSnapshot(s => s with
             {
-                State = CurrentSnapshot.IsWebSocketAuthenticated ? s.State : InternetConnectionState.ServerUnavailable,
+                State = isTlsError
+                    ? InternetConnectionState.ConnectionError
+                    : (CurrentSnapshot.IsWebSocketAuthenticated ? s.State : InternetConnectionState.ServerUnavailable),
                 ServerBaseUrl = endpoints.NormalizedBaseUrl,
                 ConnectionMode = settings.ConnectionMode,
                 IsServerReachable = false,
                 WindowsIdentity = existingIdentity ?? s.WindowsIdentity,
                 IsDeviceRegistered = IsRegisteredForServer(existingIdentity, endpoints.NormalizedBaseUrl),
-                StatusMessage = "Server unavailable. Confirm the PhoneKey backend is running.",
+                StatusMessage = isTlsError
+                    ? "TLS certificate or hostname validation failed (connection blocked for security)."
+                    : "Server unavailable. Confirm the PhoneKey backend is running.",
                 LastError = msg
             });
 
             await RecordActivitySafeAsync(
-                ActivityCategory.Internet,
+                isTlsError ? ActivityCategory.Security : ActivityCategory.Internet,
                 ActivityOutcome.Failure,
-                "Server Unavailable",
+                isTlsError ? "TLS Certificate Rejected" : "Server Unavailable",
                 msg,
                 null,
                 cancellationToken);
@@ -344,15 +431,32 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                     }
                 }
             }
+            var droppedOnDisconnect = _activeRemoteAuthSessions.Values.FirstOrDefault();
             _activeRemoteAuthSessions.Clear();
             if (hadActiveAuth)
             {
-                _authEngine.CancelActiveAuthentication();
+                string disconnectCancelReason = "Active authentication request cancelled because Windows disconnected.";
+                _authEngine.CancelActiveAuthentication(disconnectCancelReason, recordActivity: false);
+                var cancelOutcome = new VerificationOutcome
+                {
+                    Status = VerificationStatus.Cancelled,
+                    Message = disconnectCancelReason,
+                    ChallengeId = droppedOnDisconnect?.ChallengeId,
+                    SmartphoneDeviceId = droppedOnDisconnect?.AndroidDeviceId,
+                    EvaluatedAtUtc = _clock.UtcNow,
+                    IsSimulationOnly = false
+                };
                 UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
                 {
                     State = AuthenticationState.AuthenticationCancelled,
+                    AuthSessionId = droppedOnDisconnect?.AuthSessionId,
+                    ChallengeId = droppedOnDisconnect?.ChallengeId,
+                    TargetDeviceId = droppedOnDisconnect?.AndroidDeviceId,
+                    TargetDeviceName = droppedOnDisconnect?.AndroidDisplayName,
+                    Purpose = droppedOnDisconnect?.Purpose,
                     StatusTitle = "Cancelled",
-                    StatusDetail = "Active authentication request cancelled because Windows disconnected.",
+                    StatusDetail = disconnectCancelReason,
+                    LastOutcome = cancelOutcome,
                     IsInProgress = false
                 });
             }
@@ -521,6 +625,13 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
             return false;
         }
 
+        // Security invariant: never transmit a session token minted for Server A to Server B
+        if (!string.Equals(existing.ServerUrl, endpoints.NormalizedBaseUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            await _sessionStore.ClearAsync(cancellationToken);
+            return false;
+        }
+
         try
         {
             var rotated = await _apiClient.RotateSessionAsync(
@@ -530,6 +641,20 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 cancellationToken);
 
             await _sessionStore.SaveAsync(rotated, cancellationToken);
+
+            // Push rotated session token over the live WebSocket so server expiry extends cleanly without dropping
+            if (_wsClient.IsAuthenticated)
+            {
+                try
+                {
+                    await _wsClient.SendSessionRefreshAsync(rotated.SessionToken, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    _logger?.LogDebug(ex, "Live WebSocket SESSION_REFRESH notification skipped.");
+                }
+            }
+
             UpdateSnapshot(s => s with
             {
                 IsSessionAuthenticated = true,
@@ -585,7 +710,8 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 settings.ServerBaseUrl,
                 settings.AllowInsecureLoopbackHttp,
                 out var endpoints,
-                out string policyError))
+                out string policyError,
+                connectionProfile: settings.ConnectionProfile))
         {
             var nextState = string.IsNullOrWhiteSpace(settings.ServerBaseUrl)
                 ? InternetConnectionState.NotConfigured
@@ -605,21 +731,51 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
             });
         }
 
+        if (settings.ConnectionProfile == NetworkConnectionProfile.LocalWifi &&
+            settings.PinnedLocalServer is null)
+        {
+            const string pinMissingMsg =
+                "Local Wi-Fi Mode requires explicit local server certificate enrollment before connecting.";
+            return UpdateSnapshot(s => s with
+            {
+                State = InternetConnectionState.ConnectionError,
+                ServerBaseUrl = endpoints!.NormalizedBaseUrl,
+                ConnectionMode = settings.ConnectionMode,
+                IsServerReachable = false,
+                IsWebSocketConnected = false,
+                IsWebSocketAuthenticated = false,
+                WindowsIdentity = existingIdentity,
+                StatusMessage = pinMissingMsg,
+                LastError = pinMissingMsg
+            });
+        }
+
         if (!_ownershipCoordinator.TryAcquireOwnership())
         {
-            const string ownerMsg =
-                "Another PhoneKey process (such as PhoneKey Background Service) currently owns the active backend WebSocket connection.";
+            string holder = _ownershipCoordinator.GetCurrentOwnerSummary() ?? "another PhoneKey process";
+            string ownerMsg =
+                $"Exclusive connection ownership is currently held by {holder}. Standing by without opening a duplicate WebSocket.";
+            _logger?.LogInformation("Connection attempt deferred: {Reason}", ownerMsg);
             return UpdateSnapshot(s => s with
             {
                 State = InternetConnectionState.Disconnected,
                 ServerBaseUrl = endpoints!.NormalizedBaseUrl,
                 ConnectionMode = settings.ConnectionMode,
                 IsConnectionOwner = false,
+                IsWebSocketConnected = false,
+                IsWebSocketAuthenticated = false,
                 WindowsIdentity = existingIdentity,
                 StatusMessage = ownerMsg,
                 LastError = ownerMsg
             });
         }
+
+        _logger?.LogInformation(
+            "Connection ownership acquired (Owner=True, Reconnect={IsReconnect}). TargetServer={Server}, IdentityLoaded={HasIdentity} ({DeviceId}).",
+            isReconnect,
+            endpoints!.NormalizedBaseUrl,
+            existingIdentity is not null,
+            existingIdentity?.DeviceId ?? "not-yet-created");
 
         UpdateSnapshot(s => s with
         {
@@ -689,9 +845,15 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
 
             // 2. Ensure persistent Windows identity is registered with PoP
             var identity = await EnsureRegisteredLockedAsync(settings, endpoints, cancellationToken);
+            _logger?.LogInformation(
+                "Windows device identity ready: DeviceId={DeviceId}, Provider={Provider}, RegisteredServer={Server}.",
+                identity.DeviceId, identity.KeyStorageProvider, endpoints.NormalizedBaseUrl);
 
             // 3. Ensure valid authenticated session token
             var session = await EnsureValidSessionLockedAsync(settings, endpoints, identity, forceFreshLogin: false, cancellationToken);
+            _logger?.LogInformation(
+                "Device session authenticated for DeviceId={DeviceId} (SessionId={SessionId}, ExpiresUtc={ExpiresUtc:O}).",
+                identity.DeviceId, session.SessionId, session.ExpiresAtUtc);
 
             // 4. Connect authenticated WebSocket (with 1 automatic recovery if server reports expired session)
             WebSocketAuthAckEvent ack;
@@ -702,6 +864,10 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                     State = InternetConnectionState.Authenticating,
                     StatusMessage = "Opening WebSocket and authenticating with in-band DEVICE_AUTH..."
                 });
+
+                _logger?.LogInformation(
+                    "Opening authenticated relay WebSocket to {WebSocketUri} for DeviceId={DeviceId}...",
+                    endpoints.WebSocketUri, identity.DeviceId);
 
                 ack = await _wsClient.ConnectAndAuthenticateAsync(
                     endpoints.WebSocketUri,
@@ -760,6 +926,11 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 LastError = null
             });
 
+            _logger?.LogInformation(
+                "Relay WebSocket authenticated (Owner=True, DeviceId={DeviceId}, DisplayName={DisplayName}, Paired={PairedCount}, OnlinePaired={OnlineCount}, ServerActiveWS={ActiveWs}).",
+                ack.DeviceId, ack.DisplayName, ack.PairedDeviceIds.Count, ack.OnlinePairedDeviceIds.Count,
+                latestHealth.ActiveWebSocketConnections);
+
             await RecordActivitySafeAsync(
                 ActivityCategory.Internet,
                 ActivityOutcome.Success,
@@ -782,23 +953,28 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or TimeoutException)
         {
             _ownershipCoordinator.ReleaseOwnership();
-            string msg = $"Unable to reach PhoneKey server at {endpoints.NormalizedBaseUrl}: {ex.Message}";
+            bool isTlsError = ContainsTlsAuthenticationException(ex);
+            string msg = isTlsError
+                ? $"TLS certificate validation failed for {endpoints.NormalizedBaseUrl}: {ExtractTlsFailureReason(ex)}"
+                : $"Unable to reach PhoneKey server at {endpoints.NormalizedBaseUrl}: {ex.Message}";
             await RecordActivitySafeAsync(
-                ActivityCategory.Internet,
+                isTlsError ? ActivityCategory.Security : ActivityCategory.Internet,
                 ActivityOutcome.Failure,
-                "Server Unavailable",
+                isTlsError ? "TLS Certificate Rejected" : "Server Unavailable",
                 msg,
                 null,
                 CancellationToken.None);
 
             return UpdateSnapshot(s => s with
             {
-                State = InternetConnectionState.ServerUnavailable,
+                State = isTlsError ? InternetConnectionState.ConnectionError : InternetConnectionState.ServerUnavailable,
                 IsServerReachable = false,
                 IsWebSocketConnected = false,
                 IsWebSocketAuthenticated = false,
                 IsConnectionOwner = false,
-                StatusMessage = "PhoneKey backend server is currently unreachable.",
+                StatusMessage = isTlsError
+                    ? "TLS certificate or hostname validation failed (connection blocked for security)."
+                    : "PhoneKey backend server is currently unreachable.",
                 LastError = msg
             });
         }
@@ -834,12 +1010,24 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         CancellationToken cancellationToken)
     {
         var sys = _systemInfoProvider.GetSystemInfo();
+        var existingBeforeCreate = await _identityStore.LoadExistingIdentityAsync(cancellationToken);
+        if (existingBeforeCreate is not null &&
+            existingBeforeCreate.IsRegisteredOnServer &&
+            !string.Equals(existingBeforeCreate.RegisteredServerUrl, endpoints.NormalizedBaseUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            // Migrating to a different server: preserve existing Windows CNG/DPAPI keypair & DeviceId
+            // while clearing stale server binding/revocation and permitting an updated OwnerKey.
+            await _identityStore.ResetRegistrationStateAsync(cancellationToken);
+            await _sessionStore.ClearAsync(cancellationToken);
+        }
+
         var identity = await _identityStore.GetOrCreateIdentityAsync(
             settings.OwnerKey,
             sys.ComputerName,
             cancellationToken);
 
-        if (identity.IsRevoked)
+        if (identity.IsRevoked &&
+            string.Equals(identity.RegisteredServerUrl, endpoints.NormalizedBaseUrl, StringComparison.OrdinalIgnoreCase))
         {
             throw new BackendApiException(HttpStatusCode.Forbidden, "DEVICE_REVOKED", "This Windows device has been revoked.");
         }
@@ -883,6 +1071,12 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
 
         var timeout = TimeSpan.FromSeconds(settings.InternetConnectionTimeoutSeconds);
 
+        string? enrollmentToken;
+        lock (_snapshotLock)
+        {
+            enrollmentToken = _pendingEnrollmentToken;
+        }
+
         try
         {
             var registered = await _apiClient.RegisterWindowsDeviceAsync(
@@ -896,7 +1090,11 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 nonceBase64,
                 popSignatureBase64,
                 timeout,
-                cancellationToken);
+                cancellationToken,
+                enrollmentToken);
+
+            // Clear one-time/bootstrap enrollment token from memory immediately after registration succeeds
+            SetPendingEnrollmentToken(null);
 
             await _identityStore.MarkRegisteredAsync(
                 endpoints.NormalizedBaseUrl,
@@ -1244,7 +1442,17 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         {
             var dropped = _activeRemoteAuthSessions.Values.FirstOrDefault();
             _activeRemoteAuthSessions.Clear();
-            _authEngine.CancelActiveAuthentication();
+            string lostDetail = $"Relay connection lost while waiting for smartphone approval: {reason}";
+            _authEngine.CancelActiveAuthentication(lostDetail, recordActivity: false);
+            var lostOutcome = new VerificationOutcome
+            {
+                Status = VerificationStatus.TimedOut,
+                Message = lostDetail,
+                ChallengeId = dropped?.ChallengeId,
+                SmartphoneDeviceId = dropped?.AndroidDeviceId,
+                EvaluatedAtUtc = _clock.UtcNow,
+                IsSimulationOnly = false
+            };
             UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
             {
                 State = AuthenticationState.ConnectionLost,
@@ -1254,7 +1462,8 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 TargetDeviceName = dropped?.AndroidDisplayName,
                 Purpose = dropped?.Purpose,
                 StatusTitle = "Connection Lost",
-                StatusDetail = $"Relay connection lost while waiting for smartphone approval: {reason}",
+                StatusDetail = lostDetail,
+                LastOutcome = lostOutcome,
                 IsInProgress = false
             });
         }
@@ -1384,7 +1593,25 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                         break;
                     }
 
-                    await RotateSessionAsync(cts.Token);
+                    bool rotated = await RotateSessionAsync(cts.Token);
+                    if (!rotated && !cts.IsCancellationRequested && _wsClient.IsAuthenticated)
+                    {
+                        // Automatic PoP re-authentication recovery when short-lived session expired before rotation
+                        var identity = await _identityStore.LoadExistingIdentityAsync(cts.Token);
+                        if (identity is not null && !identity.IsRevoked)
+                        {
+                            var freshSession = await PerformPopSessionLoginLockedAsync(settings, endpoints, identity, cts.Token);
+                            await _sessionStore.SaveAsync(freshSession, cts.Token);
+                            await _wsClient.SendSessionRefreshAsync(freshSession.SessionToken, cts.Token);
+                            UpdateSnapshot(s => s with
+                            {
+                                State = InternetConnectionState.ConnectedAndAuthenticated,
+                                IsSessionAuthenticated = true,
+                                SessionExpiresAtUtc = freshSession.ExpiresAtUtc,
+                                LastCommunicationUtc = _clock.UtcNow
+                            });
+                        }
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -1393,7 +1620,14 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 catch (Exception ex)
                 {
                     _logger?.LogDebug(ex, "Background session renewal check skipped.");
-                    await Task.Delay(TimeSpan.FromSeconds(60), cts.Token);
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(60), cts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
                 }
             }
         });
@@ -1610,16 +1844,17 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
             CancelChallengeExpiryWatchdog();
             var sessions = _activeRemoteAuthSessions.Values.ToList();
             _activeRemoteAuthSessions.Clear();
-            bool engineCancelled = _authEngine.CancelActiveAuthentication();
+
+            string effectiveReason = string.IsNullOrWhiteSpace(reason)
+                ? "Cancelled by Windows user"
+                : reason.Trim();
+
+            bool engineCancelled = _authEngine.CancelActiveAuthentication(effectiveReason, recordActivity: false);
 
             if (sessions.Count == 0 && !engineCancelled)
             {
                 return false;
             }
-
-            string effectiveReason = string.IsNullOrWhiteSpace(reason)
-                ? "Cancelled by Windows user"
-                : reason.Trim();
 
             foreach (var s in sessions)
             {
@@ -1637,6 +1872,16 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
             }
 
             var primary = sessions.FirstOrDefault();
+            var cancelOutcome = new VerificationOutcome
+            {
+                Status = VerificationStatus.Cancelled,
+                Message = effectiveReason,
+                ChallengeId = primary?.ChallengeId,
+                SmartphoneDeviceId = primary?.AndroidDeviceId,
+                EvaluatedAtUtc = _clock.UtcNow,
+                IsSimulationOnly = false
+            };
+
             UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
             {
                 State = AuthenticationState.AuthenticationCancelled,
@@ -1647,6 +1892,7 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 Purpose = primary?.Purpose,
                 StatusTitle = "Cancelled",
                 StatusDetail = effectiveReason,
+                LastOutcome = cancelOutcome,
                 IsInProgress = false
             });
 
@@ -1695,6 +1941,18 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         }
 
         var last = expired[^1];
+        string expireDetail = $"Challenge {last.ChallengeId} expired before a valid signed response was received from {last.AndroidDisplayName}.";
+        _authEngine.MarkActiveChallengeExpired(last.ChallengeId, expireDetail, recordActivity: false);
+        var expireOutcome = new VerificationOutcome
+        {
+            Status = VerificationStatus.ExpiredChallenge,
+            Message = expireDetail,
+            ChallengeId = last.ChallengeId,
+            SmartphoneDeviceId = last.AndroidDeviceId,
+            EvaluatedAtUtc = _clock.UtcNow,
+            IsSimulationOnly = false
+        };
+
         UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
         {
             State = AuthenticationState.AuthenticationExpired,
@@ -1706,7 +1964,8 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
             IssuedAtUtc = last.IssuedAtUtc,
             ExpiresAtUtc = last.ExpiresAtUtc,
             StatusTitle = "Challenge Expired",
-            StatusDetail = $"Challenge {last.ChallengeId} expired before a valid signed response was received from {last.AndroidDisplayName}.",
+            StatusDetail = expireDetail,
+            LastOutcome = expireOutcome,
             IsInProgress = false
         });
 
@@ -1900,11 +2159,13 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         {
             if (!_activeRemoteAuthSessions.TryRemove(evt.AuthSessionId, out var pending))
             {
+                // Defense-in-depth: drop late or replayed AUTH_RESPONSE for cancelled/expired/completed
+                // sessions fail-closed without emitting a duplicate verification result over the relay.
                 await RecordActivitySafeAsync(
                     ActivityCategory.Security,
                     ActivityOutcome.Failure,
-                    "Unexpected Auth Response Rejected",
-                    $"Rejected AUTH_RESPONSE for unknown, expired, or already completed session '{evt.AuthSessionId}'.",
+                    "Late/Unexpected Auth Response Rejected",
+                    $"Rejected AUTH_RESPONSE for unknown, cancelled, expired, or already completed session '{evt.AuthSessionId}' (challenge '{evt.Response.ChallengeId}').",
                     evt.Response.SmartphoneDeviceId,
                     CancellationToken.None);
                 return;
@@ -1977,15 +2238,21 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
 
             var finalState = outcome.IsAuthorized
                 ? AuthenticationState.AuthorizationVerified
-                : (outcome.Status == VerificationStatus.ExpiredChallenge
-                    ? AuthenticationState.AuthenticationExpired
-                    : AuthenticationState.AuthorizationRejected);
+                : outcome.Status switch
+                {
+                    VerificationStatus.ExpiredChallenge => AuthenticationState.AuthenticationExpired,
+                    VerificationStatus.Cancelled => AuthenticationState.AuthenticationCancelled,
+                    _ => AuthenticationState.AuthorizationRejected
+                };
 
             string finalTitle = outcome.IsAuthorized
                 ? "Authentication Verified"
-                : (outcome.Status == VerificationStatus.ExpiredChallenge
-                    ? "Challenge Expired"
-                    : "Authentication Rejected");
+                : outcome.Status switch
+                {
+                    VerificationStatus.ExpiredChallenge => "Challenge Expired",
+                    VerificationStatus.Cancelled => "Cancelled",
+                    _ => "Authentication Rejected"
+                };
 
             UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
             {
@@ -2013,12 +2280,33 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
 
     private async Task HandleIncomingAuthLifecycleAsync(RemoteAuthLifecycleEvent evt)
     {
+        bool isExpired = string.Equals(evt.EventType, WsMessageTypes.AuthExpired, StringComparison.Ordinal);
+        string detail = !string.IsNullOrWhiteSpace(evt.Message)
+            ? evt.Message.Trim()
+            : (isExpired ? "Authentication challenge expired." : "Smartphone cancelled fingerprint authentication.");
+
         if (_activeRemoteAuthSessions.TryRemove(evt.AuthSessionId, out var pending))
         {
             CancelChallengeExpiryWatchdog();
-            _authEngine.CancelActiveAuthentication();
+            if (isExpired)
+            {
+                _authEngine.MarkActiveChallengeExpired(pending.ChallengeId, detail, recordActivity: false);
+            }
+            else
+            {
+                _authEngine.CancelActiveAuthentication(detail, recordActivity: false);
+            }
 
-            bool isExpired = string.Equals(evt.EventType, WsMessageTypes.AuthExpired, StringComparison.Ordinal);
+            var terminalOutcome = new VerificationOutcome
+            {
+                Status = isExpired ? VerificationStatus.ExpiredChallenge : VerificationStatus.Cancelled,
+                Message = detail,
+                ChallengeId = pending.ChallengeId,
+                SmartphoneDeviceId = pending.AndroidDeviceId,
+                EvaluatedAtUtc = _clock.UtcNow,
+                IsSimulationOnly = false
+            };
+
             UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
             {
                 State = isExpired ? AuthenticationState.AuthenticationExpired : AuthenticationState.AuthenticationCancelled,
@@ -2028,7 +2316,8 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 TargetDeviceName = pending.AndroidDisplayName,
                 Purpose = pending.Purpose,
                 StatusTitle = isExpired ? "Challenge Expired" : "Cancelled",
-                StatusDetail = evt.Message ?? (isExpired ? "Authentication challenge expired." : "Smartphone cancelled fingerprint authentication."),
+                StatusDetail = detail,
+                LastOutcome = terminalOutcome,
                 IsInProgress = false
             });
         }
@@ -2036,10 +2325,88 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         await RecordActivitySafeAsync(
             ActivityCategory.Authentication,
             ActivityOutcome.Warning,
-            evt.EventType == WsMessageTypes.AuthExpired ? "Remote Auth Expired" : "Remote Auth Cancelled",
-            $"Session {evt.AuthSessionId}: {evt.Message ?? evt.EventType}",
+            isExpired ? "Authentication Challenge Expired" : "Authentication Cancelled",
+            $"Session {evt.AuthSessionId}: {detail}",
             evt.CancelledByDeviceId,
             CancellationToken.None);
+    }
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
+    {
+        if (_disposed || _userRequestedDisconnect) return;
+        HandleNetworkTransitionAsync($"Network availability changed (Available={e.IsAvailable})", e.IsAvailable);
+    }
+
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        if (_disposed || _userRequestedDisconnect) return;
+        HandleNetworkTransitionAsync("Network interface address changed", NetworkInterface.GetIsNetworkAvailable());
+    }
+
+    private void HandleNetworkTransitionAsync(string reason, bool isAvailable)
+    {
+        var now = _clock.UtcNow;
+        if ((now - _lastNetworkChangeHandledUtc) < TimeSpan.FromSeconds(2))
+        {
+            return;
+        }
+        _lastNetworkChangeHandledUtc = now;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var snap = CurrentSnapshot;
+                var settings = await _settingsStore.LoadAsync();
+                if (!settings.InternetAutoReconnectEnabled || settings.ConnectionMode == ConnectionMode.Bluetooth)
+                {
+                    return;
+                }
+
+                if (!isAvailable && _wsClient.IsConnected)
+                {
+                    _logger?.LogInformation("Network became unavailable ({Reason}); monitoring relay connection.", reason);
+                    return;
+                }
+
+                if (isAvailable &&
+                    (snap.State is InternetConnectionState.Reconnecting or InternetConnectionState.ServerUnavailable or InternetConnectionState.ConnectionError) &&
+                    !_userRequestedDisconnect &&
+                    !_disposed)
+                {
+                    _logger?.LogInformation("Network restored ({Reason}); triggering immediate relay recovery.", reason);
+                    await ConnectAsync(CancellationToken.None);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogDebug(ex, "Network transition recovery check skipped.");
+            }
+        });
+    }
+
+    private static bool ContainsTlsAuthenticationException(Exception ex)
+    {
+        for (Exception? cur = ex; cur is not null; cur = cur.InnerException)
+        {
+            if (cur is AuthenticationException)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string ExtractTlsFailureReason(Exception ex)
+    {
+        for (Exception? cur = ex; cur is not null; cur = cur.InnerException)
+        {
+            if (cur is AuthenticationException)
+            {
+                return cur.Message;
+            }
+        }
+        return ex.Message;
     }
 
     private async Task<ServerHealthStatus?> TryRefreshHealthSilentlyAsync(Uri baseUri, TimeSpan timeout, CancellationToken ct)
@@ -2060,7 +2427,8 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 settings.ServerBaseUrl,
                 settings.AllowInsecureLoopbackHttp,
                 out var endpoints,
-                out string error) || endpoints is null)
+                out string error,
+                connectionProfile: settings.ConnectionProfile) || endpoints is null)
         {
             throw new InvalidOperationException(error);
         }
@@ -2143,6 +2511,8 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
 
         _disposed = true;
         _userRequestedDisconnect = true;
+        NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+        NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         CancelReconnectLoop();
         CancelSessionRenewalLoop();
         CancelChallengeExpiryWatchdog();

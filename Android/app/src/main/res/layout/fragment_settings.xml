@@ -37,7 +37,77 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="Backend Server Address (HTTPS required in production)"
+                android:text="Connection Mode"
+                style="@style/PhoneKey.Text.TelemetryLabel" />
+
+            <RadioGroup
+                android:id="@+id/rgConnectionProfile"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:orientation="vertical">
+
+                <RadioButton
+                    android:id="@+id/rbProfileLocalWifi"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Local Wi-Fi Mode (Self-Hosted LAN HTTPS/WSS · Pinned Cert)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12.5sp" />
+
+                <RadioButton
+                    android:id="@+id/rbProfilePublicInternet"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Public Internet Mode (HTTPS/WSS · Standard OS CA)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12.5sp" />
+
+                <RadioButton
+                    android:id="@+id/rbProfileUsb"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="USB Development Mode (ADB Reverse Loopback)"
+                    android:textColor="@color/state_warning"
+                    android:textSize="12.5sp" />
+            </RadioGroup>
+
+            <LinearLayout
+                android:id="@+id/layoutPinnedLocalTrust"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_card_inset"
+                android:orientation="vertical"
+                android:padding="10dp">
+
+                <TextView
+                    android:id="@+id/tvPinnedLocalSummary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:text="Pinned Local Server: None"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp" />
+
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btnClearPinnedLocal"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_button_danger"
+                    android:paddingHorizontal="12dp"
+                    android:text="Clear Pinned Local Certificate"
+                    android:textAllCaps="false"
+                    android:textColor="@color/state_error"
+                    android:textSize="11.5sp" />
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="Backend Server Address (Manual Local LAN IP or Public HTTPS)"
                 style="@style/PhoneKey.Text.TelemetryLabel" />
 
             <EditText
@@ -66,8 +136,28 @@
                 android:layout_height="44dp"
                 android:layout_marginTop="4dp"
                 android:background="@drawable/bg_input_field"
-                android:hint="owner_rusal"
+                android:hint="owner_phonekey"
                 android:inputType="text"
+                android:paddingHorizontal="12dp"
+                android:textColor="@color/text_primary"
+                android:textColorHint="@color/text_muted"
+                android:textSize="13.5sp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="Production Enrollment Token (Memory-only, never persisted)"
+                style="@style/PhoneKey.Text.TelemetryLabel" />
+
+            <EditText
+                android:id="@+id/etEnrollmentToken"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="4dp"
+                android:background="@drawable/bg_input_field"
+                android:hint="Optional pke_ / server enrollment secret for registration"
+                android:inputType="textPassword"
                 android:paddingHorizontal="12dp"
                 android:textColor="@color/text_primary"
                 android:textColorHint="@color/text_muted"
@@ -107,6 +197,15 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:text="Notify on incoming challenges while app is backgrounded"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp" />
+
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/swForegroundRelay"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Keep encrypted WSS relay active in background (shows persistent notification)"
                 android:textColor="@color/text_primary"
                 android:textSize="13sp" />
 

@@ -32,7 +32,9 @@
                             <ColumnDefinition Width="12" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="12" />
-                            <ColumnDefinition Width="150" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="135" />
                         </Grid.ColumnDefinitions>
 
                         <StackPanel Grid.Column="0">
@@ -40,15 +42,35 @@
                             <TextBox Text="{Binding ServerBaseUrl, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource CyberTextBoxStyle}" />
                         </StackPanel>
                         <StackPanel Grid.Column="2">
-                            <TextBlock Text="Connection Mode" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
-                            <ComboBox ItemsSource="{Binding ConnectionModeOptions}" SelectedItem="{Binding ConnectionMode}"
+                            <TextBlock Text="Deployment Profile" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <ComboBox ItemsSource="{Binding ConnectionProfileOptions}" SelectedItem="{Binding ConnectionProfile}"
                                       Style="{StaticResource CyberComboBoxStyle}" />
                         </StackPanel>
                         <StackPanel Grid.Column="4">
+                            <TextBlock Text="Transport Mode" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                            <ComboBox ItemsSource="{Binding ConnectionModeOptions}" SelectedItem="{Binding ConnectionMode}"
+                                      Style="{StaticResource CyberComboBoxStyle}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="6">
                             <TextBlock Text="Timeout (5–60 sec)" Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
                             <TextBox Text="{Binding InternetConnectionTimeoutSeconds}" Style="{StaticResource CyberTextBoxStyle}" />
                         </StackPanel>
                     </Grid>
+
+                    <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="0,0,0,10">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                <TextBlock Text="PINNED LOCAL WI-FI SERVER CERTIFICATE TRUST" Style="{StaticResource SectionLabelStyle}" Margin="0,0,0,3" />
+                                <TextBlock Text="{Binding PinnedLocalServerSummary}" Style="{StaticResource MonoValueStyle}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <Button Grid.Column="1" Content="Clear Pin" Style="{StaticResource DangerButtonStyle}"
+                                    Command="{Binding ClearPinnedLocalCertCommand}" VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
 
                     <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="0,0,0,12">
                         <TextBlock Text="{Binding ServerUrlPolicyHint}" Style="{StaticResource MonoValueStyle}" Foreground="{StaticResource PrimaryAccentBrush}" TextWrapping="Wrap" />
@@ -69,6 +91,13 @@
                             <TextBox Text="{Binding OwnerDisplayName, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource CyberTextBoxStyle}" />
                         </StackPanel>
                     </Grid>
+
+                    <StackPanel Margin="0,0,0,12">
+                        <TextBlock Text="Production Registration Enrollment Token (Memory-only — cleared after registration, never saved to settings.json)"
+                                   Style="{StaticResource FieldLabelStyle}" Margin="0,0,0,4" />
+                        <TextBox Text="{Binding PendingEnrollmentToken, UpdateSourceTrigger=PropertyChanged}"
+                                 Style="{StaticResource CyberTextBoxStyle}" />
+                    </StackPanel>
 
                     <CheckBox Content="Allow unencrypted HTTP/WS for local loopback development only (127.0.0.1 / localhost)"
                               IsChecked="{Binding AllowInsecureLoopbackHttp}"

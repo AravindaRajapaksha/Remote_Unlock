@@ -16,6 +16,8 @@ public final class AppSettings {
     private final int connectionTimeoutSeconds;
     private final boolean notificationsEnabled;
     private final boolean allowDebugLoopbackHttp;
+    private final boolean foregroundRelayServiceEnabled;
+    private final ConnectionProfile connectionProfile;
 
     public AppSettings(
             @NonNull String serverBaseUrl,
@@ -26,13 +28,63 @@ public final class AppSettings {
             boolean notificationsEnabled,
             boolean allowDebugLoopbackHttp
     ) {
+        this(
+                serverBaseUrl,
+                ownerKey,
+                ownerDisplayName,
+                autoReconnectEnabled,
+                connectionTimeoutSeconds,
+                notificationsEnabled,
+                allowDebugLoopbackHttp,
+                false,
+                allowDebugLoopbackHttp ? ConnectionProfile.USB_DEVELOPMENT : ConnectionProfile.PUBLIC_INTERNET
+        );
+    }
+
+    public AppSettings(
+            @NonNull String serverBaseUrl,
+            @NonNull String ownerKey,
+            @NonNull String ownerDisplayName,
+            boolean autoReconnectEnabled,
+            int connectionTimeoutSeconds,
+            boolean notificationsEnabled,
+            boolean allowDebugLoopbackHttp,
+            boolean foregroundRelayServiceEnabled
+    ) {
+        this(
+                serverBaseUrl,
+                ownerKey,
+                ownerDisplayName,
+                autoReconnectEnabled,
+                connectionTimeoutSeconds,
+                notificationsEnabled,
+                allowDebugLoopbackHttp,
+                foregroundRelayServiceEnabled,
+                allowDebugLoopbackHttp ? ConnectionProfile.USB_DEVELOPMENT : ConnectionProfile.PUBLIC_INTERNET
+        );
+    }
+
+    public AppSettings(
+            @NonNull String serverBaseUrl,
+            @NonNull String ownerKey,
+            @NonNull String ownerDisplayName,
+            boolean autoReconnectEnabled,
+            int connectionTimeoutSeconds,
+            boolean notificationsEnabled,
+            boolean allowDebugLoopbackHttp,
+            boolean foregroundRelayServiceEnabled,
+            @NonNull ConnectionProfile connectionProfile
+    ) {
         this.serverBaseUrl = serverBaseUrl.trim().replaceAll("/+$", "");
         this.ownerKey = sanitizeSafeId(ownerKey, "owner_phonekey");
         this.ownerDisplayName = ownerDisplayName.trim().isEmpty() ? "PhoneKey User" : ownerDisplayName.trim();
         this.autoReconnectEnabled = autoReconnectEnabled;
         this.connectionTimeoutSeconds = Math.max(5, Math.min(60, connectionTimeoutSeconds));
         this.notificationsEnabled = notificationsEnabled;
-        this.allowDebugLoopbackHttp = allowDebugLoopbackHttp;
+        this.connectionProfile = connectionProfile;
+        // Local Wi-Fi and Public Internet modes strictly disallow cleartext HTTP
+        this.allowDebugLoopbackHttp = (connectionProfile == ConnectionProfile.USB_DEVELOPMENT) && allowDebugLoopbackHttp;
+        this.foregroundRelayServiceEnabled = foregroundRelayServiceEnabled;
     }
 
     @NonNull public String getServerBaseUrl() { return serverBaseUrl; }
@@ -42,6 +94,8 @@ public final class AppSettings {
     public int getConnectionTimeoutSeconds() { return connectionTimeoutSeconds; }
     public boolean isNotificationsEnabled() { return notificationsEnabled; }
     public boolean isAllowDebugLoopbackHttp() { return allowDebugLoopbackHttp; }
+    public boolean isForegroundRelayServiceEnabled() { return foregroundRelayServiceEnabled; }
+    @NonNull public ConnectionProfile getConnectionProfile() { return connectionProfile; }
 
     @NonNull
     public static String sanitizeSafeId(@NonNull String raw, @NonNull String fallback) {

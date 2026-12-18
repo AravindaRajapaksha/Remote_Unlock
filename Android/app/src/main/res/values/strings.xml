@@ -3,7 +3,7 @@
     <!-- Branding -->
     <string name="app_name">PhoneKey</string>
     <string name="app_tagline">Your Phone. Your Key.</string>
-    <string name="phase_badge">PHASE 05 • INTERNET</string>
+    <string name="phase_badge">INTERNET RELAY • TLS</string>
     <string name="developer_name">Nuranova Solutions</string>
     <string name="security_footer_note">Android Keystore EC P-256 + BiometricPrompt • Zero biometric data stored</string>
 

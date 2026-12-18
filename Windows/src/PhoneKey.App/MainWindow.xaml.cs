@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using PhoneKey.App.ViewModels;
+using PhoneKey.Infrastructure.Logging;
 using Drawing = System.Drawing;
 using WinForms = System.Windows.Forms;
 
@@ -17,12 +18,15 @@ public partial class MainWindow : Window
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
     private readonly MainViewModel _viewModel;
+    private readonly StartupDiagnosticLogger? _startupLog;
     private WinForms.NotifyIcon? _trayIcon;
     private WinForms.ToolStripMenuItem? _trayStatusItem;
     private bool _isExplicitExit;
 
-    public MainWindow(MainViewModel viewModel)
+    public MainWindow(MainViewModel viewModel, StartupDiagnosticLogger? startupLog = null)
     {
+        _startupLog = startupLog;
+        _startupLog?.LogStage("MainWindowConstructorBegin");
         InitializeComponent();
         _viewModel = viewModel;
         DataContext = viewModel;
@@ -33,12 +37,22 @@ public partial class MainWindow : Window
         Closing += OnWindowClosing;
 
         InitializeSystemTray();
+        _startupLog?.LogStage("MainWindowConstructorComplete");
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        await _viewModel.InitializeAsync();
-        UpdateTrayStatusText();
+        _startupLog?.LogStage("MainWindowLoaded", $"Visible={IsVisible} | Title='{Title}'");
+        try
+        {
+            await _viewModel.InitializeAsync();
+            UpdateTrayStatusText();
+            _startupLog?.LogStage("MainWindowInitializeComplete");
+        }
+        catch (Exception ex)
+        {
+            _startupLog?.LogError("MainWindowInitializeError", ex);
+        }
     }
 
     private void InitializeSystemTray()

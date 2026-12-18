@@ -26,10 +26,12 @@ public sealed class AppSettings
     public bool EnableNotifications { get; set; } = true;
     public string ThemePreference { get; set; } = "CyberDark";
 
-    // Internet Backend Connection (Phase 04 — primary transport, Bluetooth not required)
+    // Internet Backend Connection (Phase 04/08/08A — primary transport, Bluetooth not required)
     public ConnectionMode ConnectionMode { get; set; } = ConnectionMode.Internet;
+    public NetworkConnectionProfile ConnectionProfile { get; set; } = NetworkConnectionProfile.UsbDevelopment;
     public string ServerBaseUrl { get; set; } = "http://127.0.0.1:8443";
     public bool AllowInsecureLoopbackHttp { get; set; } = true;
+    public PinnedLocalServerTrust? PinnedLocalServer { get; set; }
     public string OwnerKey { get; set; } = string.Empty;
     public string OwnerDisplayName { get; set; } = string.Empty;
     public int InternetConnectionTimeoutSeconds { get; set; } = 15;
@@ -85,6 +87,13 @@ public sealed class AppSettings
         ProximitySampleWindow = Math.Clamp(ProximitySampleWindow, 3, 15);
         ReconnectCooldownSeconds = Math.Clamp(ReconnectCooldownSeconds, 5, 300);
         MaxActivityHistoryEntries = Math.Clamp(MaxActivityHistoryEntries, 50, 2000);
+
+        // Enforce strict transport policy per explicit connection profile
+        if (ConnectionProfile == NetworkConnectionProfile.LocalWifi ||
+            ConnectionProfile == NetworkConnectionProfile.PublicInternet)
+        {
+            AllowInsecureLoopbackHttp = false;
+        }
 
         // Future Windows unlock integration MUST remain disabled in this phase.
         EnableProximityUnlock = false;

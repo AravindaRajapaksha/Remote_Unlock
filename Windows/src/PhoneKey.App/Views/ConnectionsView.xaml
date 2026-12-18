@@ -140,12 +140,121 @@
                     <!-- Status Banner -->
                     <Border Style="{StaticResource CyberInsetBoxStyle}">
                         <StackPanel>
+                            <TextBlock Text="{Binding ActiveConnectionProfileLabel}" Foreground="{StaticResource PrimaryAccentBrush}" FontWeight="SemiBold" FontSize="12" Margin="0,0,0,4" TextWrapping="Wrap" />
                             <TextBlock Text="{Binding InternetStatusBanner}" Foreground="{StaticResource PrimaryTextBrush}" FontWeight="SemiBold" FontSize="12.5" TextWrapping="Wrap" />
                             <TextBlock Text="{Binding ConnectionErrorText}"
                                        Visibility="{Binding HasConnectionError, Converter={StaticResource BoolToVis}}"
                                        Foreground="{StaticResource ErrorBrush}" FontSize="12" Margin="0,5,0,0" TextWrapping="Wrap" />
                         </StackPanel>
                     </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- PHASE 08A SECTION: SELF-HOSTED LOCAL WI-FI MODE -->
+            <Border Style="{StaticResource CyberCardStyle}" Margin="0,0,0,16">
+                <StackPanel>
+                    <Grid Margin="0,0,0,14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <TextBlock Text="Self-Hosted Local Wi-Fi Mode (No Cloud · No USB · No Bluetooth)" Style="{StaticResource CardTitleStyle}" />
+                            <TextBlock Text="Host PhoneKey over your private Wi-Fi LAN using pinned ECDSA P-256 HTTPS/WSS. Scan this QR code in PhoneKey Android to enroll server trust."
+                                       Style="{StaticResource PageSubtitleStyle}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button Content="Refresh Local Wi-Fi" Style="{StaticResource SecondaryButtonStyle}"
+                                    Command="{Binding RefreshLocalWifiCommand}" Margin="0,0,8,0" />
+                            <Button Content="Enroll &amp; Switch to Local Wi-Fi" Style="{StaticResource PrimaryButtonStyle}"
+                                    Command="{Binding EnrollAndSwitchLocalWifiCommand}" Margin="0,0,8,0" />
+                            <Button Content="USB Loopback" Style="{StaticResource SecondaryButtonStyle}"
+                                    Command="{Binding SwitchToUsbLoopbackCommand}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="18" />
+                            <ColumnDefinition Width="220" />
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Left: Local Server Status, IP, Port, Adapter, Certificate Trust & Connected Phones -->
+                        <StackPanel Grid.Column="0">
+                            <UniformGrid Columns="3" Margin="0,0,0,12">
+                                <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="0,0,8,0">
+                                    <StackPanel>
+                                        <TextBlock Text="LOCAL IP ADDRESS" Style="{StaticResource SectionLabelStyle}" />
+                                        <TextBlock Text="{Binding LocalWifiIpText}" FontSize="14.5" FontWeight="SemiBold"
+                                                   Foreground="{StaticResource PrimaryAccentBrush}" Margin="0,4,0,0" />
+                                    </StackPanel>
+                                </Border>
+                                <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="4,0,4,0">
+                                    <StackPanel>
+                                        <TextBlock Text="LISTENING PORT" Style="{StaticResource SectionLabelStyle}" />
+                                        <TextBlock Text="{Binding LocalWifiPortText}" FontSize="14.5" FontWeight="SemiBold"
+                                                   Foreground="{StaticResource PrimaryTextBrush}" Margin="0,4,0,0" />
+                                    </StackPanel>
+                                </Border>
+                                <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="8,0,0,0">
+                                    <StackPanel>
+                                        <TextBlock Text="CONNECTED SMARTPHONES" Style="{StaticResource SectionLabelStyle}" />
+                                        <TextBlock Text="{Binding LocalWifiConnectedSmartphonesText}" FontSize="14" FontWeight="SemiBold"
+                                                   Foreground="{StaticResource PrimaryTextBrush}" Margin="0,4,0,0" />
+                                    </StackPanel>
+                                </Border>
+                            </UniformGrid>
+
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Local Server Status" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding LocalWifiServerStatusText}" Style="{StaticResource FieldValueStyle}" TextWrapping="Wrap" />
+                            </Grid>
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Network Adapter" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding LocalWifiAdapterText}" Style="{StaticResource FieldValueStyle}" />
+                            </Grid>
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Local HTTPS Address" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding LocalWifiUrlText}" Style="{StaticResource MonoValueStyle}" />
+                            </Grid>
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Certificate Trust" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding LocalWifiCertTrustText}" Style="{StaticResource FieldValueStyle}" TextWrapping="Wrap" />
+                            </Grid>
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Cert SHA-256" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding LocalWifiCertFingerprintText}" Style="{StaticResource MonoValueStyle}" TextTrimming="CharacterEllipsis" />
+                            </Grid>
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="SPKI Pin SHA-256" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding LocalWifiSpkiPinText}" Style="{StaticResource MonoValueStyle}" TextTrimming="CharacterEllipsis" />
+                            </Grid>
+                        </StackPanel>
+
+                        <!-- Right: Local Connection QR Code for PhoneKey Android -->
+                        <Border Grid.Column="2" Style="{StaticResource CyberInsetBoxStyle}" HorizontalAlignment="Stretch" VerticalAlignment="Top">
+                            <StackPanel HorizontalAlignment="Center">
+                                <TextBlock Text="LOCAL CONNECTION QR" Style="{StaticResource SectionLabelStyle}" HorizontalAlignment="Center" Margin="0,0,0,8" />
+                                <Border Background="White" Padding="8" CornerRadius="8"
+                                        Visibility="{Binding HasLocalWifiQrCode, Converter={StaticResource BoolToVis}}">
+                                    <Image Source="{Binding LocalWifiQrCodeImage}" Width="168" Height="168" Stretch="Uniform" />
+                                </Border>
+                                <TextBlock Text="Start Local Wi-Fi server via scripts/start-phonekey-wifi.ps1 to generate QR."
+                                           Foreground="{StaticResource SecondaryTextBrush}" FontSize="11.5"
+                                           TextAlignment="Center" TextWrapping="Wrap" Margin="4,18,4,18"
+                                           Visibility="{Binding HasLocalWifiQrCode, Converter={StaticResource InvertBoolToVis}}" />
+                                <TextBlock Text="Non-secret cert pin + LAN IP" Foreground="{StaticResource SecondaryTextBrush}"
+                                           FontSize="11" HorizontalAlignment="Center" Margin="0,6,0,0" />
+                            </StackPanel>
+                        </Border>
+                    </Grid>
                 </StackPanel>
             </Border>
 

@@ -9,6 +9,7 @@ import {
 } from '../security/crypto.js';
 import { badRequest, conflict, forbidden, notFound } from '../utils/errors.js';
 import type { ActivityService } from '../services/activityService.js';
+import type { EnrollmentTokenService } from '../services/enrollmentTokenService.js';
 import type { IssuedSession, SessionService } from '../services/sessionService.js';
 
 export interface DeviceSummaryDto {
@@ -39,6 +40,7 @@ export class DeviceService {
     private readonly config: AppConfig,
     private readonly sessionService: SessionService,
     private readonly activity: ActivityService,
+    private readonly enrollmentTokens: EnrollmentTokenService,
   ) {}
 
   setOnDeviceRevokedHandler(
@@ -47,17 +49,20 @@ export class DeviceService {
     this.onDeviceRevokedCallback = handler;
   }
 
-  async registerDevice(input: {
-    ownerKey: string;
-    ownerDisplayName?: string;
-    deviceId: string;
-    displayName: string;
-    deviceType: DeviceType;
-    publicKeySpkiBase64: string;
-    timestampUtc: string;
-    nonceBase64: string;
-    proofOfPossessionSignatureBase64: string;
-  }): Promise<{ device: DeviceSummaryDto; session: IssuedSession }> {
+  async registerDevice(
+    input: {
+      ownerKey: string;
+      ownerDisplayName?: string;
+      deviceId: string;
+      displayName: string;
+      deviceType: DeviceType;
+      publicKeySpkiBase64: string;
+      timestampUtc: string;
+      nonceBase64: string;
+      proofOfPossessionSignatureBase64: string;
+    },
+    enrollmentTokenHeader?: string,
+  ): Promise<{ device: DeviceSummaryDto; session: IssuedSession }> {
     // 1. Validate timestamp freshness against replay
     const timestampMs = Date.parse(input.timestampUtc);
     const skewMs = this.config.POP_TIMESTAMP_SKEW_SECONDS * 1000;
@@ -103,13 +108,29 @@ export class DeviceService {
       );
     }
 
-    // 5. Create owner (if new) and device inside a DB transaction
+    // 5. Reject replayed registration nonces before touching database
+    this.enrollmentTokens.assertFreshRegistrationNonce(input.nonceBase64);
+
+    // 6. Check existing device / owner state and enforce production enrollment authorization
     const existingById = await this.prisma.device.findUnique({
       where: { deviceId: input.deviceId },
     });
     if (existingById) {
       throw conflict('DEVICE_ALREADY_EXISTS', `Device ID '${input.deviceId}' is already registered.`);
     }
+
+    const existingOwner = await this.prisma.owner.findUnique({
+      where: { ownerKey: input.ownerKey },
+      select: { id: true },
+    });
+
+    await this.enrollmentTokens.authorizeRegistration({
+      ownerKey: input.ownerKey,
+      deviceId: input.deviceId,
+      deviceType: input.deviceType,
+      enrollmentTokenHeader,
+      existingOwnerId: existingOwner?.id ?? null,
+    });
 
     const created = await this.prisma.$transaction(async (tx) => {
       const owner = await tx.owner.upsert({

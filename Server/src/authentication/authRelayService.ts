@@ -56,6 +56,13 @@ export class AuthRelayService {
       );
     }
 
+    if (this.config.NODE_ENV === 'production' && purpose === 'DEVELOPMENT_SIMULATION') {
+      throw forbidden(
+        'SIMULATOR_PROHIBITED_IN_PRODUCTION',
+        'Development simulation authentication purposes are strictly disabled in production.',
+      );
+    }
+
     const windowsDevice = await this.prisma.device.findUnique({
       where: { deviceId: targetWindowsDeviceId },
     });
@@ -149,6 +156,13 @@ export class AuthRelayService {
   ): Promise<{ androidDeviceId: string; expiresAtUtc: string; windowsInitiated: boolean }> {
     if (windowsContext.device.deviceType !== 'WINDOWS') {
       throw forbidden('WINDOWS_DEVICE_REQUIRED', 'Only the paired Windows computer may submit authentication challenges.');
+    }
+
+    if (this.config.NODE_ENV === 'production' && challenge.purpose === 'DEVELOPMENT_SIMULATION') {
+      throw forbidden(
+        'SIMULATOR_PROHIBITED_IN_PRODUCTION',
+        'Development simulation challenges are strictly disabled in production.',
+      );
     }
 
     const nonceBytes = Buffer.from(challenge.nonceBase64, 'base64');

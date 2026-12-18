@@ -15,6 +15,7 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
     private readonly ISystemInfoProvider _systemInfo;
     private readonly IPhoneKeyTransport _transport;
     private readonly IInternetConnectionManager _internetManager;
+    private readonly IDesktopServiceBridge _serviceBridge;
     private readonly IActivityHistoryStore _activityHistory;
     private readonly ILogger<AuthenticationViewModel>? _logger;
     private readonly DispatcherTimer _countdownTimer;
@@ -48,6 +49,7 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         ISystemInfoProvider systemInfo,
         IPhoneKeyTransport transport,
         IInternetConnectionManager internetManager,
+        IDesktopServiceBridge serviceBridge,
         IActivityHistoryStore activityHistory,
         ILogger<AuthenticationViewModel>? logger = null)
     {
@@ -57,6 +59,7 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         _systemInfo = systemInfo;
         _transport = transport;
         _internetManager = internetManager;
+        _serviceBridge = serviceBridge;
         _activityHistory = activityHistory;
         _logger = logger;
 
@@ -71,11 +74,19 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         RunFullSimulationCommand = new AsyncRelayCommand(RunFullSimulationSuiteAsync, () => IsSimulatorEnabled);
         RunSingleScenarioCommand = new AsyncRelayCommand(RunSingleScenarioAsync, _ => IsSimulatorEnabled);
 
-        _authEngine.StateChanged += (_, s) => Dispatch(() => RefreshEngineSnapshot(s));
-        _internetManager.SnapshotChanged += (_, _) => Dispatch(() => _ = RefreshAsync());
-        _internetManager.PairedDeviceStatusChanged += (_, _) => Dispatch(() => _ = RefreshAsync());
+        _authEngine.StateChanged += (_, s) => Dispatch(() =>
+        {
+            if (_serviceBridge.CurrentState.OperatingMode == PhoneKeyOperatingMode.DesktopMode)
+            {
+                RefreshEngineSnapshot(s);
+            }
+        });
+        _serviceBridge.StateChanged += (_, state) => Dispatch(() =>
+        {
+            ApplyWorkflowSnapshot(state.AuthWorkflow);
+            _ = RefreshAsync();
+        });
         _internetManager.PairingNotificationReceived += (_, _) => Dispatch(() => _ = RefreshAsync());
-        _internetManager.RemoteAuthWorkflowChanged += (_, wf) => Dispatch(() => ApplyWorkflowSnapshot(wf));
         _internetManager.RemoteAuthenticationCompleted += (_, outcome) => Dispatch(() =>
         {
             LastVerificationResult = $"{outcome.Status}: {outcome.Message}";
@@ -116,11 +127,14 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
 
             _selectedDevice = value;
             OnPropertyChanged();
-            RecomputeReadiness();
 
-            if (!_isSuppressingSelectionSave && value is not null)
+            if (!_isSuppressingSelectionSave)
             {
-                _ = PersistSelectedDeviceAsync(value.DeviceId);
+                RecomputeReadiness();
+                if (value is not null)
+                {
+                    _ = PersistSelectedDeviceAsync(value.DeviceId);
+                }
             }
         }
     }
@@ -217,7 +231,9 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
 
     private async Task RefreshLiveStatusAndPrerequisitesAsync()
     {
-        if (_internetManager.CurrentSnapshot.IsWebSocketAuthenticated)
+        var effective = await _serviceBridge.RefreshAsync();
+        if (effective.OperatingMode == PhoneKeyOperatingMode.DesktopMode &&
+            _internetManager.CurrentSnapshot.IsWebSocketAuthenticated)
         {
             try
             {
@@ -239,7 +255,8 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
 
         _lastStoreIntegrityOk = await _deviceStore.VerifyStoreIntegrityAsync();
         var devices = _lastStoreIntegrityOk ? await _deviceStore.GetAllAsync() : Array.Empty<RegisteredDevice>();
-        var netSnap = _internetManager.CurrentSnapshot;
+        var effective = _serviceBridge.CurrentState;
+        var netSnap = effective.ConnectionSnapshot;
 
         var chosen = AuthenticationPrerequisiteEvaluator.SelectBestSmartphone(
             devices,
@@ -264,7 +281,7 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         }
 
         RecomputeReadiness();
-        ApplyWorkflowSnapshot(_internetManager.CurrentRemoteAuthWorkflow);
+        ApplyWorkflowSnapshot(effective.AuthWorkflow);
         UpdateChallengeCountdown();
 
         var recent = await _activityHistory.GetRecentAsync(50);
@@ -291,15 +308,18 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
 
     private void RecomputeReadiness()
     {
-        var netSnap = _internetManager.CurrentSnapshot;
-        bool hasActive = _internetManager.HasActiveRemoteAuthentication;
+        var effective = _serviceBridge.CurrentState;
+        var netSnap = effective.ConnectionSnapshot;
+        bool hasActive = _serviceBridge.HasActiveRemoteAuthentication;
+        bool isServiceMode = effective.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode;
 
         var report = AuthenticationPrerequisiteEvaluator.Evaluate(
             netSnap,
             _lastStoreIntegrityOk,
             _selectedDevice,
             hasActive,
-            _isRequestPending);
+            _isRequestPending,
+            effective.OperatingMode);
 
         PrerequisiteReport = report;
 
@@ -323,26 +343,27 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
 
         ConnectionStatus = report.ConnectionSummary;
         CanRequestRealFingerprint = report.RequestCommandEnabled;
-        CanCancelRequest = hasActive || _isRequestPending || (_authEngine.CurrentChallenge is not null &&
+        CanCancelRequest = hasActive || _isRequestPending || (!isServiceMode && _authEngine.CurrentChallenge is not null &&
             _authEngine.CurrentState is AuthenticationState.AuthenticationRequested or AuthenticationState.WaitingForPhoneApproval);
 
         if (!hasActive && !_isRequestPending &&
-            _internetManager.CurrentRemoteAuthWorkflow.State == AuthenticationState.Idle &&
-            _authEngine.CurrentState == AuthenticationState.Idle)
+            effective.AuthWorkflow.State == AuthenticationState.Idle &&
+            (isServiceMode || _authEngine.CurrentState == AuthenticationState.Idle))
         {
             EngineStatus = report.RequestCommandEnabled ? "Ready" : FormatFriendlyState(_authEngine.CurrentState, false);
+            string routeNote = isServiceMode ? "via Background Service IPC" : "via Desktop Relay";
             WorkflowDetail = report.RequestCommandEnabled && _selectedDevice is not null
-                ? $"Ready to request fingerprint authorization from {_selectedDevice.Name} ({_selectedDevice.DeviceId}). Windows unlock integration is not implemented."
+                ? $"Ready to request fingerprint authorization from {_selectedDevice.Name} ({_selectedDevice.DeviceId}) {routeNote}. Windows unlock integration is not implemented."
                 : report.BlockingReason;
         }
 
-        LogPrerequisiteDiagnosticsIfChanged(report);
+        LogPrerequisiteDiagnosticsIfChanged(report, effective.OperatingMode);
     }
 
-    private void LogPrerequisiteDiagnosticsIfChanged(AuthenticationPrerequisiteReport r)
+    private void LogPrerequisiteDiagnosticsIfChanged(AuthenticationPrerequisiteReport r, PhoneKeyOperatingMode mode)
     {
         string sig =
-            $"BackendAuth={r.BackendAuthenticated}|WinReg={r.WindowsRegistrationValid}|StoreOk={r.TrustedStoreIntegrityVerified}|" +
+            $"Mode={mode}|BackendAuth={r.BackendAuthenticated}|WinReg={r.WindowsRegistrationValid}|StoreOk={r.TrustedStoreIntegrityVerified}|" +
             $"Device={r.SelectedDeviceId ?? "none"}|Online={r.SmartphoneOnline}|Enabled={r.SmartphoneEnabled}|" +
             $"KeyPinned={r.PublicKeyPinned}|BioKey={r.BiometricSigningKeyEnrolled}|Proto={r.LiveProtocolSupported}|" +
             $"ActiveChallenge={r.ActiveChallengeInProgress}|CmdEnabled={r.RequestCommandEnabled}|Reason={r.BlockingReason}";
@@ -388,7 +409,7 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
 
         try
         {
-            var workflow = await _internetManager.RequestRemoteFingerprintAuthenticationAsync(
+            var workflow = await _serviceBridge.RequestFingerprintAuthenticationAsync(
                 _selectedDevice.DeviceId,
                 AuthenticationPurpose.WorkstationUnlock);
 
@@ -437,8 +458,8 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
     {
         try
         {
-            bool cancelled = await _internetManager.CancelActiveRemoteAuthenticationAsync("Cancelled by Windows user");
-            if (!cancelled)
+            bool cancelled = await _serviceBridge.CancelActiveAuthenticationAsync("Cancelled by Windows user");
+            if (!cancelled && _serviceBridge.CurrentState.OperatingMode == PhoneKeyOperatingMode.DesktopMode)
             {
                 _authEngine.CancelActiveAuthentication();
             }
@@ -577,58 +598,33 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
 
     private void UpdateChallengeCountdown()
     {
-        var wf = _internetManager.CurrentRemoteAuthWorkflow;
-        if (wf.IsInProgress && wf.ExpiresAtUtc is { } wfExp && wf.ChallengeId is not null)
+        var effective = _serviceBridge.CurrentState;
+        var wf = effective.AuthWorkflow;
+        bool isServiceMode = effective.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode;
+        var now = DateTimeOffset.UtcNow;
+
+        if (wf.IsInProgress && wf.ExpiresAtUtc is { } wfExp && wfExp <= now)
         {
-            var remaining = wfExp - DateTimeOffset.UtcNow;
-            if (remaining <= TimeSpan.Zero)
-            {
-                CurrentChallengeStatus = $"Challenge {wf.ChallengeId} expired";
-                CountdownText = "Challenge Expired (0s)";
-                CanCancelRequest = false;
-                _ = _internetManager.CheckAndExpireActiveRemoteAuthenticationAsync();
-            }
-            else
-            {
-                CurrentChallengeStatus = $"Active Live Challenge: {wf.ChallengeId} ({wf.TargetDeviceName})";
-                CountdownText = $"{(int)Math.Ceiling(remaining.TotalSeconds)}s remaining";
-                CanCancelRequest = true;
-            }
-            return;
+            _ = _serviceBridge.CheckAndExpireActiveAuthenticationAsync();
         }
 
-        var ch = _authEngine.CurrentChallenge;
-        if (ch is null)
-        {
-            CurrentChallengeStatus = "No active challenge";
-            CountdownText = "--";
-            CanCancelRequest = false;
-            return;
-        }
+        var (challengeStatus, countdown, canCancel) = AuthenticationPrerequisiteEvaluator.FormatChallengeDisplay(
+            wf,
+            isServiceMode ? null : _authEngine.CurrentChallenge,
+            isServiceMode ? null : _authEngine.LastCompletedChallenge,
+            isServiceMode ? wf.State : _authEngine.CurrentState,
+            now);
 
-        if (_authEngine.CurrentState is AuthenticationState.AuthenticationCancelled or AuthenticationState.AuthorizationVerified or AuthenticationState.AuthorizationRejected or AuthenticationState.ConnectionLost)
-        {
-            CanCancelRequest = false;
-            CountdownText = FormatFriendlyState(_authEngine.CurrentState, false);
-            return;
-        }
+        CurrentChallengeStatus = challengeStatus;
+        CountdownText = countdown;
+        CanCancelRequest = canCancel;
 
-        var localRem = ch.GetRemainingLifetime(DateTimeOffset.UtcNow);
-        if (localRem <= TimeSpan.Zero)
+        if (!canCancel &&
+            !isServiceMode &&
+            _authEngine.CurrentChallenge is null &&
+            _authEngine.CurrentState is AuthenticationState.AuthenticationRequested or AuthenticationState.WaitingForPhoneApproval)
         {
-            CurrentChallengeStatus = $"Challenge {ch.ChallengeId} expired";
-            CountdownText = "Challenge Expired (0s)";
-            CanCancelRequest = false;
-            if (_authEngine.CurrentState is AuthenticationState.AuthenticationRequested or AuthenticationState.WaitingForPhoneApproval)
-            {
-                EngineStatus = "Challenge Expired";
-            }
-        }
-        else
-        {
-            CurrentChallengeStatus = $"Active Challenge: {ch.ChallengeId}";
-            CountdownText = $"{(int)Math.Ceiling(localRem.TotalSeconds)}s remaining";
-            CanCancelRequest = true;
+            EngineStatus = "Challenge Expired";
         }
     }
 

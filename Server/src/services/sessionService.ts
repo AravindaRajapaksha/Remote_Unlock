@@ -215,6 +215,7 @@ export class SessionService {
 
     return {
       sessionId: session.id,
+      expiresAt: session.expiresAt,
       device: session.device,
       owner: session.device.owner,
     };

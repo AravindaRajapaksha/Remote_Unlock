@@ -3,23 +3,32 @@ import path from 'node:path';
 import { PrismaClient } from '@prisma/client';
 
 /**
- * Ensures parent directories exist for file-based SQLite URLs (e.g. file:./phonekey.db
- * or file:../data/phonekey.db, resolved relative to prisma/schema.prisma per Prisma conventions).
+ * Resolves a Prisma file-based SQLite URL (e.g. file:./phonekey.db or file:/var/lib/phonekey/phonekey.db)
+ * to its concrete filesystem path, following Prisma's convention of resolving relative paths from prisma/.
  */
-export function ensureSqliteDirectoryExists(databaseUrl: string): void {
+export function resolveSqliteFilePath(databaseUrl: string): string | null {
   if (!databaseUrl.startsWith('file:')) {
-    return;
+    return null;
   }
 
   const rawFilePath = databaseUrl.slice('file:'.length).split('?')[0] ?? '';
   if (!rawFilePath || rawFilePath === ':memory:') {
-    return;
+    return null;
   }
 
-  const resolved = path.isAbsolute(rawFilePath)
-    ? rawFilePath
+  return path.isAbsolute(rawFilePath)
+    ? path.resolve(rawFilePath)
     : path.resolve(process.cwd(), 'prisma', rawFilePath);
+}
 
+/**
+ * Ensures parent directories exist for file-based SQLite URLs.
+ */
+export function ensureSqliteDirectoryExists(databaseUrl: string): void {
+  const resolved = resolveSqliteFilePath(databaseUrl);
+  if (!resolved) {
+    return;
+  }
   fs.mkdirSync(path.dirname(resolved), { recursive: true });
 }
 
@@ -38,10 +47,16 @@ export function createPrismaClient(databaseUrl?: string): PrismaClient {
  * - WAL journal mode for safe concurrent reads/writes
  * - busy_timeout to handle short concurrent write bursts (e.g. replay races) cleanly
  * - foreign_keys = ON to enforce relational integrity and cascading revocations
+ * - synchronous = FULL (production crash durability) or NORMAL (local development)
  */
-export async function configureSqlitePragmas(prisma: PrismaClient): Promise<void> {
+export async function configureSqlitePragmas(
+  prisma: PrismaClient,
+  synchronousMode: 'NORMAL' | 'FULL' = 'NORMAL',
+): Promise<void> {
   await prisma.$queryRawUnsafe('PRAGMA journal_mode = WAL;');
   await prisma.$queryRawUnsafe('PRAGMA busy_timeout = 5000;');
   await prisma.$executeRawUnsafe('PRAGMA foreign_keys = ON;');
-  await prisma.$executeRawUnsafe('PRAGMA synchronous = NORMAL;');
+  await prisma.$executeRawUnsafe(
+    synchronousMode === 'FULL' ? 'PRAGMA synchronous = FULL;' : 'PRAGMA synchronous = NORMAL;',
+  );
 }

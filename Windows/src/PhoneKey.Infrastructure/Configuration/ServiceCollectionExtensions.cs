@@ -3,8 +3,10 @@ using Microsoft.Extensions.Logging;
 using PhoneKey.Core.Authentication;
 using PhoneKey.Core.Cryptography;
 using PhoneKey.Core.Interfaces;
+using PhoneKey.Core.Models;
 using PhoneKey.Infrastructure.Bluetooth;
 using PhoneKey.Infrastructure.Internet;
+using PhoneKey.Infrastructure.Ipc;
 using PhoneKey.Infrastructure.Logging;
 using PhoneKey.Infrastructure.Storage;
 using PhoneKey.Infrastructure.System;
@@ -31,6 +33,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<ITrustedDeviceStore, IntegrityProtectedTrustedDeviceStore>();
         services.AddSingleton<ISettingsStore, JsonSettingsStore>();
         services.AddSingleton<IActivityHistoryStore, JsonActivityHistoryStore>();
+        services.AddSingleton<StartupDiagnosticLogger>();
         services.AddSingleton<ILoggerProvider>(sp => new FileLoggerProvider(sp.GetRequiredService<AppDataPaths>()));
         services.AddSingleton<DiagnosticsExporter>();
 
@@ -47,31 +50,50 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IPhoneKeyTransport, PendingPhoneKeyTransport>();
         services.AddSingleton<IPairingService, PendingPairingService>();
 
-        // Production AuthenticationEngine (strictly rejects simulated devices & purposes)
-        services.AddSingleton<AuthenticationEngine>(sp =>
-        {
-            var settings = sp.GetRequiredService<ISettingsStore>().LoadAsync().GetAwaiter().GetResult();
-            return new AuthenticationEngine(
-                sp.GetRequiredService<ChallengeManager>(),
-                sp.GetRequiredService<ITrustedDeviceStore>(),
-                sp.GetRequiredService<ISignatureVerificationService>(),
-                sp.GetRequiredService<IClock>(),
-                sp.GetRequiredService<IPhoneKeyTransport>(),
-                sp.GetRequiredService<IActivityHistoryStore>(),
-                sp.GetService<ILogger<AuthenticationEngine>>(),
-                isSimulationEngine: false,
-                requestCooldown: TimeSpan.FromSeconds(settings.AuthRequestCooldownSeconds));
-        });
+        // Production AuthenticationEngine (strictly rejects simulated devices & purposes).
+        // CRITICAL: Never perform synchronous .GetAwaiter().GetResult() I/O inside a DI factory,
+        // because resolving on the WPF STA UI thread deadlocks DispatcherSynchronizationContext.
+        // Persisted AuthRequestCooldownSeconds is applied asynchronously in MainViewModel.InitializeAsync().
+        services.AddSingleton<AuthenticationEngine>(sp => new AuthenticationEngine(
+            sp.GetRequiredService<ChallengeManager>(),
+            sp.GetRequiredService<ITrustedDeviceStore>(),
+            sp.GetRequiredService<ISignatureVerificationService>(),
+            sp.GetRequiredService<IClock>(),
+            sp.GetRequiredService<IPhoneKeyTransport>(),
+            sp.GetRequiredService<IActivityHistoryStore>(),
+            sp.GetService<ILogger<AuthenticationEngine>>(),
+            isSimulationEngine: false,
+            requestCooldown: TimeSpan.FromSeconds(new AppSettings().AuthRequestCooldownSeconds)));
         services.AddSingleton<IAuthenticationEngine>(sp => sp.GetRequiredService<AuthenticationEngine>());
 
-        // Phase 04 Internet Transport, Device Identity, Session Management & QR Pairing
+        // Phase 04/08A Internet Transport, Local Wi-Fi Pinned TLS, Device Identity, Session Management & QR Pairing
+        services.AddSingleton<FileBackedLocalTlsPinProvider>();
+        services.AddSingleton<ILocalWifiServerMonitor>(_ => new LocalWifiServerMonitor());
         services.AddSingleton<IWindowsDeviceIdentityStore, WindowsDeviceIdentityStore>();
         services.AddSingleton<IInternetSessionStore, DpapiSessionTokenStore>();
-        services.AddSingleton<IBackendApiClient, PhoneKeyBackendApiClient>();
-        services.AddSingleton<IPhoneKeyWebSocketClient, PhoneKeyWebSocketClient>();
+        services.AddSingleton<IBackendApiClient>(sp =>
+        {
+            var pinProvider = sp.GetRequiredService<FileBackedLocalTlsPinProvider>();
+            return new PhoneKeyBackendApiClient(customHandler: null, localTlsContextProvider: pinProvider.GetCurrentContext);
+        });
+        services.AddSingleton<IPhoneKeyWebSocketClient>(sp =>
+        {
+            var pinProvider = sp.GetRequiredService<FileBackedLocalTlsPinProvider>();
+            return new PhoneKeyWebSocketClient(
+                sp.GetService<ILogger<PhoneKeyWebSocketClient>>(),
+                pinProvider.GetCurrentContext);
+        });
         services.AddSingleton<IConnectionOwnershipCoordinator, ConnectionOwnershipCoordinator>();
         services.AddSingleton<IInternetConnectionManager, InternetConnectionManager>();
         services.AddSingleton<IInternetPairingService, InternetPairingService>();
+
+        // Phase 07/07C Secure Background Service IPC, Operating Mode Bridge & Read-Only Host Diagnostics
+        services.AddSingleton<IIpcCallerAuthorizer>(_ => new IpcCallerAuthorizer());
+        services.AddSingleton<IBackgroundAuthenticationCoordinator, BackgroundAuthenticationCoordinator>();
+        services.AddSingleton(_ => new SecureNamedPipeIpcClient(PhoneKeyIpcConstants.AuthServicePipeName));
+        services.AddSingleton<ISecureIpcClient>(sp => sp.GetRequiredService<SecureNamedPipeIpcClient>());
+        services.AddSingleton<IDesktopServiceBridge, DesktopServiceBridge>();
+        services.AddSingleton<IWindowsIntegrationDiagnosticsService, WindowsIntegrationDiagnosticsService>();
 
         return services;
     }

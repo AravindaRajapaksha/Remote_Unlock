@@ -2,6 +2,7 @@ import type { PrismaClient } from '@prisma/client';
 import type { Logger } from 'pino';
 import type { AuthRelayService } from '../authentication/authRelayService.js';
 import type { AppConfig } from '../config/env.js';
+import type { EnrollmentTokenService } from './enrollmentTokenService.js';
 
 export class CleanupService {
   private timer: NodeJS.Timeout | null = null;
@@ -14,6 +15,7 @@ export class CleanupService {
     private readonly onAuthSessionsExpired?: (
       expired: Array<{ authSessionId: string; windowsDeviceId: string; androidDeviceId: string }>,
     ) => void,
+    private readonly enrollmentTokens?: EnrollmentTokenService,
   ) {}
 
   start(): void {
@@ -74,6 +76,8 @@ export class CleanupService {
       await this.prisma.securityEvent.deleteMany({
         where: { createdAt: { lt: activityCutoff } },
       });
+
+      await this.enrollmentTokens?.pruneExpiredTokens();
     } catch (err) {
       this.logger.warn({ err }, 'Background cleanup cycle encountered an error');
     }

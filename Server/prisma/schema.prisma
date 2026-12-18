@@ -65,8 +65,27 @@ model Owner {
   deviceLinks     DeviceLink[]
   pairingSessions PairingSession[]
   authSessions    AuthSession[]
+  enrollmentTokens OwnerEnrollmentToken[]
 
   @@index([ownerKey])
+}
+
+model OwnerEnrollmentToken {
+  id                  String      @id @default(uuid())
+  tokenId             String      @unique
+  ownerId             String
+  tokenHash           String      @unique
+  allowedDeviceType   DeviceType?
+  createdByDeviceId   String
+  expiresAt           DateTime
+  consumedAt          DateTime?
+  consumedByDeviceId  String?
+  createdAt           DateTime    @default(now())
+
+  owner Owner @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, expiresAt])
+  @@index([expiresAt])
 }
 
 model Device {

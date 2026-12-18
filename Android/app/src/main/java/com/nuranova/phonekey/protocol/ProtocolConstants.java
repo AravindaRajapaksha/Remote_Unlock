@@ -51,6 +51,8 @@ public final class ProtocolConstants {
     public static final String WS_DEVICE_CONNECT = "DEVICE_CONNECT";
     public static final String WS_DEVICE_AUTH = "DEVICE_AUTH";
     public static final String WS_DEVICE_AUTH_ACK = "DEVICE_AUTH_ACK";
+    public static final String WS_SESSION_REFRESH = "SESSION_REFRESH";
+    public static final String WS_SESSION_REFRESH_ACK = "SESSION_REFRESH_ACK";
     public static final String WS_HEARTBEAT = "HEARTBEAT";
     public static final String WS_HEARTBEAT_ACK = "HEARTBEAT_ACK";
     public static final String WS_DEVICE_STATUS = "DEVICE_STATUS";
@@ -67,6 +69,7 @@ public final class ProtocolConstants {
             new HashSet<>(Arrays.asList(
                     WS_DEVICE_CONNECT,
                     WS_DEVICE_AUTH_ACK,
+                    WS_SESSION_REFRESH_ACK,
                     WS_HEARTBEAT_ACK,
                     WS_DEVICE_STATUS,
                     WS_PAIRING_NOTIFICATION,

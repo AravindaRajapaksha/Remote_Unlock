@@ -1,5 +1,8 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -29,7 +32,9 @@ public sealed class PhoneKeyBackendApiClient : IBackendApiClient, IDisposable
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
 
-    public PhoneKeyBackendApiClient(HttpMessageHandler? customHandler = null)
+    public PhoneKeyBackendApiClient(
+        HttpMessageHandler? customHandler = null,
+        Func<LocalTlsPinContext>? localTlsContextProvider = null)
     {
         if (customHandler is not null)
         {
@@ -38,10 +43,54 @@ public sealed class PhoneKeyBackendApiClient : IBackendApiClient, IDisposable
         }
         else
         {
+            var sslOptions = new SslClientAuthenticationOptions
+            {
+                // Strictly enforce TLS 1.2 / 1.3 with standard OS CA & hostname validation (never bypassed)
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                CertificateRevocationCheckMode = X509RevocationMode.Online
+            };
+
+            if (localTlsContextProvider is not null)
+            {
+                sslOptions.RemoteCertificateValidationCallback = (sender, cert, _, sslPolicyErrors) =>
+                {
+                    if (sslPolicyErrors == SslPolicyErrors.None)
+                    {
+                        return true;
+                    }
+
+                    string? targetHost = (sender as SslStream)?.TargetHostName;
+                    X509Certificate2? cert2 = cert as X509Certificate2;
+                    bool createdTemp = false;
+                    if (cert2 is null && cert is not null)
+                    {
+                        cert2 = new X509Certificate2(cert);
+                        createdTemp = true;
+                    }
+
+                    try
+                    {
+                        return LocalTlsTrustValidator.ValidateServerCertificate(
+                            targetHost,
+                            cert2,
+                            sslPolicyErrors,
+                            localTlsContextProvider());
+                    }
+                    finally
+                    {
+                        if (createdTemp)
+                        {
+                            cert2?.Dispose();
+                        }
+                    }
+                };
+            }
+
             var handler = new SocketsHttpHandler
             {
                 PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-                AllowAutoRedirect = false
+                AllowAutoRedirect = false,
+                SslOptions = sslOptions
             };
             _httpClient = new HttpClient(handler, disposeHandler: true);
             _ownsHttpClient = true;
@@ -93,7 +142,8 @@ public sealed class PhoneKeyBackendApiClient : IBackendApiClient, IDisposable
         string nonceBase64,
         string proofOfPossessionSignatureBase64,
         TimeSpan timeout,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? enrollmentToken = null)
     {
         var payload = new
         {
@@ -108,13 +158,21 @@ public sealed class PhoneKeyBackendApiClient : IBackendApiClient, IDisposable
             proofOfPossessionSignatureBase64
         };
 
+        var extraHeaders = string.IsNullOrWhiteSpace(enrollmentToken)
+            ? null
+            : new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["X-PhoneKey-Enrollment-Token"] = enrollmentToken.Trim()
+            };
+
         var (status, body) = await SendJsonAsync(
             HttpMethod.Post,
             BuildEndpoint(baseUri, "/devices/register"),
             payload,
             bearerToken: null,
             timeout,
-            cancellationToken);
+            cancellationToken,
+            extraHeaders);
 
         EnsureSuccess(status, body);
         var dto = DeserializeStrict<RegisterDeviceResponseDto>(body);
@@ -436,12 +494,21 @@ public sealed class PhoneKeyBackendApiClient : IBackendApiClient, IDisposable
         object? bodyObject,
         string? bearerToken,
         TimeSpan timeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, string>? extraHeaders = null)
     {
         using var request = new HttpRequestMessage(method, requestUri);
         if (!string.IsNullOrWhiteSpace(bearerToken))
         {
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+        }
+
+        if (extraHeaders is not null)
+        {
+            foreach (var kvp in extraHeaders)
+            {
+                request.Headers.TryAddWithoutValidation(kvp.Key, kvp.Value);
+            }
         }
 
         if (bodyObject is not null)

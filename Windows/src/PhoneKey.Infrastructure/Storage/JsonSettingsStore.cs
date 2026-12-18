@@ -26,7 +26,7 @@ public sealed class JsonSettingsStore : ISettingsStore
 
     public async Task<AppSettings> LoadAsync(CancellationToken cancellationToken = default)
     {
-        await _gate.WaitAsync(cancellationToken);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (!File.Exists(_paths.SettingsFilePath))
@@ -36,7 +36,7 @@ public sealed class JsonSettingsStore : ISettingsStore
                 return defaults;
             }
 
-            string json = await File.ReadAllTextAsync(_paths.SettingsFilePath, Encoding.UTF8, cancellationToken);
+            string json = await File.ReadAllTextAsync(_paths.SettingsFilePath, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
             var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
             settings.Normalize();
             return settings;
@@ -58,12 +58,12 @@ public sealed class JsonSettingsStore : ISettingsStore
         ArgumentNullException.ThrowIfNull(settings);
         settings.Normalize();
 
-        await _gate.WaitAsync(cancellationToken);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             string json = JsonSerializer.Serialize(settings, JsonOptions);
             string tempPath = _paths.SettingsFilePath + ".tmp";
-            await File.WriteAllTextAsync(tempPath, json, Encoding.UTF8, cancellationToken);
+            await File.WriteAllTextAsync(tempPath, json, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
             File.Move(tempPath, _paths.SettingsFilePath, overwrite: true);
         }
         finally

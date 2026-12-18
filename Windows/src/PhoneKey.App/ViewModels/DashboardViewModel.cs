@@ -23,8 +23,11 @@ public sealed class DashboardViewModel : ViewModelBase
     private readonly IPhoneKeyTransport _transport;
     private readonly ISettingsStore _settingsStore;
     private readonly IInternetConnectionManager _internetManager;
+    private readonly IDesktopServiceBridge _serviceBridge;
     private readonly IWindowsDeviceIdentityStore _identityStore;
+    private readonly IWindowsIntegrationDiagnosticsService _integrationDiagnostics;
     private readonly Action<string> _navigate;
+    private int _refreshingGuard;
 
     // Header & computer info
     private string _computerName = string.Empty;
@@ -63,10 +66,12 @@ public sealed class DashboardViewModel : ViewModelBase
     private string _proximitySignalText = "Unavailable";
     private string _proximityAvailabilityText = "Bluetooth unavailable — Internet connection supported.";
 
-    // Windows integration
-    private string _windowsIntegrationStatus = "Windows unlock integration is not implemented.";
-    private string _credentialProviderStatus = "Not Installed (Deferred to reviewed later phase)";
-    private string _developmentPhaseStatus = "Phase 06 — Live Remote Fingerprint Authorization (Windows ↔ Relay ↔ Android)";
+    // Windows integration (Phase 07 truthful indicators — NEVER displays "Windows Unlock Ready")
+    private string _windowsIntegrationStatus = "Not Implemented — Remote Cryptographic Authorization Only (windowsUnlockAuthority: false)";
+    private string _backgroundServiceStatus = "Checking local IPC...";
+    private string _credentialProviderStatus = "Unregistered on Host (Isolated Prototype — Safe)";
+    private string _authenticationCompatibilityStatus = "Inspecting host account & LSA compatibility...";
+    private string _recoveryReadinessStatus = "Inspecting Windows sign-in providers...";
 
     public DashboardViewModel(
         ISystemInfoProvider systemInfoProvider,
@@ -76,7 +81,9 @@ public sealed class DashboardViewModel : ViewModelBase
         IPhoneKeyTransport transport,
         ISettingsStore settingsStore,
         IInternetConnectionManager internetManager,
+        IDesktopServiceBridge serviceBridge,
         IWindowsDeviceIdentityStore identityStore,
+        IWindowsIntegrationDiagnosticsService integrationDiagnostics,
         Action<string> navigate)
     {
         _systemInfoProvider = systemInfoProvider;
@@ -86,10 +93,12 @@ public sealed class DashboardViewModel : ViewModelBase
         _transport = transport;
         _settingsStore = settingsStore;
         _internetManager = internetManager;
+        _serviceBridge = serviceBridge;
         _identityStore = identityStore;
+        _integrationDiagnostics = integrationDiagnostics;
         _navigate = navigate;
 
-        RefreshCommand = new AsyncRelayCommand(RefreshAsync);
+        RefreshCommand = new AsyncRelayCommand(RefreshWithBridgeSyncAsync);
         OpenConnectionsCommand = new RelayCommand(() => _navigate("Connections"));
         ManageDevicesCommand = new RelayCommand(() => _navigate("Devices"));
         TestAuthEngineCommand = new RelayCommand(() => _navigate("Authentication"));
@@ -97,19 +106,25 @@ public sealed class DashboardViewModel : ViewModelBase
         OpenSettingsCommand = new RelayCommand(() => _navigate("Settings"));
         RequestFingerprintCommand = new AsyncRelayCommand(RequestLiveFingerprintFromDashboardAsync, () => CanRequestFingerprint);
 
-        _authEngine.StateChanged += (_, state) => Dispatch(() => AuthStateText = FormatAuthState(state));
-        _bluetoothScanner.CapabilityChanged += (_, cap) => Dispatch(() => ApplyBluetoothCapability(cap));
-        _internetManager.SnapshotChanged += (_, snap) => Dispatch(() => { ApplyInternetSnapshot(snap); _ = RefreshAsync(); });
-        _internetManager.PairedDeviceStatusChanged += (_, _) => Dispatch(() => _ = RefreshAsync());
-        _internetManager.RemoteAuthWorkflowChanged += (_, wf) => Dispatch(() =>
+        _authEngine.StateChanged += (_, state) => Dispatch(() =>
         {
-            AuthStateText = wf.StatusTitle;
-            if (wf.LastOutcome is { } o)
+            if (_serviceBridge.CurrentState.OperatingMode == PhoneKeyOperatingMode.DesktopMode)
             {
-                LastVerificationResultText = $"{o.Status}: {o.Message}";
+                AuthStateText = FormatAuthState(state);
             }
+        });
+        _bluetoothScanner.CapabilityChanged += (_, cap) => Dispatch(() => ApplyBluetoothCapability(cap));
+        _serviceBridge.StateChanged += (_, state) => Dispatch(() =>
+        {
+            ApplyEffectiveState(state);
             _ = RefreshAsync();
         });
+    }
+
+    private async Task RefreshWithBridgeSyncAsync()
+    {
+        await _serviceBridge.RefreshAsync();
+        await RefreshAsync();
     }
 
     public string ComputerName { get => _computerName; private set => SetProperty(ref _computerName, value); }
@@ -155,8 +170,10 @@ public sealed class DashboardViewModel : ViewModelBase
     public string ProximityAvailabilityText { get => _proximityAvailabilityText; private set => SetProperty(ref _proximityAvailabilityText, value); }
 
     public string WindowsIntegrationStatus { get => _windowsIntegrationStatus; private set => SetProperty(ref _windowsIntegrationStatus, value); }
+    public string BackgroundServiceStatus { get => _backgroundServiceStatus; private set => SetProperty(ref _backgroundServiceStatus, value); }
     public string CredentialProviderStatus { get => _credentialProviderStatus; private set => SetProperty(ref _credentialProviderStatus, value); }
-    public string DevelopmentPhaseStatus { get => _developmentPhaseStatus; private set => SetProperty(ref _developmentPhaseStatus, value); }
+    public string AuthenticationCompatibilityStatus { get => _authenticationCompatibilityStatus; private set => SetProperty(ref _authenticationCompatibilityStatus, value); }
+    public string RecoveryReadinessStatus { get => _recoveryReadinessStatus; private set => SetProperty(ref _recoveryReadinessStatus, value); }
 
     public AsyncRelayCommand RefreshCommand { get; }
     public RelayCommand OpenConnectionsCommand { get; }
@@ -168,95 +185,155 @@ public sealed class DashboardViewModel : ViewModelBase
 
     public async Task RefreshAsync()
     {
-        var sys = _systemInfoProvider.GetSystemInfo();
-        ComputerName = sys.ComputerName;
-        WindowsVersion = sys.WindowsVersion;
-        SystemArchitecture = sys.SystemArchitecture;
-        ApplicationVersion = $"v{sys.ApplicationVersion}";
-
-        var settings = await _settingsStore.LoadAsync();
-        ConnectionModeText = ConnectionsViewModel.FormatConnectionMode(settings.ConnectionMode);
-        ServerAddressText = string.IsNullOrWhiteSpace(settings.ServerBaseUrl) ? "Not Configured" : settings.ServerBaseUrl;
-
-        var identity = await _identityStore.LoadExistingIdentityAsync();
-        ApplyInternetSnapshot(_internetManager.CurrentSnapshot, identity);
-
-        var bt = await _bluetoothScanner.GetCapabilityStatusAsync();
-        ApplyBluetoothCapability(bt);
-
-        bool storeIntegrityOk = await _deviceStore.VerifyStoreIntegrityAsync();
-        if (!storeIntegrityOk)
+        if (Interlocked.Exchange(ref _refreshingGuard, 1) != 0)
         {
-            RegisteredPhoneName = "Store Integrity Failure";
-            SmartphonePairedStatus = "Integrity Check Failed (Fail-Closed)";
-            SmartphoneOnlineStatus = "Blocked";
-            PublicKeyStatusText = "Blocked — unauthorized file modification detected";
-            CanRequestFingerprint = false;
             return;
         }
 
-        var devices = await _deviceStore.GetAllAsync();
-        var snap = _internetManager.CurrentSnapshot;
-        var primary = AuthenticationPrerequisiteEvaluator.SelectBestSmartphone(
-            devices,
-            settings.SelectedRegisteredDeviceId,
-            snap.OnlinePairedSmartphoneIds);
-        if (primary is null)
+        try
         {
-            RegisteredPhoneName = "Not Paired";
-            SmartphonePairedStatus = "Not Paired";
-            SmartphoneOnlineStatus = "Not Paired";
-            PublicKeyStatusText = "No Smartphone Public Key Pinned";
+            var sys = _systemInfoProvider.GetSystemInfo();
+            ComputerName = sys.ComputerName;
+            WindowsVersion = sys.WindowsVersion;
+            SystemArchitecture = sys.SystemArchitecture;
+            ApplicationVersion = $"v{sys.ApplicationVersion}";
+
+            var settings = await _settingsStore.LoadAsync();
+            var effective = _serviceBridge.CurrentState;
+            var snap = effective.ConnectionSnapshot;
+            ServerAddressText = string.IsNullOrWhiteSpace(snap.ServerBaseUrl)
+                ? (string.IsNullOrWhiteSpace(settings.ServerBaseUrl) ? "Not Configured" : settings.ServerBaseUrl)
+                : snap.ServerBaseUrl;
+
+            var identity = await _identityStore.LoadExistingIdentityAsync();
+            ApplyEffectiveState(effective, identity);
+
+            try
+            {
+                var bt = await _bluetoothScanner.GetCapabilityStatusAsync();
+                ApplyBluetoothCapability(bt);
+            }
+            catch
+            {
+                BluetoothAvailability = "Bluetooth unavailable — Internet connection supported.";
+                BluetoothScanningStatus = "Inactive (Optional)";
+                ProximityAvailabilityText = "Bluetooth unavailable — Internet connection supported.";
+            }
+
+            try
+            {
+                using var diagCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                var integration = await _integrationDiagnostics.GetIntegrationStatusAsync(diagCts.Token);
+                WindowsIntegrationStatus = integration.WindowsAuthenticationIntegration;
+                BackgroundServiceStatus = integration.BackgroundServiceStatus;
+                CredentialProviderStatus = integration.CredentialProviderStatus;
+                AuthenticationCompatibilityStatus = integration.AuthenticationCompatibility;
+                RecoveryReadinessStatus = integration.RecoveryReadiness;
+            }
+            catch
+            {
+                WindowsIntegrationStatus = "Not Implemented — Remote Cryptographic Authorization Only (windowsUnlockAuthority: false)";
+                BackgroundServiceStatus = "Stopped / Not Running (IPC Unavailable)";
+                CredentialProviderStatus = "Unregistered on Host (Safe)";
+                AuthenticationCompatibilityStatus = "Host diagnostics timed out — retry Refresh.";
+                RecoveryReadinessStatus = "Standard Windows sign-in methods preserved.";
+            }
+
+            bool storeIntegrityOk = await _deviceStore.VerifyStoreIntegrityAsync();
+            if (!storeIntegrityOk)
+            {
+                RegisteredPhoneName = "Store Integrity Failure";
+                SmartphonePairedStatus = "Integrity Check Failed (Fail-Closed)";
+                SmartphoneOnlineStatus = "Blocked";
+                PublicKeyStatusText = "Blocked — unauthorized file modification detected";
+                CanRequestFingerprint = false;
+                return;
+            }
+
+            var devices = await _deviceStore.GetAllAsync();
+            var primary = AuthenticationPrerequisiteEvaluator.SelectBestSmartphone(
+                devices,
+                settings.SelectedRegisteredDeviceId,
+                snap.OnlinePairedSmartphoneIds);
+            if (primary is null)
+            {
+                RegisteredPhoneName = "Not Paired";
+                SmartphonePairedStatus = "Not Paired";
+                SmartphoneOnlineStatus = "Not Paired";
+                PublicKeyStatusText = "No Smartphone Public Key Pinned";
+            }
+            else
+            {
+                RegisteredPhoneName = primary.Name;
+                bool pairedOnServer = snap.PairedSmartphoneIds.Contains(primary.DeviceId, StringComparer.Ordinal);
+                bool onlineOnServer = snap.OnlinePairedSmartphoneIds.Contains(primary.DeviceId, StringComparer.Ordinal);
+
+                SmartphonePairedStatus = primary.IsEnabled
+                    ? (pairedOnServer ? $"Paired ({primary.Name})" : $"Locally Pinned ({primary.Name})")
+                    : $"Disabled ({primary.Name})";
+
+                string onlineQualifier = effective.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode
+                    ? "Online (via Background Service)"
+                    : "Online (Connected to Relay)";
+
+                SmartphoneOnlineStatus = snap.IsWebSocketAuthenticated
+                    ? (onlineOnServer ? onlineQualifier : "Offline")
+                    : "Unknown (Relay Disconnected)";
+
+                PublicKeyStatusText = $"ECDSA P-256 ({primary.PublicKey.FingerprintSha256[..17]}...)";
+            }
+
+            var wf = effective.AuthWorkflow;
+            bool isServiceMode = effective.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode;
+
+            AuthStateText = wf.State != AuthenticationState.Idle
+                ? FormatAuthState(wf.State)
+                : FormatAuthState(_authEngine.CurrentState);
+
+            var activeCh = isServiceMode ? null : _authEngine.CurrentChallenge;
+            var lastCompletedCh = isServiceMode ? null : _authEngine.LastCompletedChallenge;
+            string? lastChallengeId = wf.ChallengeId ?? effective.LastCompletedChallengeId ?? activeCh?.ChallengeId ?? lastCompletedCh?.ChallengeId;
+            DateTimeOffset? lastIssuedUtc = wf.IssuedAtUtc ?? effective.LastCompletedChallengeIssuedAtUtc ?? activeCh?.IssuedAtUtc ?? lastCompletedCh?.IssuedAtUtc;
+
+            LastAuthRequestText = !string.IsNullOrWhiteSpace(lastChallengeId)
+                ? (lastIssuedUtc.HasValue
+                    ? $"{lastChallengeId} ({lastIssuedUtc.Value.ToLocalTime():HH:mm:ss})"
+                    : lastChallengeId)
+                : "None";
+
+            var (_, dashCountdown, _) = AuthenticationPrerequisiteEvaluator.FormatChallengeDisplay(
+                wf,
+                activeCh,
+                lastCompletedCh,
+                isServiceMode ? wf.State : _authEngine.CurrentState,
+                DateTimeOffset.UtcNow);
+            ChallengeExpirationText = dashCountdown == "--" ? "No active challenge" : dashCountdown;
+
+            var outcome = wf.LastOutcome ?? (isServiceMode ? null : _authEngine.LastOutcome);
+            LastVerificationResultText = outcome is not null
+                ? $"{outcome.Status}: {outcome.Message}"
+                : "Not Yet Verified";
+
+            _primaryPairedDeviceId = primary?.DeviceId;
+
+            var prereq = AuthenticationPrerequisiteEvaluator.Evaluate(
+                snap,
+                storeIntegrityOk,
+                primary,
+                _serviceBridge.HasActiveRemoteAuthentication,
+                isRequestInFlight: false,
+                effective.OperatingMode);
+
+            CanRequestFingerprint = prereq.RequestCommandEnabled;
+            string modeHint = isServiceMode ? "via Background Service IPC" : "via Desktop Relay";
+            RequestButtonHint = prereq.RequestCommandEnabled
+                ? $"Ready to request cryptographic fingerprint authorization from {primary!.Name} ({primary.DeviceId}) {modeHint}. (Windows unlock integration is not implemented.)"
+                : prereq.BlockingReason;
         }
-        else
+        finally
         {
-            RegisteredPhoneName = primary.Name;
-            bool pairedOnServer = snap.PairedSmartphoneIds.Contains(primary.DeviceId, StringComparer.Ordinal);
-            bool onlineOnServer = snap.OnlinePairedSmartphoneIds.Contains(primary.DeviceId, StringComparer.Ordinal);
-
-            SmartphonePairedStatus = primary.IsEnabled
-                ? (pairedOnServer ? $"Paired ({primary.Name})" : $"Locally Pinned ({primary.Name})")
-                : $"Disabled ({primary.Name})";
-
-            SmartphoneOnlineStatus = snap.IsWebSocketAuthenticated
-                ? (onlineOnServer ? "Online (Connected to Relay)" : "Offline")
-                : "Unknown (Windows Offline)";
-
-            PublicKeyStatusText = $"ECDSA P-256 ({primary.PublicKey.FingerprintSha256[..17]}...)";
+            Interlocked.Exchange(ref _refreshingGuard, 0);
         }
-
-        AuthStateText = FormatAuthState(_authEngine.CurrentState);
-        if (_authEngine.CurrentChallenge is { } ch)
-        {
-            LastAuthRequestText = $"{ch.ChallengeId} ({ch.IssuedAtUtc.ToLocalTime():HH:mm:ss})";
-            var rem = ch.GetRemainingLifetime(DateTimeOffset.UtcNow);
-            ChallengeExpirationText = rem > TimeSpan.Zero
-                ? $"Active — expires in {(int)Math.Ceiling(rem.TotalSeconds)}s"
-                : "Expired";
-        }
-
-        if (_authEngine.LastOutcome is { } outcome)
-        {
-            LastVerificationResultText = $"{outcome.Status}: {outcome.Message}";
-        }
-        else
-        {
-            LastVerificationResultText = "Not Yet Verified";
-        }
-
-        _primaryPairedDeviceId = primary?.DeviceId;
-
-        var prereq = AuthenticationPrerequisiteEvaluator.Evaluate(
-            snap,
-            storeIntegrityOk,
-            primary,
-            _internetManager.HasActiveRemoteAuthentication,
-            isRequestInFlight: false);
-
-        CanRequestFingerprint = prereq.RequestCommandEnabled;
-        RequestButtonHint = prereq.RequestCommandEnabled
-            ? $"Ready to request cryptographic fingerprint authorization from {primary!.Name} ({primary.DeviceId}). (Windows unlock integration is not implemented.)"
-            : prereq.BlockingReason;
     }
 
     private async Task RequestLiveFingerprintFromDashboardAsync()
@@ -269,7 +346,7 @@ public sealed class DashboardViewModel : ViewModelBase
         _navigate("Authentication");
         try
         {
-            await _internetManager.RequestRemoteFingerprintAuthenticationAsync(
+            await _serviceBridge.RequestFingerprintAuthenticationAsync(
                 _primaryPairedDeviceId,
                 AuthenticationPurpose.WorkstationUnlock);
         }
@@ -292,19 +369,23 @@ public sealed class DashboardViewModel : ViewModelBase
         });
     }
 
-    private void ApplyInternetSnapshot(InternetConnectionSnapshot snap, WindowsDeviceIdentityInfo? fallbackIdentity = null)
+    private void ApplyEffectiveState(EffectiveRelayState effective, WindowsDeviceIdentityInfo? fallbackIdentity = null)
     {
+        var snap = effective.ConnectionSnapshot;
+        bool isServiceMode = effective.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode;
+
         var identity = snap.WindowsIdentity ?? fallbackIdentity;
         if (!string.IsNullOrWhiteSpace(snap.ServerBaseUrl))
         {
             ServerAddressText = snap.ServerBaseUrl;
         }
-        ConnectionModeText = ConnectionsViewModel.FormatConnectionMode(snap.ConnectionMode);
+
+        ConnectionModeText = effective.OperatingModeLabel;
 
         // State 1: Server Connected
         ServerConnectedStatus = snap.IsServerReachable
             ? (snap.LastHealth?.IsHealthy == true
-                ? $"Online ({snap.LastHealth.Database}/{snap.LastHealth.DatabaseProvider}, v{snap.LastHealth.Version})"
+                ? $"Online ({snap.LastHealth.Database}/{snap.LastHealth.DatabaseProvider}, v{snap.LastHealth.Version}{(isServiceMode ? " • IPC" : string.Empty)})"
                 : "Reachable (Degraded)")
             : (snap.State == InternetConnectionState.NotConfigured ? "Not Configured" : "Offline");
 
@@ -317,22 +398,32 @@ public sealed class DashboardViewModel : ViewModelBase
 
         // State 3: Device Session Authenticated
         DeviceSessionAuthStatus = snap.IsWebSocketAuthenticated
-            ? "Authenticated (PoP Session + WebSocket)"
+            ? (isServiceMode
+                ? "Authenticated via Background Service (IPC)"
+                : "Authenticated (Desktop PoP + WebSocket)")
             : (snap.IsSessionAuthenticated
-                ? "Session Authenticated (WebSocket Offline)"
+                ? "Session Authenticated (Relay Disconnected)"
                 : (snap.State == InternetConnectionState.SessionExpired ? "Session Expired" : "Not Authenticated"));
 
-        WebSocketStatusText = ConnectionsViewModel.FormatInternetState(snap.State);
+        WebSocketStatusText = isServiceMode
+            ? (snap.IsWebSocketAuthenticated
+                ? "Connected via Background Service"
+                : $"Background Service — {ConnectionsViewModel.FormatInternetState(snap.State)}")
+            : ConnectionsViewModel.FormatInternetState(snap.State);
 
         LastCommunicationText = snap.LastCommunicationUtc.HasValue
             ? snap.LastCommunicationUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
             : "Never";
 
-        ServiceStatusText = snap.IsWebSocketAuthenticated
-            ? "Internet Relay Authenticated"
-            : (snap.IsServerReachable
-                ? "Server Online • WebSocket Offline"
-                : "Engine Ready • Server Offline");
+        ServiceStatusText = isServiceMode
+            ? (snap.IsWebSocketAuthenticated
+                ? "Connected via Background Service"
+                : $"Background Service Mode • {ConnectionsViewModel.FormatInternetState(snap.State)}")
+            : (snap.IsWebSocketAuthenticated
+                ? "Desktop Mode • Relay Authenticated"
+                : (snap.IsServerReachable
+                    ? "Desktop Mode • Server Online (WS Offline)"
+                    : "Desktop Mode • Service Unavailable"));
     }
 
     private void ApplyBluetoothCapability(BluetoothCapabilityStatus bt)

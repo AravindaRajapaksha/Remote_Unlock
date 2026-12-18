@@ -248,14 +248,24 @@
                             </Border>
 
                             <Grid Margin="0,0,0,6">
-                                <Grid.ColumnDefinitions><ColumnDefinition Width="150" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Background Service" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding BackgroundServiceStatus}" Style="{StaticResource FieldValueStyle}" />
+                            </Grid>
+                            <Grid Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="Credential Provider" Style="{StaticResource FieldLabelStyle}" />
                                 <TextBlock Grid.Column="1" Text="{Binding CredentialProviderStatus}" Style="{StaticResource FieldValueStyle}" />
                             </Grid>
+                            <Grid Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Auth Compatibility" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding AuthenticationCompatibilityStatus}" Style="{StaticResource FieldValueStyle}" />
+                            </Grid>
                             <Grid>
-                                <Grid.ColumnDefinitions><ColumnDefinition Width="150" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="Current Phase" Style="{StaticResource FieldLabelStyle}" />
-                                <TextBlock Grid.Column="1" Text="{Binding DevelopmentPhaseStatus}" Style="{StaticResource FieldValueStyle}" />
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="165" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Recovery Readiness" Style="{StaticResource FieldLabelStyle}" />
+                                <TextBlock Grid.Column="1" Text="{Binding RecoveryReadinessStatus}" Style="{StaticResource FieldValueStyle}" />
                             </Grid>
                         </StackPanel>
                     </Border>

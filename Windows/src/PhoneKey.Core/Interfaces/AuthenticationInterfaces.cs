@@ -40,6 +40,7 @@ public interface IAuthenticationEngine
 
     AuthenticationState CurrentState { get; }
     AuthenticationChallenge? CurrentChallenge { get; }
+    AuthenticationChallenge? LastCompletedChallenge { get; }
     VerificationOutcome? LastOutcome { get; }
 
     Task<AuthenticationChallenge> IssueChallengeAsync(
@@ -64,5 +65,7 @@ public interface IAuthenticationEngine
         TimeSpan timeout,
         CancellationToken cancellationToken = default);
 
-    bool CancelActiveAuthentication();
+    bool CancelActiveAuthentication(string? reason = null, bool recordActivity = true);
+
+    bool MarkActiveChallengeExpired(string? challengeId = null, string? reason = null, bool recordActivity = false);
 }

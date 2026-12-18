@@ -109,6 +109,21 @@ public final class DeviceIdentityManager {
     }
 
     /**
+     * Clears previous server registration metadata and encrypted session tokens when migrating to
+     * a different PhoneKey relay server, while PRESERVING Android Keystore cryptographic keys
+     * and the persistent Android device ID.
+     */
+    public synchronized void clearServerRegistrationPreserveKeys() {
+        sessionStore.clear();
+        prefs.edit()
+                .putBoolean(KEY_REGISTERED, false)
+                .remove(KEY_REGISTERED_SERVER)
+                .remove(KEY_REGISTERED_AT)
+                .putBoolean(KEY_REVOKED, false)
+                .apply();
+    }
+
+    /**
      * Permanently deletes Android Keystore keys, clears encrypted sessions, and regenerates a
      * fresh device ID. Requires explicit user confirmation in Settings.
      */

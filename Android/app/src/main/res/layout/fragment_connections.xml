@@ -42,6 +42,16 @@
                 style="@style/PhoneKey.Text.SectionLabel" />
 
             <TextView
+                android:id="@+id/tvConnProfileBadge"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Mode: Public Internet Mode"
+                android:textColor="@color/electric_blue"
+                android:textSize="12.5sp"
+                android:textStyle="bold" />
+
+            <TextView
                 android:id="@+id/tvConnServerAddress"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -216,6 +226,83 @@
                 android:textAllCaps="false"
                 android:textColor="@color/state_warning"
                 android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Phase 08A: Self-Hosted Local Wi-Fi Mode Card -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:background="@drawable/bg_card_surface"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="LOCAL WI-FI MODE (SELF-HOSTED LAN)"
+                style="@style/PhoneKey.Text.SectionLabel" />
+
+            <TextView
+                android:id="@+id/tvLocalWifiPinnedStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_card_inset"
+                android:fontFamily="monospace"
+                android:padding="10dp"
+                android:text="Pinned Local Server: Not Enrolled"
+                android:textColor="@color/text_primary"
+                android:textSize="11.5sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btnScanLocalWifiQr"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_button_primary"
+                    android:text="Scan Local Wi-Fi QR"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text_on_primary"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btnDiscoverLocalPcs"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_button_secondary"
+                    android:text="Discover PCs on Wi-Fi"
+                    android:textAllCaps="false"
+                    android:textColor="@color/electric_blue"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvDiscoveryStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="Tap 'Discover PCs on Wi-Fi' or scan the Local Wi-Fi QR code shown on Windows."
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:id="@+id/layoutDiscoveredServers"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="vertical" />
         </LinearLayout>
 
     </LinearLayout>

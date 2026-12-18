@@ -7,11 +7,15 @@ export function createLogger(level = 'info'): Logger {
     redact: {
       paths: [
         'req.headers.authorization',
+        'req.headers["x-phonekey-enrollment-token"]',
+        'req.headers["x-phonekey-diagnostics-token"]',
         'authorization',
         'sessionToken',
         '*.sessionToken',
         'pairingSecret',
         '*.pairingSecret',
+        'enrollmentToken',
+        '*.enrollmentToken',
         'token',
         '*.token',
         'secret',

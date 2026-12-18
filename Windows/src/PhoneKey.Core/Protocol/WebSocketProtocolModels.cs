@@ -14,6 +14,8 @@ public static class WsMessageTypes
     public const string DeviceConnect = "DEVICE_CONNECT";
     public const string DeviceAuth = "DEVICE_AUTH";
     public const string DeviceAuthAck = "DEVICE_AUTH_ACK";
+    public const string SessionRefresh = "SESSION_REFRESH";
+    public const string SessionRefreshAck = "SESSION_REFRESH_ACK";
     public const string Heartbeat = "HEARTBEAT";
     public const string HeartbeatAck = "HEARTBEAT_ACK";
     public const string DeviceStatus = "DEVICE_STATUS";
@@ -30,6 +32,7 @@ public static class WsMessageTypes
     {
         DeviceConnect,
         DeviceAuthAck,
+        SessionRefreshAck,
         HeartbeatAck,
         DeviceStatus,
         PairingNotification,
@@ -304,10 +307,10 @@ public static class WebSocketEnvelopeParser
 
         string status = GetRequiredString(root, "status");
         string service = GetRequiredString(root, "service");
-        string version = GetOptionalString(root, "version") ?? "unknown";
+        string version = GetOptionalString(root, "version") ?? "production";
         int protocolVersion = GetOptionalInt(root, "protocolVersion") ?? 0;
         string database = GetRequiredString(root, "database");
-        string databaseProvider = GetOptionalString(root, "databaseProvider") ?? "unknown";
+        string databaseProvider = GetOptionalString(root, "databaseProvider") ?? "protected";
         int activeWs = GetOptionalInt(root, "activeWebSocketConnections") ?? 0;
         bool unlockAuthority = root.TryGetProperty("windowsUnlockAuthority", out var ua) && ua.ValueKind == JsonValueKind.True;
 

@@ -22,7 +22,13 @@ prisma/*.db-*
 data/*.db
 data/*.db-*
 
-# Legacy dev postgres directory & logs
+# Local TLS private keys & runtime LAN discovery metadata (never commit private keys!)
+data/local-tls/
+*.pid
+
+# Legacy dev postgres directory, backups & logs
 .dev-pgdata/
+backups/
+*.bak
 *.log
 npm-debug.log*

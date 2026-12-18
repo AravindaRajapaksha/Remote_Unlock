@@ -12,6 +12,7 @@ import com.nuranova.phonekey.security.EncryptedSessionStore;
 import com.nuranova.phonekey.storage.ActivityHistoryRepository;
 import com.nuranova.phonekey.storage.SettingsRepository;
 import com.nuranova.phonekey.storage.TrustedComputerStore;
+import com.nuranova.phonekey.storage.TrustedLocalServerStore;
 
 /**
  * Application-scoped composition root owning PhoneKey's singletons cleanly across Activity and
@@ -29,6 +30,7 @@ public final class PhoneKeyApplication extends Application {
         EncryptedSessionStore sessionStore = new EncryptedSessionStore(this);
         DeviceIdentityManager identityManager = new DeviceIdentityManager(this, keyManager, sessionStore);
         TrustedComputerStore trustedComputerStore = new TrustedComputerStore(this);
+        TrustedLocalServerStore trustedLocalServerStore = new TrustedLocalServerStore(this);
         ActivityHistoryRepository activityHistory = new ActivityHistoryRepository(this);
         PhoneKeyNotificationHelper notificationHelper = new PhoneKeyNotificationHelper(this);
 
@@ -39,6 +41,7 @@ public final class PhoneKeyApplication extends Application {
                 keyManager,
                 sessionStore,
                 trustedComputerStore,
+                trustedLocalServerStore,
                 activityHistory,
                 notificationHelper
         );

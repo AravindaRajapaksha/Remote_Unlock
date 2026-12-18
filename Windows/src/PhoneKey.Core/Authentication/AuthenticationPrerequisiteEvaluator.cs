@@ -55,7 +55,8 @@ public static class AuthenticationPrerequisiteEvaluator
         bool storeIntegrityOk,
         RegisteredDevice? selected,
         bool hasActiveRemoteAuth,
-        bool isRequestInFlight)
+        bool isRequestInFlight,
+        PhoneKeyOperatingMode operatingMode = PhoneKeyOperatingMode.DesktopMode)
     {
         bool backendAuthenticated = netSnap.IsWebSocketAuthenticated;
         bool windowsRegValid = netSnap.IsDeviceRegistered &&
@@ -87,8 +88,16 @@ public static class AuthenticationPrerequisiteEvaluator
         }
         else if (!backendAuthenticated)
         {
-            blockingReason = $"Windows is not connected and authenticated to the PhoneKey backend relay (current state: {netSnap.State}). Open Connections and click Connect.";
-            connectionSummary = $"Relay {netSnap.State} — Connect to backend first";
+            if (operatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+            {
+                blockingReason = $"PhoneKey Background Service is running, but its relay WebSocket is not authenticated yet (current state: {netSnap.State}). Wait for service reconnection or verify the backend server.";
+                connectionSummary = $"Background Service Mode — Relay {netSnap.State}";
+            }
+            else
+            {
+                blockingReason = $"Windows is not connected and authenticated to the PhoneKey backend relay (current state: {netSnap.State}). Open Connections and click Connect.";
+                connectionSummary = $"Desktop Mode — Relay {netSnap.State}";
+            }
         }
         else if (!windowsRegValid)
         {
@@ -136,8 +145,11 @@ public static class AuthenticationPrerequisiteEvaluator
         }
         else
         {
+            string modePrefix = operatingMode == PhoneKeyOperatingMode.BackgroundServiceMode
+                ? "Connected via Background Service (IPC)"
+                : "Desktop Mode — Relay Connected & Authenticated";
             blockingReason = "None — all security prerequisites satisfied.";
-            connectionSummary = $"Relay Connected & Authenticated • '{selected.Name}' ({selected.DeviceId}) online (ECDSA P-256 Protocol v1 Ready)";
+            connectionSummary = $"{modePrefix} • '{selected.Name}' ({selected.DeviceId}) online (ECDSA P-256 Protocol v1 Ready)";
         }
 
         bool enabled = storeIntegrityOk &&
@@ -194,5 +206,93 @@ public static class AuthenticationPrerequisiteEvaluator
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// Formats truthful, consistent challenge status and countdown strings so completed,
+    /// consumed, cancelled, or expired challenges are NEVER shown as active.
+    /// </summary>
+    public static (string ChallengeStatus, string CountdownText, bool CanCancel) FormatChallengeDisplay(
+        RemoteAuthWorkflowSnapshot workflow,
+        AuthenticationChallenge? activeEngineChallenge,
+        AuthenticationChallenge? lastCompletedChallenge,
+        AuthenticationState engineState,
+        DateTimeOffset utcNow)
+    {
+        if (workflow.IsInProgress && workflow.ExpiresAtUtc is { } wfExp && !string.IsNullOrWhiteSpace(workflow.ChallengeId))
+        {
+            var remaining = wfExp - utcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                return (
+                    $"No active challenge (Last: {workflow.ChallengeId} — Expired)",
+                    "Challenge Expired (0s)",
+                    false);
+            }
+
+            return (
+                $"Active Live Challenge: {workflow.ChallengeId} ({workflow.TargetDeviceName})",
+                $"{(int)Math.Ceiling(remaining.TotalSeconds)}s remaining",
+                true);
+        }
+
+        if (activeEngineChallenge is not null &&
+            engineState is AuthenticationState.AuthenticationRequested or AuthenticationState.WaitingForPhoneApproval)
+        {
+            var localRem = activeEngineChallenge.GetRemainingLifetime(utcNow);
+            if (localRem <= TimeSpan.Zero)
+            {
+                return (
+                    $"No active challenge (Last: {activeEngineChallenge.ChallengeId} — Expired)",
+                    "Challenge Expired (0s)",
+                    false);
+            }
+
+            return (
+                $"Active Challenge: {activeEngineChallenge.ChallengeId}",
+                $"{(int)Math.Ceiling(localRem.TotalSeconds)}s remaining",
+                true);
+        }
+
+        string? terminalChallengeId = !string.IsNullOrWhiteSpace(workflow.ChallengeId)
+            ? workflow.ChallengeId
+            : lastCompletedChallenge?.ChallengeId;
+
+        AuthenticationState terminalState = workflow.State != AuthenticationState.Idle
+            ? workflow.State
+            : engineState;
+
+        if (!string.IsNullOrWhiteSpace(terminalChallengeId) && terminalState != AuthenticationState.Idle)
+        {
+            return terminalState switch
+            {
+                AuthenticationState.AuthorizationVerified => (
+                    $"No active challenge (Last: {terminalChallengeId} — Consumed & Verified)",
+                    "Consumed (Single-Use)",
+                    false),
+                AuthenticationState.AuthorizationRejected => (
+                    $"No active challenge (Last: {terminalChallengeId} — Consumed & Rejected)",
+                    "Rejected",
+                    false),
+                AuthenticationState.AuthenticationCancelled => (
+                    $"No active challenge (Last: {terminalChallengeId} — Cancelled)",
+                    "Cancelled",
+                    false),
+                AuthenticationState.AuthenticationExpired => (
+                    $"No active challenge (Last: {terminalChallengeId} — Expired)",
+                    "Challenge Expired",
+                    false),
+                AuthenticationState.ConnectionLost => (
+                    $"No active challenge (Last: {terminalChallengeId} — Connection Lost)",
+                    "Connection Lost",
+                    false),
+                _ => (
+                    $"No active challenge (Last: {terminalChallengeId})",
+                    "--",
+                    false)
+            };
+        }
+
+        return ("No active challenge", "--", false);
     }
 }

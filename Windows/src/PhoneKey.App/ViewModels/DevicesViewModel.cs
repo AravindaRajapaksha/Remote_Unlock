@@ -19,6 +19,7 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
     private readonly DeviceRegistrationService _registrationService;
     private readonly ITrustedDeviceStore _store;
     private readonly IInternetConnectionManager _internetManager;
+    private readonly IDesktopServiceBridge _serviceBridge;
     private readonly IInternetPairingService _internetPairingService;
     private readonly Action _onDevicesChanged;
     private readonly DispatcherTimer _pairingCountdownTimer;
@@ -70,12 +71,14 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
         DeviceRegistrationService registrationService,
         ITrustedDeviceStore store,
         IInternetConnectionManager internetManager,
+        IDesktopServiceBridge serviceBridge,
         IInternetPairingService internetPairingService,
         Action onDevicesChanged)
     {
         _registrationService = registrationService;
         _store = store;
         _internetManager = internetManager;
+        _serviceBridge = serviceBridge;
         _internetPairingService = internetPairingService;
         _onDevicesChanged = onDevicesChanged;
 
@@ -96,6 +99,7 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
         _internetPairingService.PairingClaimReceived += (_, claim) => Dispatch(() => ApplyPendingClaim(claim));
         _internetPairingService.ActiveSessionChanged += (_, session) => Dispatch(() => ApplyPairingSession(session));
         _internetManager.PairedDeviceStatusChanged += (_, _) => Dispatch(() => _ = LoadDevicesAsync());
+        _serviceBridge.StateChanged += (_, _) => Dispatch(() => _ = LoadDevicesAsync());
 
         _pairingCountdownTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _pairingCountdownTimer.Tick += (_, _) => UpdatePairingCountdown();
@@ -176,9 +180,12 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
 
             var localDevices = await _registrationService.GetRegisteredDevicesAsync();
             var serverMap = new Dictionary<string, ServerDeviceSummary>(StringComparer.Ordinal);
+            var effective = _serviceBridge.CurrentState;
+            var effectiveSnap = effective.ConnectionSnapshot;
+            bool isServiceMode = effective.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode;
             bool syncedFromServer = false;
 
-            if (_internetManager.CurrentSnapshot.IsSessionAuthenticated)
+            if (!isServiceMode && _internetManager.CurrentSnapshot.IsSessionAuthenticated)
             {
                 try
                 {
@@ -201,6 +208,8 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
             foreach (var local in localDevices)
             {
                 serverMap.TryGetValue(local.DeviceId, out var remote);
+                bool isOnlineFromAuthoritativeState = remote?.IsOnline
+                    ?? effectiveSnap.OnlinePairedSmartphoneIds.Contains(local.DeviceId, StringComparer.Ordinal);
                 merged.Add(new DeviceListItem
                 {
                     DeviceId = local.DeviceId,
@@ -210,7 +219,7 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
                     LastVerifiedAuthUtc = local.LastVerifiedAuthUtc,
                     IsEnabled = local.IsEnabled && (remote?.IsEnabled ?? true),
                     IsRevoked = remote?.IsRevoked ?? false,
-                    IsOnline = remote?.IsOnline ?? _internetManager.CurrentSnapshot.OnlinePairedSmartphoneIds.Contains(local.DeviceId, StringComparer.Ordinal),
+                    IsOnline = isOnlineFromAuthoritativeState,
                     IsLocallyPinned = true,
                     PublicKeyFingerprint = local.PublicKey.FingerprintSha256,
                     PublicKeyAlgorithm = local.PublicKey.Algorithm,
@@ -251,11 +260,14 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
             SelectedDevice = Devices.FirstOrDefault(d => d.DeviceId == selectedId) ?? Devices.FirstOrDefault();
             OnPropertyChanged(nameof(HasNoDevices));
             HasError = false;
+            string syncSource = isServiceMode
+                ? (effectiveSnap.IsWebSocketAuthenticated ? "synced via Background Service IPC" : "local HMAC store • Background Service offline")
+                : (syncedFromServer ? "synced with backend server" : "local HMAC store");
             StatusMessage = Devices.Count == 0
                 ? (syncedFromServer
                     ? "No smartphones paired yet (Status: Not Paired). Create a QR pairing session below and scan it with PhoneKey Android."
                     : "No smartphones registered locally. Local HMAC store integrity verified.")
-                : $"Loaded {Devices.Count} smartphone record(s) ({(syncedFromServer ? "synced with backend server" : "local HMAC store")}).";
+                : $"Loaded {Devices.Count} smartphone record(s) ({syncSource}).";
         }
         catch (Exception ex)
         {
@@ -268,6 +280,14 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
     {
         try
         {
+            if (_serviceBridge.CurrentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+            {
+                HasError = false;
+                PairingStatusText = "Background Service Mode is active (PhoneKey.Service owns the relay WebSocket). Stop PhoneKey.Service temporarily if you need to pair a new smartphone via Desktop QR pairing.";
+                StatusMessage = PairingStatusText;
+                return;
+            }
+
             if (!_internetManager.CurrentSnapshot.IsWebSocketAuthenticated)
             {
                 var snap = await _internetManager.ConnectAsync();

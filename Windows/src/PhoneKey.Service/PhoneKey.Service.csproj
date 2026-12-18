@@ -8,6 +8,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="PhoneKey.Core.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\PhoneKey.Core\PhoneKey.Core.csproj" />
     <ProjectReference Include="..\PhoneKey.Infrastructure\PhoneKey.Infrastructure.csproj" />
   </ItemGroup>

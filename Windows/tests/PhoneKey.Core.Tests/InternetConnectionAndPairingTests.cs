@@ -813,7 +813,7 @@ public sealed class InternetConnectionAndPairingTests : IDisposable
         public Task<DeviceRegistrationApiResult> RegisterWindowsDeviceAsync(
             Uri baseUri, string ownerKey, string? ownerDisplayName, string deviceId, string displayName,
             string publicKeySpkiBase64, string timestampUtcIso, string nonceBase64,
-            string proofOfPossessionSignatureBase64, TimeSpan timeout, CancellationToken ct = default)
+            string proofOfPossessionSignatureBase64, TimeSpan timeout, CancellationToken ct = default, string? enrollmentToken = null)
         {
             if (ForceDeviceRevokedOnRegister)
             {

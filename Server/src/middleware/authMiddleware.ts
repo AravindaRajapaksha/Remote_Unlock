@@ -5,6 +5,7 @@ import { unauthorized } from '../utils/errors.js';
 
 export interface AuthenticatedDeviceContext {
   sessionId: string;
+  expiresAt: Date;
   device: Device;
   owner: Owner;
 }
@@ -18,11 +19,17 @@ declare module 'express-serve-static-core' {
 export function createRequireDeviceAuth(sessionService: SessionService) {
   return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
     // Defense-in-depth: strictly reject credentials passed via URL query string
-    if (req.query.token || req.query.sessionToken || req.query.access_token) {
+    if (
+      req.query.token ||
+      req.query.sessionToken ||
+      req.query.access_token ||
+      req.query.enrollmentToken ||
+      req.query.enrollment_token
+    ) {
       next(
         unauthorized(
           'CREDENTIAL_IN_URL_PROHIBITED',
-          'Session credentials must never be placed in URLs. Use the Authorization Bearer header.',
+          'Session and enrollment credentials must never be placed in URLs. Use HTTP headers.',
         ),
       );
       return;

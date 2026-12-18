@@ -1,4 +1,5 @@
 import type http from 'node:http';
+import tls from 'node:tls';
 import type { PrismaClient } from '@prisma/client';
 import type { Logger } from 'pino';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -6,6 +7,7 @@ import type { AuthRelayService } from '../authentication/authRelayService.js';
 import type { AppConfig } from '../config/env.js';
 import type { AuthenticatedDeviceContext } from '../middleware/authMiddleware.js';
 import { PROTOCOL_CONSTANTS, type WsEnvelope, type WsMessageType } from '../models/protocol.js';
+import { isPrivateLanOrLoopbackIp } from '../network/lanNetworkInfo.js';
 import type { PairingNotificationEvent } from '../pairing/pairingService.js';
 import { generatePrefixedId } from '../security/crypto.js';
 import type { ActivityService } from '../services/activityService.js';
@@ -15,16 +17,28 @@ import { wsIncomingMessageSchema, type WsIncomingMessage } from '../validation/s
 
 interface ManagedClient {
   socket: WebSocket;
+  clientIp: string;
   authContext: AuthenticatedDeviceContext | null;
+  sessionExpiresAtMs: number;
   connectedAtMs: number;
   lastActivityMs: number;
   authTimeout: NodeJS.Timeout | null;
+  msgWindowStartMs: number;
+  msgCountInWindow: number;
+}
+
+interface AuthRateBucket {
+  windowStartMs: number;
+  count: number;
 }
 
 export class PhoneKeyWebSocketHub {
   private readonly wss: WebSocketServer;
   private readonly clients = new Set<ManagedClient>();
   private readonly authenticatedByDeviceId = new Map<string, ManagedClient>();
+  private readonly connectionsPerIp = new Map<string, number>();
+  private readonly authRequestBuckets = new Map<string, AuthRateBucket>();
+  private readonly allowedOrigins: Set<string>;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private shuttingDown = false;
 
@@ -37,6 +51,12 @@ export class PhoneKeyWebSocketHub {
     private readonly activity: ActivityService,
     private readonly logger: Logger,
   ) {
+    this.allowedOrigins = new Set(
+      config.CORS_ALLOWED_ORIGINS.split(',')
+        .map((o) => o.trim())
+        .filter(Boolean),
+    );
+
     this.wss = new WebSocketServer({
       server: httpServer,
       path: '/ws',
@@ -143,10 +163,75 @@ export class PhoneKeyWebSocketHub {
     });
   }
 
+  private resolveClientIp(req: http.IncomingMessage): string {
+    if (this.config.TRUST_PROXY_HOPS > 0) {
+      const xff = req.headers['x-forwarded-for'];
+      const raw = Array.isArray(xff) ? xff[0] : xff;
+      if (raw) {
+        const parts = raw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (parts.length > 0) {
+          const idx = Math.max(0, parts.length - this.config.TRUST_PROXY_HOPS);
+          return parts[idx] ?? parts[0] ?? 'unknown';
+        }
+      }
+    }
+    return req.socket.remoteAddress ?? 'unknown';
+  }
+
+  private isUpgradeSecure(req: http.IncomingMessage): boolean {
+    if (req.socket instanceof tls.TLSSocket && req.socket.encrypted) {
+      return true;
+    }
+    if (this.config.TRUST_PROXY_HOPS > 0) {
+      const xfp = req.headers['x-forwarded-proto'];
+      const proto = (Array.isArray(xfp) ? xfp[0] : xfp)?.split(',')[0]?.trim().toLowerCase();
+      return proto === 'https' || proto === 'wss';
+    }
+    return false;
+  }
+
   private handleConnection(socket: WebSocket, req: http.IncomingMessage): void {
-    // Reject session credentials placed in WebSocket URL query string
+    // 0. In Local Wi-Fi Mode, strictly restrict direct WebSocket sockets to private LAN / loopback IPs
+    if (
+      this.config.DEPLOYMENT_MODE === 'local_wifi' &&
+      this.config.LOCAL_WIFI_RESTRICT_TO_PRIVATE_LAN &&
+      !isPrivateLanOrLoopbackIp(req.socket.remoteAddress)
+    ) {
+      this.sendEnvelope(socket, 'ERROR', generatePrefixedId('err', 8), {
+        code: 'LAN_ONLY_ACCESS',
+        message: 'PhoneKey Local Wi-Fi Mode only accepts WebSocket connections from the local private network.',
+      });
+      socket.close(4403, 'LAN only access');
+      return;
+    }
+
+    // 1. Enforce WSS (TLS) when REQUIRE_HTTPS is active (mandatory in production and local_wifi)
+    if (this.config.REQUIRE_HTTPS && !this.isUpgradeSecure(req)) {
+      this.sendEnvelope(socket, 'ERROR', generatePrefixedId('err', 8), {
+        code: 'WSS_REQUIRED',
+        message: 'Secure WebSocket (WSS over TLS) is required in this deployment mode.',
+      });
+      socket.close(4403, 'WSS required');
+      return;
+    }
+
+    // 2. Cross-Site WebSocket Hijacking (CSWSH) protection for browser Origins
+    const originHeader = req.headers.origin;
+    if (originHeader && !this.allowedOrigins.has(originHeader)) {
+      this.sendEnvelope(socket, 'ERROR', generatePrefixedId('err', 8), {
+        code: 'ORIGIN_NOT_ALLOWED',
+        message: 'WebSocket Origin header is not permitted.',
+      });
+      socket.close(4403, 'Origin not allowed');
+      return;
+    }
+
+    // 3. Reject session or enrollment credentials placed in WebSocket URL query string
     const rawUrl = req.url ?? '';
-    if (/[?&](token|sessionToken|access_token)=/i.test(rawUrl)) {
+    if (/[?&](token|sessionToken|access_token|enrollmentToken|enrollment_token)=/i.test(rawUrl)) {
       this.sendEnvelope(socket, 'ERROR', generatePrefixedId('err', 8), {
         code: 'CREDENTIAL_IN_URL_PROHIBITED',
         message: 'Never pass session credentials in WebSocket URLs. Authenticate using DEVICE_AUTH.',
@@ -155,6 +240,7 @@ export class PhoneKeyWebSocketHub {
       return;
     }
 
+    // 4. Enforce global and per-IP connection limits
     if (this.clients.size >= this.config.MAX_WS_CONNECTIONS) {
       this.sendEnvelope(socket, 'ERROR', generatePrefixedId('err', 8), {
         code: 'CONNECTION_LIMIT_REACHED',
@@ -164,13 +250,29 @@ export class PhoneKeyWebSocketHub {
       return;
     }
 
+    const clientIp = this.resolveClientIp(req);
+    const currentIpCount = this.connectionsPerIp.get(clientIp) ?? 0;
+    if (currentIpCount >= this.config.MAX_WS_CONNECTIONS_PER_IP) {
+      this.sendEnvelope(socket, 'ERROR', generatePrefixedId('err', 8), {
+        code: 'IP_CONNECTION_LIMIT_REACHED',
+        message: 'Too many concurrent WebSocket connections from this IP address.',
+      });
+      socket.close(4429, 'Per-IP connection limit reached');
+      return;
+    }
+    this.connectionsPerIp.set(clientIp, currentIpCount + 1);
+
     const now = Date.now();
     const managed: ManagedClient = {
       socket,
+      clientIp,
       authContext: null,
+      sessionExpiresAtMs: 0,
       connectedAtMs: now,
       lastActivityMs: now,
       authTimeout: null,
+      msgWindowStartMs: now,
+      msgCountInWindow: 0,
     };
     this.clients.add(managed);
 
@@ -212,12 +314,41 @@ export class PhoneKeyWebSocketHub {
     });
   }
 
+  private checkSocketMessageRateLimit(client: ManagedClient): boolean {
+    const now = Date.now();
+    if (now - client.msgWindowStartMs >= this.config.RATE_LIMIT_WINDOW_MS) {
+      client.msgWindowStartMs = now;
+      client.msgCountInWindow = 0;
+    }
+    client.msgCountInWindow += 1;
+    return client.msgCountInWindow <= this.config.WS_MAX_MESSAGES_PER_WINDOW;
+  }
+
+  private checkDeviceAuthRequestThrottle(deviceId: string): boolean {
+    const now = Date.now();
+    const bucket = this.authRequestBuckets.get(deviceId);
+    if (!bucket || now - bucket.windowStartMs >= this.config.RATE_LIMIT_WINDOW_MS) {
+      this.authRequestBuckets.set(deviceId, { windowStartMs: now, count: 1 });
+      return true;
+    }
+    bucket.count += 1;
+    return bucket.count <= this.config.WS_MAX_AUTH_REQUESTS_PER_WINDOW;
+  }
+
   private async handleMessage(
     client: ManagedClient,
     rawData: WebSocket.RawData,
     isBinary: boolean,
   ): Promise<void> {
     client.lastActivityMs = Date.now();
+
+    if (!this.checkSocketMessageRateLimit(client)) {
+      this.sendEnvelope(client.socket, 'ERROR', generatePrefixedId('err', 8), {
+        code: 'WS_RATE_LIMIT_EXCEEDED',
+        message: 'WebSocket message rate limit exceeded. Slow down and retry.',
+      });
+      return;
+    }
 
     if (isBinary) {
       this.sendEnvelope(client.socket, 'ERROR', generatePrefixedId('err', 8), {
@@ -281,6 +412,21 @@ export class PhoneKeyWebSocketHub {
         return;
       }
 
+      if (msg.type === 'SESSION_REFRESH') {
+        await this.handleSessionRefresh(client, msg);
+        return;
+      }
+
+      // Enforce session expiration on active WebSocket connections
+      if (client.sessionExpiresAtMs > 0 && Date.now() >= client.sessionExpiresAtMs) {
+        this.sendEnvelope(client.socket, 'ERROR', msg.correlationId, {
+          code: 'INVALID_OR_EXPIRED_SESSION',
+          message: 'Device session expired. Rotate or re-authenticate session to continue.',
+        });
+        client.socket.close(4401, 'Session expired');
+        return;
+      }
+
       switch (msg.type) {
         case 'HEARTBEAT':
           await this.prisma.device.update({
@@ -289,14 +435,37 @@ export class PhoneKeyWebSocketHub {
           });
           this.sendEnvelope(client.socket, 'HEARTBEAT_ACK', msg.correlationId, {
             serverTimeUtc: new Date().toISOString(),
+            sessionExpiresAtUtc: client.authContext.expiresAt.toISOString(),
           });
           break;
 
         case 'AUTH_SESSION_REQUEST':
+          if (this.config.NODE_ENV === 'production' && msg.payload.isSimulated) {
+            this.sendEnvelope(client.socket, 'ERROR', msg.correlationId, {
+              code: 'SIMULATOR_PROHIBITED_IN_PRODUCTION',
+              message: 'Simulated authentication requests are prohibited in production.',
+            });
+            return;
+          }
+          if (!this.checkDeviceAuthRequestThrottle(client.authContext.device.deviceId)) {
+            this.sendEnvelope(client.socket, 'ERROR', msg.correlationId, {
+              code: 'AUTH_THROTTLED',
+              message: 'Too many authentication requests in a short window. Please wait before retrying.',
+            });
+            return;
+          }
           await this.handleAuthSessionRequest(client.authContext, msg);
           break;
 
         case 'AUTH_CHALLENGE':
+          if (!this.checkDeviceAuthRequestThrottle(client.authContext.device.deviceId)) {
+            this.sendEnvelope(client.socket, 'ERROR', msg.correlationId, {
+              code: 'AUTH_THROTTLED',
+              message: 'Too many authentication challenges in a short window. Please wait before retrying.',
+              authSessionId: msg.payload.authSessionId,
+            });
+            return;
+          }
           await this.handleAuthChallenge(client.authContext, msg);
           break;
 
@@ -363,6 +532,7 @@ export class PhoneKeyWebSocketHub {
     }
 
     client.authContext = authContext;
+    client.sessionExpiresAtMs = authContext.expiresAt.getTime();
     this.authenticatedByDeviceId.set(authContext.device.deviceId, client);
 
     const pairedPeers = await this.getActivePairedPeerDeviceIds(authContext.device.id);
@@ -374,6 +544,7 @@ export class PhoneKeyWebSocketHub {
       displayName: authContext.device.displayName,
       pairedDeviceIds: pairedPeers,
       onlinePairedDeviceIds: onlinePeers,
+      sessionExpiresAtUtc: authContext.expiresAt.toISOString(),
     });
 
     await this.activity.record({
@@ -395,6 +566,37 @@ export class PhoneKeyWebSocketHub {
         lastSeenAtUtc: new Date().toISOString(),
       });
     }
+  }
+
+  /**
+   * Seamless zero-drop session refresh: after rotating its short-lived token via REST
+   * (`POST /api/v1/auth/session/rotate`), the connected device binds the new session
+   * token to its existing WebSocket without disconnecting.
+   */
+  private async handleSessionRefresh(
+    client: ManagedClient,
+    msg: Extract<WsIncomingMessage, { type: 'SESSION_REFRESH' }>,
+  ): Promise<void> {
+    if (!client.authContext) {
+      return;
+    }
+
+    const refreshed = await this.sessionService.authenticateToken(msg.payload.sessionToken);
+    if (refreshed.device.deviceId !== client.authContext.device.deviceId) {
+      this.sendEnvelope(client.socket, 'ERROR', msg.correlationId, {
+        code: 'DEVICE_MISMATCH',
+        message: 'Refreshed session token does not belong to the connected device.',
+      });
+      client.socket.close(4403, 'Session refresh device mismatch');
+      return;
+    }
+
+    client.authContext = refreshed;
+    client.sessionExpiresAtMs = refreshed.expiresAt.getTime();
+    this.sendEnvelope(client.socket, 'SESSION_REFRESH_ACK', msg.correlationId, {
+      deviceId: refreshed.device.deviceId,
+      sessionExpiresAtUtc: refreshed.expiresAt.toISOString(),
+    });
   }
 
   private async handleAuthSessionRequest(
@@ -533,7 +735,15 @@ export class PhoneKeyWebSocketHub {
       clearTimeout(client.authTimeout);
       client.authTimeout = null;
     }
-    this.clients.delete(client);
+
+    if (this.clients.delete(client)) {
+      const prevIpCount = this.connectionsPerIp.get(client.clientIp) ?? 1;
+      if (prevIpCount <= 1) {
+        this.connectionsPerIp.delete(client.clientIp);
+      } else {
+        this.connectionsPerIp.set(client.clientIp, prevIpCount - 1);
+      }
+    }
 
     const ctx = client.authContext;
     if (!ctx) return;
@@ -624,6 +834,18 @@ export class PhoneKeyWebSocketHub {
       for (const client of this.clients) {
         if (now - client.lastActivityMs > this.config.WS_STALE_TIMEOUT_MS) {
           client.socket.terminate();
+          continue;
+        }
+        if (
+          client.authContext &&
+          client.sessionExpiresAtMs > 0 &&
+          now >= client.sessionExpiresAtMs
+        ) {
+          this.sendEnvelope(client.socket, 'ERROR', generatePrefixedId('exp', 8), {
+            code: 'INVALID_OR_EXPIRED_SESSION',
+            message: 'WebSocket session expired. Rotate or re-authenticate session.',
+          });
+          client.socket.close(4401, 'Session expired');
           continue;
         }
         if (client.socket.readyState === WebSocket.OPEN) {

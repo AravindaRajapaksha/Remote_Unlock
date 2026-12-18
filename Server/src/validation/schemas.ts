@@ -59,6 +59,11 @@ export const revokeDeviceSchema = z.object({
   reason: z.string().trim().min(1).max(256).optional(),
 });
 
+export const createEnrollmentTokenSchema = z.object({
+  allowedDeviceType: z.enum(['ANDROID', 'WINDOWS']).optional(),
+  expiresInSeconds: z.number().int().min(60).max(900).optional(),
+});
+
 export const createPairingSessionSchema = z.object({
   expiresInSeconds: z.number().int().min(30).max(600).optional(),
 });
@@ -104,6 +109,12 @@ const wsBaseSchema = z.object({
 export const wsIncomingMessageSchema = z.discriminatedUnion('type', [
   wsBaseSchema.extend({
     type: z.literal('DEVICE_AUTH'),
+    payload: z.object({
+      sessionToken: z.string().trim().min(20).max(256),
+    }),
+  }),
+  wsBaseSchema.extend({
+    type: z.literal('SESSION_REFRESH'),
     payload: z.object({
       sessionToken: z.string().trim().min(20).max(256),
     }),

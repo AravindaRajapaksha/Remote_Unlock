@@ -1,0 +1,50 @@
+# PhoneKey Internet Backend Server — systemd Hardened Unit Example
+# Copy to /etc/systemd/system/phonekey-server.service
+#
+# Create least-privilege user & persistent directories first:
+#   sudo useradd --system --home /opt/phonekey --shell /usr/sbin/nologin phonekey
+#   sudo mkdir -p /opt/phonekey/Server /var/lib/phonekey /etc/phonekey
+#   sudo chown -R phonekey:phonekey /opt/phonekey /var/lib/phonekey
+#   sudo chmod 700 /var/lib/phonekey /etc/phonekey
+#   sudo chmod 600 /etc/phonekey/phonekey.env
+
+[Unit]
+Description=PhoneKey Internet Relay Server (Nuranova Solutions)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=phonekey
+Group=phonekey
+WorkingDirectory=/opt/phonekey/Server
+EnvironmentFile=/etc/phonekey/phonekey.env
+
+# Validate production configuration fail-closed before launching Node
+ExecStartPre=/usr/bin/node /opt/phonekey/Server/scripts/validate-production-env.mjs /etc/phonekey/phonekey.env
+ExecStart=/usr/bin/node /opt/phonekey/Server/dist/server.js
+
+Restart=on-failure
+RestartSec=5s
+StartLimitIntervalSec=60
+StartLimitBurst=5
+TimeoutStopSec=15s
+
+# Process & Filesystem Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/phonekey
+UMask=0077
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=phonekey-server
+
+[Install]
+WantedBy=multi-user.target

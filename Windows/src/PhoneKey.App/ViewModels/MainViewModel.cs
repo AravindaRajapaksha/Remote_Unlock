@@ -14,6 +14,9 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
     private readonly IDeviceDiscoveryService _discoveryService;
     private readonly ISystemInfoProvider _systemInfo;
     private readonly IInternetConnectionManager _internetManager;
+    private readonly IDesktopServiceBridge _serviceBridge;
+    private readonly AuthenticationEngine _concreteAuthEngine;
+    private readonly StartupDiagnosticLogger? _startupLog;
 
     private string _activePageKey = "Dashboard";
     private ViewModelBase _currentPageViewModel;
@@ -38,6 +41,10 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
         ProximityEvaluator proximityEvaluator,
         DiagnosticsExporter diagnosticsExporter,
         AppDataPaths paths,
+        IWindowsIntegrationDiagnosticsService integrationDiagnostics,
+        IDesktopServiceBridge serviceBridge,
+        ILocalWifiServerMonitor? localWifiMonitor = null,
+        StartupDiagnosticLogger? startupLog = null,
         ILogger<AuthenticationViewModel>? authLogger = null)
     {
         _systemInfo = systemInfo;
@@ -45,16 +52,21 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
         _activityHistory = activityHistory;
         _discoveryService = discoveryService;
         _internetManager = internetManager;
+        _serviceBridge = serviceBridge;
+        _concreteAuthEngine = concreteAuthEngine;
+        _startupLog = startupLog;
 
         ApplicationVersion = $"v{systemInfo.GetSystemInfo().ApplicationVersion}";
 
         Connections = new ConnectionsViewModel(
             internetManager,
+            serviceBridge,
             identityStore,
             discoveryService,
             bluetoothScanner,
             settingsStore,
-            () => UpdateTraySummary());
+            () => UpdateTraySummary(),
+            localWifiMonitor);
 
         Dashboard = new DashboardViewModel(
             systemInfo,
@@ -64,13 +76,16 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
             transport,
             settingsStore,
             internetManager,
+            serviceBridge,
             identityStore,
+            integrationDiagnostics,
             NavigateTo);
 
         Devices = new DevicesViewModel(
             registrationService,
             deviceStore,
             internetManager,
+            serviceBridge,
             internetPairingService,
             () => _ = RefreshAllAsync());
 
@@ -81,6 +96,7 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
             systemInfo,
             transport,
             internetManager,
+            serviceBridge,
             activityHistory,
             authLogger);
 
@@ -95,7 +111,9 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
             diagnosticsExporter,
             paths,
             () => _ = RefreshAllAsync(),
-            NavigateTo);
+            NavigateTo,
+            internetManager,
+            identityStore);
 
         About = new AboutViewModel(systemInfo);
 
@@ -108,6 +126,7 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
 
         _discoveryService.ProximityUpdated += (_, snap) => Dashboard.UpdateProximity(snap);
         _internetManager.SnapshotChanged += (_, _) => UpdateTraySummary();
+        _serviceBridge.StateChanged += (_, _) => UpdateTraySummary();
         _internetManager.PairingNotificationReceived += (_, evt) =>
         {
             if (string.Equals(evt.Event, "PAIRING_CONFIRMED", StringComparison.Ordinal))
@@ -170,37 +189,109 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
 
     public async Task InitializeAsync()
     {
+        _startupLog?.LogStage("MainViewModelInitializeBegin");
         var sys = _systemInfo.GetSystemInfo();
-        var settings = await _settingsStore.LoadAsync();
-        _minimizeToSystemTrayCached = settings.MinimizeToSystemTray;
+        AppSettings settings;
+        try
+        {
+            settings = await _settingsStore.LoadAsync();
+            _minimizeToSystemTrayCached = settings.MinimizeToSystemTray;
+            _concreteAuthEngine.UpdateRequestCooldown(TimeSpan.FromSeconds(settings.AuthRequestCooldownSeconds));
+            _startupLog?.LogStage(
+                "SettingsLoaded",
+                $"Mode={settings.ConnectionMode} | AutoConnect={settings.AutoConnectOnStartup} | PreferService={settings.PreferBackgroundServiceConnection}");
+        }
+        catch (Exception ex)
+        {
+            _startupLog?.LogError("SettingsLoadError", ex);
+            settings = new AppSettings();
+            settings.Normalize();
+        }
 
-        await _activityHistory.RecordAsync(
-            ActivityCategory.System,
-            ActivityOutcome.Info,
-            "Application Started",
-            $"PhoneKey Desktop v{sys.ApplicationVersion} launched on {sys.ComputerName} ({sys.WindowsVersion}) in {settings.ConnectionMode} mode.");
+        try
+        {
+            await _activityHistory.RecordAsync(
+                ActivityCategory.System,
+                ActivityOutcome.Info,
+                "Application Started",
+                $"PhoneKey Desktop v{sys.ApplicationVersion} launched on {sys.ComputerName} ({sys.WindowsVersion}) in {settings.ConnectionMode} mode.");
+        }
+        catch (Exception ex)
+        {
+            _startupLog?.LogError("ActivityRecordError", ex);
+        }
+
+        try
+        {
+            await _serviceBridge.RefreshAsync();
+            _serviceBridge.StartMonitoring();
+            _startupLog?.LogStage(
+                "ServiceBridgeSynced",
+                $"Mode={_serviceBridge.CurrentState.OperatingMode} | ServiceReachable={_serviceBridge.CurrentState.IsBackgroundServiceReachable} | ServiceOwner={_serviceBridge.CurrentState.IsBackgroundServiceOwner}");
+        }
+        catch (Exception ex)
+        {
+            _startupLog?.LogError("ServiceBridgeInitError", ex);
+        }
 
         await RefreshAllAsync();
 
-        if (settings.AutoConnectOnStartup && !settings.PreferBackgroundServiceConnection)
+        if (settings.AutoConnectOnStartup &&
+            !settings.PreferBackgroundServiceConnection &&
+            _serviceBridge.CurrentState.OperatingMode == PhoneKeyOperatingMode.DesktopMode &&
+            !_serviceBridge.CurrentState.IsBackgroundServiceReachable)
         {
-            _ = _internetManager.ConnectAsync();
+            _startupLog?.LogStage("AutoConnectBackgroundInitiated");
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _internetManager.ConnectAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _startupLog?.LogError("AutoConnectBackgroundError", ex);
+                }
+            });
         }
+
+        _startupLog?.LogStage("MainViewModelInitializeEnd");
     }
 
     public async Task RefreshAllAsync()
     {
-        var settings = await _settingsStore.LoadAsync();
-        _minimizeToSystemTrayCached = settings.MinimizeToSystemTray;
+        try
+        {
+            var settings = await _settingsStore.LoadAsync();
+            _minimizeToSystemTrayCached = settings.MinimizeToSystemTray;
+            _concreteAuthEngine.UpdateRequestCooldown(TimeSpan.FromSeconds(settings.AuthRequestCooldownSeconds));
+        }
+        catch (Exception ex)
+        {
+            _startupLog?.LogError("RefreshSettingsError", ex);
+        }
 
-        await Dashboard.RefreshAsync();
-        await Devices.LoadDevicesAsync();
-        await Connections.RefreshAllAsync();
-        await Authentication.RefreshAsync();
-        await ActivityHistory.LoadAsync();
-        await Settings.LoadAsync();
+        await RunSafeRefreshStepAsync("ServiceBridge", () => _serviceBridge.RefreshAsync());
+        await RunSafeRefreshStepAsync("Dashboard", () => Dashboard.RefreshAsync());
+        await RunSafeRefreshStepAsync("Devices", () => Devices.LoadDevicesAsync());
+        await RunSafeRefreshStepAsync("Connections", () => Connections.RefreshAllAsync());
+        await RunSafeRefreshStepAsync("Authentication", () => Authentication.RefreshAsync());
+        await RunSafeRefreshStepAsync("ActivityHistory", () => ActivityHistory.LoadAsync());
+        await RunSafeRefreshStepAsync("Settings", () => Settings.LoadAsync());
 
         UpdateTraySummary();
+    }
+
+    private async Task RunSafeRefreshStepAsync(string stepName, Func<Task> action)
+    {
+        try
+        {
+            await action();
+        }
+        catch (Exception ex)
+        {
+            _startupLog?.LogError($"RefreshStepFailed:{stepName}", ex);
+        }
     }
 
     public async Task ShutdownAsync()
@@ -248,12 +339,22 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
 
     private void UpdateTraySummary()
     {
-        var snap = _internetManager.CurrentSnapshot;
-        TrayConnectionSummary = $"{ConnectionsViewModel.FormatInternetState(snap.State)} • {snap.ConnectionMode}";
+        var effective = _serviceBridge.CurrentState;
+        var snap = effective.ConnectionSnapshot;
+        if (effective.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+        {
+            TrayConnectionSummary = snap.IsWebSocketAuthenticated
+                ? "Connected via Background Service (IPC)"
+                : $"Background Service Mode • {ConnectionsViewModel.FormatInternetState(snap.State)}";
+            return;
+        }
+
+        TrayConnectionSummary = $"{ConnectionsViewModel.FormatInternetState(snap.State)} • Desktop Mode";
     }
 
     public void Dispose()
     {
+        _serviceBridge.StopMonitoring();
         Devices.Dispose();
         Authentication.Dispose();
     }

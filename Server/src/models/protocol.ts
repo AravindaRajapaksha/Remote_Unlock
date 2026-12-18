@@ -48,6 +48,8 @@ export type WsMessageType =
   | 'DEVICE_CONNECT'
   | 'DEVICE_AUTH'
   | 'DEVICE_AUTH_ACK'
+  | 'SESSION_REFRESH'
+  | 'SESSION_REFRESH_ACK'
   | 'HEARTBEAT'
   | 'HEARTBEAT_ACK'
   | 'DEVICE_STATUS'

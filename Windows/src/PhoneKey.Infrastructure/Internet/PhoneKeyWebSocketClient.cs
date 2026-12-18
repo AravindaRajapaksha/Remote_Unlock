@@ -1,5 +1,7 @@
+using System.Net.Security;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using PhoneKey.Core.Authentication;
@@ -24,6 +26,7 @@ namespace PhoneKey.Infrastructure.Internet;
 public sealed class PhoneKeyWebSocketClient : IPhoneKeyWebSocketClient
 {
     private readonly ILogger<PhoneKeyWebSocketClient>? _logger;
+    private readonly Func<LocalTlsPinContext>? _localTlsContextProvider;
     private readonly SemaphoreSlim _connectGate = new(1, 1);
     private readonly SemaphoreSlim _sendGate = new(1, 1);
 
@@ -37,9 +40,12 @@ public sealed class PhoneKeyWebSocketClient : IPhoneKeyWebSocketClient
     private DateTimeOffset? _lastActivityUtc;
     private int _heartbeatIntervalMs = 25_000;
 
-    public PhoneKeyWebSocketClient(ILogger<PhoneKeyWebSocketClient>? logger = null)
+    public PhoneKeyWebSocketClient(
+        ILogger<PhoneKeyWebSocketClient>? logger = null,
+        Func<LocalTlsPinContext>? localTlsContextProvider = null)
     {
         _logger = logger;
+        _localTlsContextProvider = localTlsContextProvider;
     }
 
     public event EventHandler<WebSocketAuthAckEvent>? Authenticated;
@@ -88,6 +94,42 @@ public sealed class PhoneKeyWebSocketClient : IPhoneKeyWebSocketClient
 
             var ws = new ClientWebSocket();
             ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
+            if (_localTlsContextProvider is not null &&
+                string.Equals(webSocketUri.Scheme, "wss", StringComparison.OrdinalIgnoreCase))
+            {
+                string targetHost = webSocketUri.Host;
+                ws.Options.RemoteCertificateValidationCallback = (_, cert, _, sslPolicyErrors) =>
+                {
+                    if (sslPolicyErrors == SslPolicyErrors.None)
+                    {
+                        return true;
+                    }
+
+                    X509Certificate2? cert2 = cert as X509Certificate2;
+                    bool createdTemp = false;
+                    if (cert2 is null && cert is not null)
+                    {
+                        cert2 = new X509Certificate2(cert);
+                        createdTemp = true;
+                    }
+
+                    try
+                    {
+                        return LocalTlsTrustValidator.ValidateServerCertificate(
+                            targetHost,
+                            cert2,
+                            sslPolicyErrors,
+                            _localTlsContextProvider());
+                    }
+                    finally
+                    {
+                        if (createdTemp)
+                        {
+                            cert2?.Dispose();
+                        }
+                    }
+                };
+            }
 
             using var connectTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             connectTimeoutCts.CancelAfter(connectTimeout);
@@ -227,6 +269,24 @@ public sealed class PhoneKeyWebSocketClient : IPhoneKeyWebSocketClient
         return SendBytesAsync(_socket!, bytes, cancellationToken);
     }
 
+    public Task SendSessionRefreshAsync(
+        string newSessionToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(newSessionToken))
+        {
+            throw new ArgumentException("Session token is required for SESSION_REFRESH.", nameof(newSessionToken));
+        }
+
+        EnsureAuthenticated();
+        byte[] bytes = WebSocketEnvelopeParser.SerializeOutgoing(
+            WsMessageTypes.SessionRefresh,
+            GenerateCorrelationId("ref"),
+            new { sessionToken = newSessionToken });
+
+        return SendBytesAsync(_socket!, bytes, cancellationToken);
+    }
+
     public async Task DisconnectAsync(string reason = "Client disconnecting", CancellationToken cancellationToken = default)
     {
         if (Volatile.Read(ref _disposed) != 0)
@@ -316,6 +376,16 @@ public sealed class PhoneKeyWebSocketClient : IPhoneKeyWebSocketClient
                     new { clientTimeUtc = DateTimeOffset.UtcNow.ToString("O") });
 
                 await SendBytesAsync(ws, hb, ct);
+
+                // Detect half-open NAT/reverse-proxy sockets where no inbound frame/ACK arrived within 3x heartbeat window
+                var lastInbound = _lastActivityUtc;
+                if (lastInbound.HasValue &&
+                    (DateTimeOffset.UtcNow - lastInbound.Value) > TimeSpan.FromMilliseconds(_heartbeatIntervalMs * 3.0))
+                {
+                    _logger?.LogWarning("WebSocket heartbeat liveness timeout exceeded; aborting stale socket to trigger reconnect.");
+                    try { ws.Abort(); } catch { /* ignore */ }
+                    break;
+                }
             }
         }
         catch (OperationCanceledException)
@@ -376,6 +446,7 @@ public sealed class PhoneKeyWebSocketClient : IPhoneKeyWebSocketClient
             switch (envelope.Type)
             {
                 case WsMessageTypes.HeartbeatAck:
+                case WsMessageTypes.SessionRefreshAck:
                     // Activity timestamp already updated.
                     break;
 

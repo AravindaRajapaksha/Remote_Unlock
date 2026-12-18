@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Windows;
 using PhoneKey.Core.Authentication;
 using PhoneKey.Core.Interfaces;
 using PhoneKey.Core.Models;
@@ -21,12 +22,19 @@ public sealed class SettingsViewModel : ViewModelBase
     private readonly AppDataPaths _paths;
     private readonly Action _onSettingsSaved;
     private readonly Action<string> _navigate;
+    private readonly IInternetConnectionManager? _internetManager;
+    private readonly IWindowsDeviceIdentityStore? _identityStore;
+    private readonly Func<string, string, bool> _confirmAction;
 
     // Internet server settings
     private string _serverBaseUrl = PhoneKeyProtocolConstants.DefaultDevelopmentServerUrl;
     private ConnectionMode _connectionMode = ConnectionMode.Internet;
+    private NetworkConnectionProfile _connectionProfile = NetworkConnectionProfile.UsbDevelopment;
+    private string _pinnedLocalServerSummary = "None enrolled (USB Development / Public Internet mode)";
+    private bool _hasPinnedLocalServer;
     private string _ownerKey = AppSettings.BuildDefaultOwnerKey();
     private string _ownerDisplayName = Environment.UserName;
+    private string _pendingEnrollmentToken = string.Empty;
     private int _internetConnectionTimeoutSeconds = 15;
     private bool _allowInsecureLoopbackHttp = true;
     private bool _internetAutoReconnectEnabled = true;
@@ -66,7 +74,10 @@ public sealed class SettingsViewModel : ViewModelBase
         DiagnosticsExporter diagnosticsExporter,
         AppDataPaths paths,
         Action onSettingsSaved,
-        Action<string> navigate)
+        Action<string> navigate,
+        IInternetConnectionManager? internetManager = null,
+        IWindowsDeviceIdentityStore? identityStore = null,
+        Func<string, string, bool>? confirmAction = null)
     {
         _settingsStore = settingsStore;
         _startupManager = startupManager;
@@ -77,12 +88,23 @@ public sealed class SettingsViewModel : ViewModelBase
         _paths = paths;
         _onSettingsSaved = onSettingsSaved;
         _navigate = navigate;
+        _internetManager = internetManager;
+        _identityStore = identityStore;
+        _confirmAction = confirmAction ?? ((title, msg) =>
+            MessageBox.Show(msg, title, MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes);
 
         RegisteredDevices = new ObservableCollection<RegisteredDevice>();
         ThemeOptions = new[] { "CyberDark" };
         ConnectionModeOptions = new[] { ConnectionMode.Internet, ConnectionMode.Auto, ConnectionMode.Bluetooth };
+        ConnectionProfileOptions = new[]
+        {
+            NetworkConnectionProfile.UsbDevelopment,
+            NetworkConnectionProfile.LocalWifi,
+            NetworkConnectionProfile.PublicInternet
+        };
 
         SaveCommand = new AsyncRelayCommand(SaveAsync);
+        ClearPinnedLocalCertCommand = new AsyncRelayCommand(ClearPinnedLocalCertAsync, () => HasPinnedLocalServer);
         OpenLogsFolderCommand = new RelayCommand(OpenLogsFolder);
         ExportDiagnosticsCommand = new AsyncRelayCommand(ExportDiagnosticsAsync);
         OpenAuthTestsCommand = new RelayCommand(() => _navigate("Authentication"));
@@ -91,6 +113,7 @@ public sealed class SettingsViewModel : ViewModelBase
     public ObservableCollection<RegisteredDevice> RegisteredDevices { get; }
     public IReadOnlyList<string> ThemeOptions { get; }
     public IReadOnlyList<ConnectionMode> ConnectionModeOptions { get; }
+    public IReadOnlyList<NetworkConnectionProfile> ConnectionProfileOptions { get; }
 
     public string ServerBaseUrl
     {
@@ -105,8 +128,43 @@ public sealed class SettingsViewModel : ViewModelBase
     }
 
     public ConnectionMode ConnectionMode { get => _connectionMode; set => SetProperty(ref _connectionMode, value); }
+
+    public NetworkConnectionProfile ConnectionProfile
+    {
+        get => _connectionProfile;
+        set
+        {
+            if (SetProperty(ref _connectionProfile, value))
+            {
+                if (value == NetworkConnectionProfile.LocalWifi || value == NetworkConnectionProfile.PublicInternet)
+                {
+                    AllowInsecureLoopbackHttp = false;
+                }
+                UpdateUrlPolicyHint();
+            }
+        }
+    }
+
+    public string PinnedLocalServerSummary { get => _pinnedLocalServerSummary; private set => SetProperty(ref _pinnedLocalServerSummary, value); }
+    public bool HasPinnedLocalServer
+    {
+        get => _hasPinnedLocalServer;
+        private set
+        {
+            if (SetProperty(ref _hasPinnedLocalServer, value))
+            {
+                ClearPinnedLocalCertCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
     public string OwnerKey { get => _ownerKey; set => SetProperty(ref _ownerKey, value); }
     public string OwnerDisplayName { get => _ownerDisplayName; set => SetProperty(ref _ownerDisplayName, value); }
+
+    /// <summary>
+    /// Memory-only registration enrollment secret or single-use owner token (X-PhoneKey-Enrollment-Token).
+    /// NEVER persisted to plaintext settings.json; cleared after successful registration.
+    /// </summary>
+    public string PendingEnrollmentToken { get => _pendingEnrollmentToken; set => SetProperty(ref _pendingEnrollmentToken, value); }
     public int InternetConnectionTimeoutSeconds { get => _internetConnectionTimeoutSeconds; set => SetProperty(ref _internetConnectionTimeoutSeconds, value); }
 
     public bool AllowInsecureLoopbackHttp
@@ -152,6 +210,7 @@ public sealed class SettingsViewModel : ViewModelBase
     public string LogsDirectoryPath => _paths.LogsDirectory;
 
     public AsyncRelayCommand SaveCommand { get; }
+    public AsyncRelayCommand ClearPinnedLocalCertCommand { get; }
     public RelayCommand OpenLogsFolderCommand { get; }
     public AsyncRelayCommand ExportDiagnosticsCommand { get; }
     public RelayCommand OpenAuthTestsCommand { get; }
@@ -161,6 +220,8 @@ public sealed class SettingsViewModel : ViewModelBase
         var s = await _settingsStore.LoadAsync();
         ServerBaseUrl = s.ServerBaseUrl;
         ConnectionMode = s.ConnectionMode;
+        ConnectionProfile = s.ConnectionProfile;
+        UpdatePinnedLocalServerSummary(s.PinnedLocalServer);
         OwnerKey = s.OwnerKey;
         OwnerDisplayName = s.OwnerDisplayName;
         InternetConnectionTimeoutSeconds = s.InternetConnectionTimeoutSeconds;
@@ -210,16 +271,53 @@ public sealed class SettingsViewModel : ViewModelBase
         try
         {
             if (!string.IsNullOrWhiteSpace(ServerBaseUrl) &&
-                !ServerUrlPolicy.TryValidateAndResolve(ServerBaseUrl, AllowInsecureLoopbackHttp, out _, out string urlErr))
+                !ServerUrlPolicy.TryValidateAndResolve(
+                    ServerBaseUrl,
+                    AllowInsecureLoopbackHttp,
+                    out _,
+                    out string urlErr,
+                    connectionProfile: ConnectionProfile))
             {
                 StatusMessage = $"Server URL policy error: {urlErr}";
                 return;
             }
 
+            // Require explicit confirmation before migrating to a different trusted PhoneKey server
+            var previousSettings = await _settingsStore.LoadAsync();
+            var existingIdentity = _identityStore is not null
+                ? await _identityStore.LoadExistingIdentityAsync()
+                : null;
+            string normalizedTargetUrl = (ServerBaseUrl ?? string.Empty).Trim().TrimEnd('/');
+            string previousRegisteredUrl = (existingIdentity?.RegisteredServerUrl ?? previousSettings.ServerBaseUrl ?? string.Empty).Trim().TrimEnd('/');
+            bool serverChanged = !string.IsNullOrWhiteSpace(previousRegisteredUrl) &&
+                                 !string.IsNullOrWhiteSpace(normalizedTargetUrl) &&
+                                 !string.Equals(previousRegisteredUrl, normalizedTargetUrl, StringComparison.OrdinalIgnoreCase);
+
+            if (serverChanged)
+            {
+                bool confirmed = _confirmAction(
+                    "Confirm PhoneKey Server Migration",
+                    $"Change trusted PhoneKey relay server?\n\n" +
+                    $"Current Server: {previousRegisteredUrl}\n" +
+                    $"New Server:     {normalizedTargetUrl}\n\n" +
+                    $"• Your existing Windows CNG cryptographic identity key and locally pinned smartphones will be PRESERVED (not deleted).\n" +
+                    $"• Development session tokens for the previous server will be cleared immediately (never transferred).\n" +
+                    $"• You will need to register and pair your smartphone on the new server.\n\n" +
+                    $"Continue with server change?");
+
+                if (!confirmed)
+                {
+                    StatusMessage = "Server address change cancelled. Existing trusted server preserved.";
+                    return;
+                }
+            }
+
             var settings = new AppSettings
             {
-                ServerBaseUrl = ServerBaseUrl,
+                ServerBaseUrl = normalizedTargetUrl,
                 ConnectionMode = ConnectionMode,
+                ConnectionProfile = ConnectionProfile,
+                PinnedLocalServer = previousSettings.PinnedLocalServer,
                 OwnerKey = OwnerKey,
                 OwnerDisplayName = OwnerDisplayName,
                 InternetConnectionTimeoutSeconds = InternetConnectionTimeoutSeconds,
@@ -247,13 +345,24 @@ public sealed class SettingsViewModel : ViewModelBase
             _startupManager.SetLaunchOnSignIn(settings.LaunchOnWindowsSignIn);
 
             await _settingsStore.SaveAsync(settings);
+
+            if (!string.IsNullOrWhiteSpace(PendingEnrollmentToken))
+            {
+                _internetManager?.SetPendingEnrollmentToken(PendingEnrollmentToken);
+                PendingEnrollmentToken = string.Empty;
+            }
+
+            if (serverChanged && _internetManager is not null)
+            {
+                await _internetManager.PrepareServerMigrationAsync(settings.ServerBaseUrl ?? string.Empty, settings.OwnerKey);
+            }
             _proximityEvaluator.UpdateConfiguration(
                 settings.ProximityRssiThresholdDbm,
                 settings.ProximitySampleWindow,
                 TimeSpan.FromSeconds(settings.ReconnectCooldownSeconds));
             _authEngine.UpdateRequestCooldown(TimeSpan.FromSeconds(settings.AuthRequestCooldownSeconds));
 
-            ServerBaseUrl = settings.ServerBaseUrl;
+            ServerBaseUrl = settings.ServerBaseUrl ?? string.Empty;
             OwnerKey = settings.OwnerKey;
             OwnerDisplayName = settings.OwnerDisplayName;
             InternetConnectionTimeoutSeconds = settings.InternetConnectionTimeoutSeconds;
@@ -273,13 +382,60 @@ public sealed class SettingsViewModel : ViewModelBase
         }
     }
 
+    private async Task ClearPinnedLocalCertAsync()
+    {
+        bool confirmed = _confirmAction(
+            "Clear Pinned Local Wi-Fi Server Certificate",
+            "Remove the pinned Local Wi-Fi server certificate trust record?\n\n" +
+            "You will need to explicitly re-enroll a local server certificate before connecting in Local Wi-Fi Mode.");
+        if (!confirmed)
+        {
+            return;
+        }
+
+        var settings = await _settingsStore.LoadAsync();
+        settings.PinnedLocalServer = null;
+        await _settingsStore.SaveAsync(settings);
+        UpdatePinnedLocalServerSummary(null);
+        StatusMessage = "Pinned Local Wi-Fi server certificate cleared. Re-enroll on the Connections page to trust a local server again.";
+        _onSettingsSaved();
+    }
+
+    private void UpdatePinnedLocalServerSummary(PinnedLocalServerTrust? pin)
+    {
+        if (pin is null)
+        {
+            HasPinnedLocalServer = false;
+            PinnedLocalServerSummary = "No local Wi-Fi server certificate pinned. Enroll via Connections -> Local Wi-Fi Mode.";
+            return;
+        }
+
+        HasPinnedLocalServer = true;
+        string exp = pin.CertNotAfterUtc.HasValue
+            ? $" · Expires {pin.CertNotAfterUtc.Value.ToLocalTime():yyyy-MM-dd}"
+            : string.Empty;
+        PinnedLocalServerSummary = $"{pin.DisplayName} ({pin.ServerId}) · {pin.LastKnownBaseUrl}{exp} · SPKI: {pin.SpkiPinSha256}";
+    }
+
     private void UpdateUrlPolicyHint()
     {
-        if (ServerUrlPolicy.TryValidateAndResolve(ServerBaseUrl, AllowInsecureLoopbackHttp, out var ep, out string err) && ep is not null)
+        if (ServerUrlPolicy.TryValidateAndResolve(
+                ServerBaseUrl,
+                AllowInsecureLoopbackHttp,
+                out var ep,
+                out string err,
+                connectionProfile: ConnectionProfile) && ep is not null)
         {
-            ServerUrlPolicyHint = ep.IsEncryptedTls
-                ? $"TLS Enforced: REST={ep.NormalizedBaseUrl}/api/v1 | WebSocket={ep.WebSocketUri}"
-                : $"Local Loopback Development Mode: REST={ep.NormalizedBaseUrl}/api/v1 | WebSocket={ep.WebSocketUri} (Production requires HTTPS/WSS)";
+            ServerUrlPolicyHint = ConnectionProfile switch
+            {
+                NetworkConnectionProfile.LocalWifi =>
+                    $"Local Wi-Fi Pinned TLS: REST={ep.NormalizedBaseUrl}/api/v1 | WebSocket={ep.WebSocketUri} (Private LAN HTTPS/WSS only)",
+                NetworkConnectionProfile.PublicInternet =>
+                    $"Public Internet Strict TLS: REST={ep.NormalizedBaseUrl}/api/v1 | WebSocket={ep.WebSocketUri} (Standard OS CA validation only)",
+                _ => ep.IsEncryptedTls
+                    ? $"TLS Enforced: REST={ep.NormalizedBaseUrl}/api/v1 | WebSocket={ep.WebSocketUri}"
+                    : $"USB Development Mode (Loopback): REST={ep.NormalizedBaseUrl}/api/v1 | WebSocket={ep.WebSocketUri} (ADB reverse)"
+            };
         }
         else
         {

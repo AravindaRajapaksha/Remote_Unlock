@@ -1,67 +1,160 @@
 using System.Windows;
+using System.Windows.Interop;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using PhoneKey.App.ViewModels;
 using PhoneKey.Infrastructure.Configuration;
+using PhoneKey.Infrastructure.Logging;
+using PhoneKey.Infrastructure.Storage;
 
 namespace PhoneKey.App;
 
 public partial class App : System.Windows.Application
 {
     private IHost? _host;
+    private StartupDiagnosticLogger? _startupLog;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
 
+        string? customDataDir = e.Args
+            .FirstOrDefault(a => a.StartsWith("--data-dir=", StringComparison.OrdinalIgnoreCase))?
+            .Substring("--data-dir=".Length)
+            .Trim('"');
+
+        var bootstrapPaths = new AppDataPaths(string.IsNullOrWhiteSpace(customDataDir) ? null : customDataDir);
+        _startupLog = new StartupDiagnosticLogger(bootstrapPaths);
+        _startupLog.LogStage(
+            "ProcessStarted",
+            $"PhoneKey WPF starting | Args=[{string.Join(" ", e.Args)}] | OS={Environment.OSVersion} | Runtime={Environment.Version}");
+
         DispatcherUnhandledException += (_, args) =>
         {
-            System.Windows.MessageBox.Show(
-                $"An unexpected error occurred in PhoneKey:\n{args.Exception.Message}",
-                "PhoneKey Error",
-                MessageBoxButton.OK,
-                MessageBoxImage.Error);
+            _startupLog?.LogError("DispatcherUnhandledException", args.Exception);
+            try
+            {
+                System.Windows.MessageBox.Show(
+                    $"An unexpected error occurred in PhoneKey:\n{args.Exception.Message}\n\nDetails were written to:\n{_startupLog?.LogFilePath}",
+                    "PhoneKey Error",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+            }
+            catch
+            {
+                // Ignore secondary dialog errors
+            }
             args.Handled = true;
         };
 
-        _host = Host.CreateDefaultBuilder(e.Args)
-            .ConfigureLogging(logging =>
-            {
-                logging.SetMinimumLevel(LogLevel.Information);
-            })
-            .ConfigureServices(services =>
-            {
-                services.AddPhoneKeyServices();
-                services.AddSingleton<MainViewModel>();
-                services.AddSingleton<MainWindow>();
-            })
-            .Build();
-
-        await _host.StartAsync();
-
-        var mainWindow = _host.Services.GetRequiredService<MainWindow>();
-        MainWindow = mainWindow;
-
-        bool startMinimized = e.Args.Any(a => string.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase));
-        if (startMinimized)
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
         {
-            mainWindow.WindowState = WindowState.Minimized;
-            mainWindow.Show();
-            mainWindow.Hide();
+            if (args.ExceptionObject is Exception ex)
+            {
+                _startupLog?.LogError("AppDomainUnhandledException", ex, $"IsTerminating={args.IsTerminating}");
+            }
+        };
+
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            _startupLog?.LogError("UnobservedTaskException", args.Exception);
+            args.SetObserved();
+        };
+
+        _startupLog.LogStage("ExceptionHandlersRegistered");
+
+        try
+        {
+            _startupLog.LogStage("HostBuilding");
+            _host = Host.CreateDefaultBuilder(e.Args)
+                .ConfigureLogging(logging =>
+                {
+                    logging.SetMinimumLevel(LogLevel.Information);
+                })
+                .ConfigureServices(services =>
+                {
+                    services.AddPhoneKeyServices(string.IsNullOrWhiteSpace(customDataDir) ? null : customDataDir);
+                    services.AddSingleton(_startupLog);
+                    services.AddSingleton<MainViewModel>();
+                    services.AddSingleton<MainWindow>();
+                })
+                .Build();
+            _startupLog.LogStage("HostBuilt");
+
+            _startupLog.LogStage("HostStarting");
+            using (var startCts = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+            {
+                await _host.StartAsync(startCts.Token);
+            }
+            _startupLog.LogStage("HostStarted");
+
+            _startupLog.LogStage("ResolvingMainWindow");
+            var mainWindow = _host.Services.GetRequiredService<MainWindow>();
+            MainWindow = mainWindow;
+            _startupLog.LogStage("MainWindowResolved", $"Title='{mainWindow.Title}'");
+
+            bool startMinimized = e.Args.Any(a => string.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase));
+            _startupLog.LogStage("ShowingMainWindow", $"StartMinimized={startMinimized}");
+
+            if (startMinimized)
+            {
+                mainWindow.WindowState = WindowState.Minimized;
+                mainWindow.Show();
+                mainWindow.Hide();
+            }
+            else
+            {
+                mainWindow.WindowState = WindowState.Normal;
+                mainWindow.Show();
+                mainWindow.Activate();
+            }
+
+            IntPtr hwnd = new WindowInteropHelper(mainWindow).Handle;
+            _startupLog.LogStage(
+                "MainWindowShown",
+                $"Handle=0x{hwnd.ToInt64():X} | Visible={mainWindow.IsVisible} | Title='{mainWindow.Title}'");
         }
-        else
+        catch (Exception ex)
         {
-            mainWindow.Show();
+            _startupLog.LogError("StartupFatalException", ex);
+            try
+            {
+                System.Windows.MessageBox.Show(
+                    $"PhoneKey failed to start:\n{ex.Message}\n\nDiagnostic log:\n{_startupLog.LogFilePath}",
+                    "PhoneKey Startup Error",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+            }
+            catch
+            {
+                // Ignore secondary dialog errors
+            }
+            Shutdown(1);
         }
     }
 
     protected override async void OnExit(ExitEventArgs e)
     {
+        _startupLog?.LogStage("ApplicationExiting", $"ExitCode={e.ApplicationExitCode}");
         if (_host is not null)
         {
-            await _host.StopAsync(TimeSpan.FromSeconds(3));
-            _host.Dispose();
+            try
+            {
+                await _host.StopAsync(TimeSpan.FromSeconds(3));
+            }
+            catch (Exception ex)
+            {
+                _startupLog?.LogError("HostStopError", ex);
+            }
+            if (_host is IAsyncDisposable asyncHost)
+            {
+                await asyncHost.DisposeAsync();
+            }
+            else
+            {
+                _host.Dispose();
+            }
         }
         base.OnExit(e);
     }

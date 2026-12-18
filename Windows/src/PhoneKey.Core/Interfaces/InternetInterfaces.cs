@@ -59,7 +59,8 @@ public interface IBackendApiClient
         string nonceBase64,
         string proofOfPossessionSignatureBase64,
         TimeSpan timeout,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        string? enrollmentToken = null);
 
     Task<SessionLoginChallenge> RequestSessionLoginChallengeAsync(
         Uri baseUri,
@@ -188,6 +189,10 @@ public interface IPhoneKeyWebSocketClient : IAsyncDisposable
         string correlationId,
         CancellationToken cancellationToken = default);
 
+    Task SendSessionRefreshAsync(
+        string newSessionToken,
+        CancellationToken cancellationToken = default) => Task.CompletedTask;
+
     Task DisconnectAsync(string reason = "Client disconnecting", CancellationToken cancellationToken = default);
 }
 
@@ -200,6 +205,7 @@ public interface IConnectionOwnershipCoordinator : IDisposable
     bool HasOwnership { get; }
     bool TryAcquireOwnership();
     void ReleaseOwnership();
+    string? GetCurrentOwnerSummary();
 }
 
 /// <summary>
@@ -241,6 +247,13 @@ public interface IInternetConnectionManager : IAsyncDisposable
         CancellationToken cancellationToken = default);
 
     Task<bool> CheckAndExpireActiveRemoteAuthenticationAsync(CancellationToken cancellationToken = default);
+
+    void SetPendingEnrollmentToken(string? enrollmentToken) { }
+
+    Task PrepareServerMigrationAsync(
+        string newServerBaseUrl,
+        string? newOwnerKey = null,
+        CancellationToken cancellationToken = default) => Task.CompletedTask;
 }
 
 /// <summary>

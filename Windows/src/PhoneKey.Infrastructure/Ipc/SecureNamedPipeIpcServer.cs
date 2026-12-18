@@ -1,0 +1,279 @@
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using PhoneKey.Core.Interfaces;
+using PhoneKey.Core.Models;
+
+namespace PhoneKey.Infrastructure.Ipc;
+
+/// <summary>
+/// Hardened Windows Named Pipe IPC server (<c>\\.\pipe\PhoneKey.AuthService.v1</c>).
+///
+/// <para>
+/// Security controls:
+/// - Explicit Win32 DACL denying <c>NT AUTHORITY\NETWORK</c> and <c>ANONYMOUS LOGON</c>,
+///   and allowing ONLY <c>LocalSystem</c>, <c>BUILTIN\Administrators</c>, and the authorized owner SID.
+/// - Extracts real client OS identity via <c>RunAsClient</c> + <c>GetNamedPipeClientProcessId</c>.
+/// - Enforces bounded request size (<c>&lt;= 4096 bytes</c>) and strict per-connection timeouts.
+/// - Never opens a network socket and never exposes a generic Windows unlock command.
+/// </para>
+/// </summary>
+public sealed class SecureNamedPipeIpcServer
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
+    private readonly IBackgroundAuthenticationCoordinator _coordinator;
+    private readonly ILogger<SecureNamedPipeIpcServer>? _logger;
+    private readonly string _pipeName;
+    private readonly SecurityIdentifier? _authorizedOwnerSid;
+
+    public SecureNamedPipeIpcServer(
+        IBackgroundAuthenticationCoordinator coordinator,
+        ILogger<SecureNamedPipeIpcServer>? logger = null,
+        string pipeName = PhoneKeyIpcConstants.AuthServicePipeName,
+        SecurityIdentifier? authorizedOwnerSid = null)
+    {
+        _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
+        _logger = logger;
+        _pipeName = string.IsNullOrWhiteSpace(pipeName) ? PhoneKeyIpcConstants.AuthServicePipeName : pipeName;
+        _authorizedOwnerSid = authorizedOwnerSid ?? WindowsIdentity.GetCurrent().User;
+    }
+
+    public string PipeName => _pipeName;
+
+    public PipeSecurity BuildHardenedPipeSecurity()
+    {
+        var security = new PipeSecurity();
+
+        // Explicit DENY rules first for defense-in-depth (prevent remote SMB pipe access & anonymous callers)
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
+            PipeAccessRights.FullControl,
+            AccessControlType.Deny));
+
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.AnonymousSid, null),
+            PipeAccessRights.FullControl,
+            AccessControlType.Deny));
+
+        // Explicit ALLOW rules ONLY for LocalSystem (LogonUI / Service), Administrators, and authorized owner
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            PipeAccessRights.FullControl,
+            AccessControlType.Allow));
+
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            PipeAccessRights.ReadWrite,
+            AccessControlType.Allow));
+
+        if (_authorizedOwnerSid is not null &&
+            !_authorizedOwnerSid.IsWellKnown(WellKnownSidType.LocalSystemSid))
+        {
+            security.AddAccessRule(new PipeAccessRule(
+                _authorizedOwnerSid,
+                PipeAccessRights.ReadWrite,
+                AccessControlType.Allow));
+        }
+
+        return security;
+    }
+
+    public async Task RunLoopAsync(CancellationToken stoppingToken)
+    {
+        _logger?.LogInformation("Hardened local IPC pipe listening: \\\\.\\pipe\\{PipeName}", _pipeName);
+
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            NamedPipeServerStream? server = null;
+            try
+            {
+                var security = BuildHardenedPipeSecurity();
+                server = NamedPipeServerStreamAcl.Create(
+                    _pipeName,
+                    PipeDirection.InOut,
+                    maxNumberOfServerInstances: 4,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous,
+                    inBufferSize: PhoneKeyIpcConstants.MaxIpcMessageBytes,
+                    outBufferSize: PhoneKeyIpcConstants.MaxIpcMessageBytes * 2,
+                    security);
+
+                await server.WaitForConnectionAsync(stoppingToken);
+                await HandleClientConnectionAsync(server, stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning(ex, "Local IPC named pipe cycle error; continuing fail-closed.");
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(500), stoppingToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+            finally
+            {
+                if (server is not null)
+                {
+                    await server.DisposeAsync();
+                }
+            }
+        }
+    }
+
+    private async Task HandleClientConnectionAsync(NamedPipeServerStream server, CancellationToken stoppingToken)
+    {
+        using var connCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        connCts.CancelAfter(PhoneKeyIpcConstants.DefaultIpcTimeoutMs);
+
+        string? rawRequest = await ReadBoundedLineAsync(server, PhoneKeyIpcConstants.MaxIpcMessageBytes + 128, connCts.Token);
+        if (rawRequest is null)
+        {
+            return;
+        }
+
+        // Impersonate ONLY after reading at least one byte from client (Win32 ImpersonateNamedPipeClient requirement)
+        var caller = ExtractVerifiedCallerIdentity(server);
+
+        IpcResponseEnvelope response;
+        if (string.Equals(rawRequest.Trim(), "STATUS", StringComparison.OrdinalIgnoreCase))
+        {
+            response = await _coordinator.HandleRequestAsync(
+                new IpcRequestEnvelope
+                {
+                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                    Command = PhoneKeyIpcConstants.CmdGetStatus
+                },
+                caller,
+                connCts.Token);
+        }
+        else
+        {
+            response = await _coordinator.HandleRawJsonRequestAsync(rawRequest, caller, connCts.Token);
+        }
+
+        string responseJson = JsonSerializer.Serialize(response, JsonOptions);
+        byte[] outBytes = Encoding.UTF8.GetBytes(responseJson + "\n");
+        await server.WriteAsync(outBytes, connCts.Token);
+        await server.FlushAsync(connCts.Token);
+    }
+
+    private IpcCallerIdentity ExtractVerifiedCallerIdentity(NamedPipeServerStream server)
+    {
+        int clientPid = -1;
+        int clientSessionId = -1;
+        string? exePath = null;
+
+        try
+        {
+            if (GetNamedPipeClientProcessId(server.SafePipeHandle.DangerousGetHandle(), out uint pid))
+            {
+                clientPid = unchecked((int)pid);
+                try
+                {
+                    using var proc = Process.GetProcessById(clientPid);
+                    clientSessionId = proc.SessionId;
+                    try
+                    {
+                        exePath = proc.MainModule?.FileName;
+                    }
+                    catch
+                    {
+                        // Protected/elevated processes (e.g. LogonUI.exe) may restrict MainModule inspection
+                    }
+                }
+                catch
+                {
+                    // Process may have exited or restricted access
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort PID extraction
+        }
+
+        string accountSid = string.Empty;
+        string accountName = string.Empty;
+        bool isLocalSystem = false;
+        bool isAdmin = false;
+        bool isOwner = false;
+
+        try
+        {
+            server.RunAsClient(() =>
+            {
+                using var id = WindowsIdentity.GetCurrent();
+                accountSid = id.User?.Value ?? string.Empty;
+                accountName = id.Name ?? string.Empty;
+                isLocalSystem = id.IsSystem;
+                var principal = new WindowsPrincipal(id);
+                isAdmin = principal.IsInRole(WindowsBuiltInRole.Administrator);
+                isOwner = _authorizedOwnerSid is not null &&
+                          id.User is not null &&
+                          id.User.Equals(_authorizedOwnerSid);
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "Failed to impersonate local IPC client to verify SID; failing closed.");
+        }
+
+        return new IpcCallerIdentity
+        {
+            AccountSid = accountSid,
+            AccountName = accountName,
+            ProcessId = clientPid,
+            SessionId = clientSessionId,
+            IsLocalSystem = isLocalSystem,
+            IsAdministrator = isAdmin,
+            IsAuthorizedOwner = isOwner,
+            ExecutablePath = exePath
+        };
+    }
+
+    private static async Task<string?> ReadBoundedLineAsync(Stream stream, int maxBytes, CancellationToken ct)
+    {
+        var buffer = new List<byte>(256);
+        var single = new byte[1];
+        while (true)
+        {
+            int read = await stream.ReadAsync(single.AsMemory(0, 1), ct);
+            if (read == 0)
+            {
+                return buffer.Count == 0 ? null : Encoding.UTF8.GetString(buffer.ToArray());
+            }
+
+            byte b = single[0];
+            if (b == (byte)'\n')
+            {
+                return Encoding.UTF8.GetString(buffer.ToArray()).TrimEnd('\r');
+            }
+
+            buffer.Add(b);
+            if (buffer.Count > maxBytes)
+            {
+                // Return the oversized buffer so coordinator audits and rejects with OVERSIZED_MESSAGE
+                return Encoding.UTF8.GetString(buffer.ToArray());
+            }
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeClientProcessId(IntPtr pipe, out uint clientProcessId);
+}

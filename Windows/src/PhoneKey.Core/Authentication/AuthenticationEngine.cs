@@ -42,6 +42,7 @@ public sealed class AuthenticationEngine : IAuthenticationEngine
 
     private AuthenticationState _currentState = AuthenticationState.Idle;
     private AuthenticationChallenge? _currentChallenge;
+    private AuthenticationChallenge? _lastCompletedChallenge;
     private VerificationOutcome? _lastOutcome;
 
     public event EventHandler<AuthenticationState>? StateChanged;
@@ -75,7 +76,30 @@ public sealed class AuthenticationEngine : IAuthenticationEngine
 
     public AuthenticationChallenge? CurrentChallenge
     {
-        get { lock (_stateLock) return _currentChallenge; }
+        get
+        {
+            lock (_stateLock)
+            {
+                if (_currentChallenge is null)
+                {
+                    return null;
+                }
+
+                if (!_challengeManager.TryGetActiveChallenge(_currentChallenge.ChallengeId, out _))
+                {
+                    _lastCompletedChallenge = _currentChallenge;
+                    _currentChallenge = null;
+                    return null;
+                }
+
+                return _currentChallenge;
+            }
+        }
+    }
+
+    public AuthenticationChallenge? LastCompletedChallenge
+    {
+        get { lock (_stateLock) return _lastCompletedChallenge; }
     }
 
     public VerificationOutcome? LastOutcome
@@ -404,6 +428,16 @@ public sealed class AuthenticationEngine : IAuthenticationEngine
 
         lock (_stateLock)
         {
+            if (_currentChallenge is not null &&
+                string.Equals(_currentChallenge.ChallengeId, challenge.ChallengeId, StringComparison.Ordinal))
+            {
+                _lastCompletedChallenge = _currentChallenge;
+                _currentChallenge = null;
+            }
+            else
+            {
+                _lastCompletedChallenge = challenge;
+            }
             _lastOutcome = outcome;
         }
         SetState(AuthenticationState.AuthorizationVerified);
@@ -499,7 +533,7 @@ public sealed class AuthenticationEngine : IAuthenticationEngine
         }
     }
 
-    public bool CancelActiveAuthentication()
+    public bool CancelActiveAuthentication(string? reason = null, bool recordActivity = true)
     {
         AuthenticationChallenge? active;
         lock (_stateLock)
@@ -512,15 +546,25 @@ public sealed class AuthenticationEngine : IAuthenticationEngine
             return false;
         }
 
+        string effectiveReason = string.IsNullOrWhiteSpace(reason)
+            ? "Authentication request cancelled by user."
+            : reason.Trim();
+
         bool cancelled = _challengeManager.CancelChallenge(active.ChallengeId);
         if (cancelled)
         {
             lock (_stateLock)
             {
+                if (_currentChallenge is not null &&
+                    string.Equals(_currentChallenge.ChallengeId, active.ChallengeId, StringComparison.Ordinal))
+                {
+                    _lastCompletedChallenge = _currentChallenge;
+                    _currentChallenge = null;
+                }
                 _lastOutcome = new VerificationOutcome
                 {
                     Status = VerificationStatus.Cancelled,
-                    Message = "Authentication request cancelled by user.",
+                    Message = effectiveReason,
                     ChallengeId = active.ChallengeId,
                     SmartphoneDeviceId = active.SmartphoneDeviceId,
                     EvaluatedAtUtc = _clock.UtcNow,
@@ -528,16 +572,77 @@ public sealed class AuthenticationEngine : IAuthenticationEngine
                 };
             }
             SetState(AuthenticationState.AuthenticationCancelled);
+            if (recordActivity)
+            {
+                _ = RecordActivityAsync(
+                    _isSimulationEngine ? ActivityCategory.Simulator : ActivityCategory.Authentication,
+                    ActivityOutcome.Warning,
+                    "Authentication Cancelled",
+                    $"Challenge {active.ChallengeId} was cancelled: {effectiveReason}",
+                    active.SmartphoneDeviceId,
+                    CancellationToken.None);
+            }
+        }
+
+        return cancelled;
+    }
+
+    public bool MarkActiveChallengeExpired(string? challengeId = null, string? reason = null, bool recordActivity = false)
+    {
+        AuthenticationChallenge? active;
+        lock (_stateLock)
+        {
+            active = _currentChallenge;
+        }
+
+        if (active is null)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(challengeId) &&
+            !string.Equals(active.ChallengeId, challengeId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        _challengeManager.CancelChallenge(active.ChallengeId);
+        string effectiveReason = string.IsNullOrWhiteSpace(reason)
+            ? $"Challenge {active.ChallengeId} expired before a valid signed response was received."
+            : reason.Trim();
+
+        lock (_stateLock)
+        {
+            if (_currentChallenge is not null &&
+                string.Equals(_currentChallenge.ChallengeId, active.ChallengeId, StringComparison.Ordinal))
+            {
+                _lastCompletedChallenge = _currentChallenge;
+                _currentChallenge = null;
+            }
+            _lastOutcome = new VerificationOutcome
+            {
+                Status = VerificationStatus.ExpiredChallenge,
+                Message = effectiveReason,
+                ChallengeId = active.ChallengeId,
+                SmartphoneDeviceId = active.SmartphoneDeviceId,
+                EvaluatedAtUtc = _clock.UtcNow,
+                IsSimulationOnly = _isSimulationEngine
+            };
+        }
+
+        SetState(AuthenticationState.AuthenticationExpired);
+        if (recordActivity)
+        {
             _ = RecordActivityAsync(
                 _isSimulationEngine ? ActivityCategory.Simulator : ActivityCategory.Authentication,
                 ActivityOutcome.Warning,
-                "Authentication Cancelled",
-                $"Challenge {active.ChallengeId} was cancelled before verification.",
+                "Authentication Challenge Expired",
+                effectiveReason,
                 active.SmartphoneDeviceId,
                 CancellationToken.None);
         }
 
-        return cancelled;
+        return true;
     }
 
     private async Task<VerificationOutcome> FinalizeFailureAsync(
@@ -560,6 +665,13 @@ public sealed class AuthenticationEngine : IAuthenticationEngine
 
         lock (_stateLock)
         {
+            if (_currentChallenge is not null &&
+                (string.Equals(_currentChallenge.ChallengeId, challengeId, StringComparison.Ordinal) ||
+                 !_challengeManager.TryGetActiveChallenge(_currentChallenge.ChallengeId, out _)))
+            {
+                _lastCompletedChallenge = _currentChallenge;
+                _currentChallenge = null;
+            }
             _lastOutcome = outcome;
         }
         SetState(nextState);

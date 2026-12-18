@@ -10,6 +10,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\PhoneKey.Core\PhoneKey.Core.csproj" />
     <ProjectReference Include="..\..\src\PhoneKey.Infrastructure\PhoneKey.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\PhoneKey.Service\PhoneKey.Service.csproj" />
   </ItemGroup>
 
   <ItemGroup>

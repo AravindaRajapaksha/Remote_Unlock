@@ -1,6 +1,9 @@
 package com.nuranova.phonekey.network;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.os.Build;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -14,12 +17,16 @@ import com.nuranova.phonekey.model.AppSettings;
 import com.nuranova.phonekey.model.AuthChallenge;
 import com.nuranova.phonekey.model.AuthResponse;
 import com.nuranova.phonekey.model.BackendApiException;
+import com.nuranova.phonekey.model.ConnectionProfile;
 import com.nuranova.phonekey.model.ConnectionState;
 import com.nuranova.phonekey.model.DeviceSession;
+import com.nuranova.phonekey.model.DiscoveredLocalServer;
+import com.nuranova.phonekey.model.LocalWifiQrData;
 import com.nuranova.phonekey.model.PairedComputer;
 import com.nuranova.phonekey.model.PairingQrData;
 import com.nuranova.phonekey.model.RemoteAuthState;
 import com.nuranova.phonekey.model.ServerHealthStatus;
+import com.nuranova.phonekey.model.TrustedLocalServerIdentity;
 import com.nuranova.phonekey.notifications.PhoneKeyNotificationHelper;
 import com.nuranova.phonekey.protocol.Base64Compat;
 import com.nuranova.phonekey.protocol.ChallengePayloadCodec;
@@ -35,9 +42,11 @@ import com.nuranova.phonekey.security.EncryptedSessionStore;
 import com.nuranova.phonekey.storage.ActivityHistoryRepository;
 import com.nuranova.phonekey.storage.SettingsRepository;
 import com.nuranova.phonekey.storage.TrustedComputerStore;
+import com.nuranova.phonekey.storage.TrustedLocalServerStore;
 import com.nuranova.phonekey.utils.DeviceUtils;
 
 import java.security.SecureRandom;
+import java.security.cert.CertPathValidatorException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -50,6 +59,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.net.ssl.SSLException;
 
 /**
  * Centralized background-threaded orchestrator for PhoneKey Android Internet Integration.
@@ -197,6 +208,7 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
     private final AndroidBiometricCryptoProvider cryptoProvider;
     private final EncryptedSessionStore sessionStore;
     private final TrustedComputerStore trustedComputerStore;
+    private final TrustedLocalServerStore trustedLocalServerStore;
     private final ActivityHistoryRepository activityHistory;
     private final PhoneKeyNotificationHelper notificationHelper;
     private final PhoneKeyApiClient apiClient;
@@ -221,6 +233,8 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
     private final MutableLiveData<List<ActivityLogItem>> activityLiveData = new MutableLiveData<>(new ArrayList<>());
     private final MutableLiveData<PendingBiometricSignRequest> biometricRequestLiveData = new MutableLiveData<>(null);
     private final MutableLiveData<String> pairingFeedbackLiveData = new MutableLiveData<>(null);
+    private final MutableLiveData<List<DiscoveredLocalServer>> discoveredLocalServersLiveData = new MutableLiveData<>(new ArrayList<>());
+    private final MutableLiveData<String> discoveryStatusLiveData = new MutableLiveData<>("Tap 'Discover PCs on Wi-Fi' or scan the Local Wi-Fi QR code shown on Windows.");
 
     private final AtomicInteger reconnectAttempt = new AtomicInteger(0);
     private final Map<String, PairingQrData> pendingPairingsById = new HashMap<>();
@@ -231,6 +245,9 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
 
     private volatile boolean appInForeground = false;
     private volatile boolean userDisconnected = false;
+    @Nullable private volatile String pendingEnrollmentToken = null;
+    private volatile long lastNetworkCallbackHandledMs = 0L;
+    @Nullable private volatile Network activeDefaultNetwork = null;
     @Nullable private volatile AuthChallenge activeChallenge = null;
     @Nullable private volatile String lastAuthResultSummary = "No remote authentication completed yet.";
 
@@ -247,6 +264,30 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             @NonNull ActivityHistoryRepository activityHistory,
             @NonNull PhoneKeyNotificationHelper notificationHelper
     ) {
+        this(
+                context,
+                settingsRepository,
+                identityManager,
+                keyManager,
+                sessionStore,
+                trustedComputerStore,
+                new TrustedLocalServerStore(context),
+                activityHistory,
+                notificationHelper
+        );
+    }
+
+    public PhoneKeyConnectionManager(
+            @NonNull Context context,
+            @NonNull SettingsRepository settingsRepository,
+            @NonNull DeviceIdentityManager identityManager,
+            @NonNull AndroidKeystoreKeyManager keyManager,
+            @NonNull EncryptedSessionStore sessionStore,
+            @NonNull TrustedComputerStore trustedComputerStore,
+            @NonNull TrustedLocalServerStore trustedLocalServerStore,
+            @NonNull ActivityHistoryRepository activityHistory,
+            @NonNull PhoneKeyNotificationHelper notificationHelper
+    ) {
         this.appContext = context.getApplicationContext();
         this.settingsRepository = settingsRepository;
         this.identityManager = identityManager;
@@ -254,10 +295,12 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
         this.cryptoProvider = new AndroidBiometricCryptoProvider(keyManager);
         this.sessionStore = sessionStore;
         this.trustedComputerStore = trustedComputerStore;
+        this.trustedLocalServerStore = trustedLocalServerStore;
         this.activityHistory = activityHistory;
         this.notificationHelper = notificationHelper;
-        this.apiClient = new PhoneKeyApiClient();
-        this.wsClient = new PhoneKeyWebSocketClient(this);
+        PinnedLocalTlsSupport.LocalTlsConfigProvider tlsProvider = this::resolvePinnedLocalTlsForHost;
+        this.apiClient = new PhoneKeyApiClient(tlsProvider);
+        this.wsClient = new PhoneKeyWebSocketClient(this, tlsProvider);
 
         AppSettings initial = settingsRepository.load();
         List<PairedComputer> localComputers = trustedComputerStore.getAll();
@@ -301,6 +344,172 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                 lastAuthResultSummary
         );
         remoteAuthLiveData.postValue(currentAuthSnapshot);
+        registerNetworkMonitor();
+    }
+
+    /**
+     * Stores an optional registration enrollment secret or single-use owner token strictly in memory
+     * (never written to SharedPreferences) and clears it immediately after successful registration.
+     */
+    public void setPendingEnrollmentToken(@Nullable String token) {
+        if (token == null || token.trim().isEmpty()) {
+            this.pendingEnrollmentToken = null;
+        } else {
+            this.pendingEnrollmentToken = token.trim();
+        }
+    }
+
+    /**
+     * Applies updated settings safely. When switching to a different trusted PhoneKey server,
+     * disconnects the previous WebSocket, clears stale session tokens (never transferring them
+     * across servers), clears old server registration metadata, and PRESERVES Android Keystore
+     * cryptographic keys and locally pinned computers.
+     */
+    public void applyServerConfigurationChange(@NonNull AppSettings next, boolean serverChanged) {
+        networkExecutor.execute(() -> {
+            AppSettings prev = settingsRepository.load();
+            if (serverChanged) {
+                cancelReconnectTask();
+                cancelSessionRotationTask();
+                cancelActiveChallenge("Server address changed");
+
+                // Best-effort revoke previous server session before clearing it locally
+                DeviceSession oldSession = sessionStore.load();
+                ServerUrlPolicy.ValidationResult prevVr = validateSettingsUrl(prev);
+                if (oldSession != null && prevVr.isValid() && prevVr.getEndpoints() != null
+                        && isSessionValidForServer(oldSession, prevVr.getEndpoints().getNormalizedBaseUrl())) {
+                    try {
+                        apiClient.revokeCurrentSession(
+                                prevVr.getEndpoints().getApiBaseUrl(),
+                                oldSession.getSessionToken(),
+                                Math.min(prev.getConnectionTimeoutSeconds(), 5)
+                        );
+                    } catch (Exception ignored) {
+                        // Best-effort old-server revocation
+                    }
+                }
+
+                userDisconnected = true;
+                wsClient.disconnect("Migrating to new PhoneKey server");
+                PhoneKeyRelayService.stop(appContext);
+                identityManager.clearServerRegistrationPreserveKeys();
+                settingsRepository.save(next);
+
+                updateConnection(
+                        next.getServerBaseUrl().isEmpty() ? ConnectionState.NOT_CONFIGURED : ConnectionState.REGISTRATION_REQUIRED,
+                        next.getServerBaseUrl(),
+                        false,
+                        false,
+                        false,
+                        false,
+                        null,
+                        null,
+                        null,
+                        "Prepared server migration to " + next.getServerBaseUrl()
+                                + ". Existing Android Keystore keys preserved; tap Register Device.",
+                        null
+                );
+
+                recordActivity(
+                        ActivityLogItem.Category.INTERNET,
+                        ActivityLogItem.Outcome.INFO,
+                        "Server Migration Prepared",
+                        "Disconnected old server, cleared stale session tokens, and preserved Android Keystore keys for migration to "
+                                + next.getServerBaseUrl() + ".",
+                        null
+                );
+            } else {
+                settingsRepository.save(next);
+                if (next.isForegroundRelayServiceEnabled() && wsClient.isAuthenticated()) {
+                    PhoneKeyRelayService.startIfPermitted(appContext);
+                } else if (!next.isForegroundRelayServiceEnabled()) {
+                    PhoneKeyRelayService.stop(appContext);
+                }
+            }
+
+            testServerConnection();
+        });
+    }
+
+    private void registerNetworkMonitor() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            return;
+        }
+        try {
+            ConnectivityManager cm = (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                return;
+            }
+            cm.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(@NonNull Network network) {
+                    Network prev = activeDefaultNetwork;
+                    activeDefaultNetwork = network;
+                    boolean switchedNetwork = prev != null && !prev.equals(network);
+                    handleNetworkTransition(switchedNetwork ? "Network switched (Wi-Fi/Mobile Data)" : "Network became available", switchedNetwork);
+                }
+
+                @Override
+                public void onLost(@NonNull Network network) {
+                    if (network.equals(activeDefaultNetwork)) {
+                        activeDefaultNetwork = null;
+                    }
+                }
+            });
+        } catch (Exception ignored) {
+            // Safe fallback in unit test environments or restricted OEM profiles
+        }
+    }
+
+    private void handleNetworkTransition(@NonNull String reason, boolean forceSocketReset) {
+        long now = System.currentTimeMillis();
+        if (now - lastNetworkCallbackHandledMs < 2_000L) {
+            return;
+        }
+        lastNetworkCallbackHandledMs = now;
+
+        if (userDisconnected || identityManager.isRevoked()) {
+            return;
+        }
+        AppSettings settings = settingsRepository.load();
+        if (!settings.isAutoReconnectEnabled() || settings.getServerBaseUrl().isEmpty()) {
+            return;
+        }
+
+        ConnectionState state = currentSnapshot.state;
+        if (state == ConnectionState.RECONNECTING
+                || state == ConnectionState.SERVER_UNAVAILABLE
+                || state == ConnectionState.CONNECTION_ERROR) {
+            reconnectAttempt.set(0);
+            cancelReconnectTask();
+            networkExecutor.execute(() -> connectInternal(true));
+        } else if (forceSocketReset && wsClient.isAuthenticated()) {
+            // Wi-Fi <-> mobile data switch: refresh transport quickly so stale NAT sockets do not linger
+            reconnectAttempt.set(0);
+            recordActivity(ActivityLogItem.Category.INTERNET, ActivityLogItem.Outcome.INFO,
+                    "Network Transition Detected", reason + " — re-establishing encrypted WSS relay.", null);
+            networkExecutor.execute(() -> {
+                wsClient.disconnect("Network interface switched");
+                connectInternal(true);
+            });
+        }
+    }
+
+    private static boolean isSessionValidForServer(@Nullable DeviceSession session, @NonNull String normalizedServerUrl) {
+        if (session == null || session.isExpired(System.currentTimeMillis())) {
+            return false;
+        }
+        String boundUrl = session.getServerUrl();
+        return boundUrl != null && boundUrl.equalsIgnoreCase(normalizedServerUrl.trim());
+    }
+
+    private static boolean isTlsCertificateError(@Nullable Throwable error) {
+        for (Throwable cur = error; cur != null; cur = cur.getCause()) {
+            if (cur instanceof SSLException || cur instanceof CertPathValidatorException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @NonNull public LiveData<ConnectionSnapshot> getConnectionState() { return connectionLiveData; }
@@ -309,6 +518,8 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
     @NonNull public LiveData<List<ActivityLogItem>> getActivityHistory() { return activityLiveData; }
     @NonNull public LiveData<PendingBiometricSignRequest> getPendingBiometricSignRequest() { return biometricRequestLiveData; }
     @NonNull public LiveData<String> getPairingFeedback() { return pairingFeedbackLiveData; }
+    @NonNull public LiveData<List<DiscoveredLocalServer>> getDiscoveredLocalServers() { return discoveredLocalServersLiveData; }
+    @NonNull public LiveData<String> getDiscoveryStatus() { return discoveryStatusLiveData; }
 
     @NonNull public ConnectionSnapshot getCurrentConnectionSnapshot() { return currentSnapshot; }
     @NonNull public RemoteAuthSnapshot getCurrentRemoteAuthSnapshot() { return currentAuthSnapshot; }
@@ -316,6 +527,152 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
     @NonNull public DeviceIdentityManager getIdentityManager() { return identityManager; }
     @NonNull public SettingsRepository getSettingsRepository() { return settingsRepository; }
     @NonNull public TrustedComputerStore getTrustedComputerStore() { return trustedComputerStore; }
+    @NonNull public TrustedLocalServerStore getTrustedLocalServerStore() { return trustedLocalServerStore; }
+
+    /**
+     * Resolves a strict pinned local TLS bundle ONLY when Local Wi-Fi Mode is active, the host
+     * is a private RFC 1918 LAN or loopback address, and the user has explicitly enrolled a
+     * trusted local server certificate. Returns null in Public Internet / USB modes so standard
+     * OS CA validation is never altered.
+     */
+    @Nullable
+    private PinnedLocalTlsSupport.PinnedTlsBundle resolvePinnedLocalTlsForHost(@NonNull String host) {
+        AppSettings settings = settingsRepository.load();
+        if (settings.getConnectionProfile() != ConnectionProfile.LOCAL_WIFI) {
+            return null;
+        }
+        if (!ServerUrlPolicy.isPrivateLanOrLoopbackHost(host)) {
+            return null;
+        }
+        TrustedLocalServerIdentity pinned = trustedLocalServerStore.load();
+        if (pinned == null) {
+            return null;
+        }
+        try {
+            return PinnedLocalTlsSupport.createPinnedTlsBundle(pinned);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * Explicitly enrolls a scanned Local Wi-Fi QR server certificate trust record, migrates
+     * settings to {@link ConnectionProfile#LOCAL_WIFI}, preserves all Android Keystore biometric
+     * and identity keys and paired computers, clears stale session tokens, and tests connectivity.
+     */
+    public void enrollLocalWifiServer(@NonNull LocalWifiQrData qr, boolean explicitReplacementApproved) {
+        networkExecutor.execute(() -> {
+            TrustedLocalServerIdentity identity = qr.toTrustedIdentity(System.currentTimeMillis());
+            if (explicitReplacementApproved) {
+                trustedLocalServerStore.replaceWithExplicitUserApproval(identity);
+            } else {
+                trustedLocalServerStore.enrollInitialOrSameServer(identity);
+            }
+
+            AppSettings prev = settingsRepository.load();
+            String effectiveOwnerKey = (qr.getOwnerKey() != null && !qr.getOwnerKey().isEmpty()
+                    && "owner_phonekey".equals(prev.getOwnerKey()))
+                    ? qr.getOwnerKey()
+                    : prev.getOwnerKey();
+
+            AppSettings next = new AppSettings(
+                    qr.getHttpsBaseUrl(),
+                    effectiveOwnerKey,
+                    prev.getOwnerDisplayName(),
+                    prev.isAutoReconnectEnabled(),
+                    prev.getConnectionTimeoutSeconds(),
+                    prev.isNotificationsEnabled(),
+                    false,
+                    prev.isForegroundRelayServiceEnabled(),
+                    ConnectionProfile.LOCAL_WIFI
+            );
+
+            boolean urlChanged = !prev.getServerBaseUrl().equalsIgnoreCase(next.getServerBaseUrl());
+            recordActivity(
+                    ActivityLogItem.Category.SECURITY,
+                    ActivityLogItem.Outcome.SUCCESS,
+                    "Local Wi-Fi Server Certificate Pinned",
+                    "Explicitly pinned '" + qr.getComputerName() + "' (" + qr.getServerId()
+                            + ") at " + qr.getHttpsBaseUrl() + " (SPKI: " + qr.getSpkiPinSha256() + ").",
+                    qr.getComputerName()
+            );
+
+            applyServerConfigurationChange(next, urlChanged || prev.getConnectionProfile() != ConnectionProfile.LOCAL_WIFI);
+        });
+    }
+
+    /**
+     * Updates the Local Wi-Fi server address when an already-pinned PC receives a new DHCP LAN IP.
+     * Security invariant: NEVER alters the pinned SPKI hash; the TLS handshake still verifies
+     * the pinned ECDSA P-256 server identity before sending any session credentials.
+     */
+    public void applyDiscoveredPinnedIpUpdate(@NonNull DiscoveredLocalServer discovered) {
+        if (!discovered.isTrustedPinned()) {
+            return;
+        }
+        networkExecutor.execute(() -> {
+            if (!trustedLocalServerStore.updateLastKnownBaseUrlForPinnedServer(
+                    discovered.getServerId(), discovered.getHttpsBaseUrl())) {
+                return;
+            }
+            AppSettings prev = settingsRepository.load();
+            AppSettings next = new AppSettings(
+                    discovered.getHttpsBaseUrl(),
+                    prev.getOwnerKey(),
+                    prev.getOwnerDisplayName(),
+                    prev.isAutoReconnectEnabled(),
+                    prev.getConnectionTimeoutSeconds(),
+                    prev.isNotificationsEnabled(),
+                    false,
+                    prev.isForegroundRelayServiceEnabled(),
+                    ConnectionProfile.LOCAL_WIFI
+            );
+            recordActivity(
+                    ActivityLogItem.Category.INTERNET,
+                    ActivityLogItem.Outcome.INFO,
+                    "Local Wi-Fi IP Updated (Pinned Server)",
+                    "Updated LAN address for pinned server '" + discovered.getComputerName()
+                            + "' to " + discovered.getHttpsBaseUrl() + ". SPKI pin unchanged.",
+                    discovered.getComputerName()
+            );
+            applyServerConfigurationChange(next, true);
+        });
+    }
+
+    public void clearTrustedLocalServer() {
+        networkExecutor.execute(() -> {
+            trustedLocalServerStore.clear();
+            AppSettings settings = settingsRepository.load();
+            if (settings.getConnectionProfile() == ConnectionProfile.LOCAL_WIFI) {
+                wsClient.disconnect("Pinned Local Wi-Fi certificate cleared");
+            }
+            recordActivity(
+                    ActivityLogItem.Category.SECURITY,
+                    ActivityLogItem.Outcome.WARNING,
+                    "Pinned Local Server Cleared",
+                    "Removed pinned Local Wi-Fi server certificate trust record.",
+                    null
+            );
+        });
+    }
+
+    public void discoverLocalWifiServers() {
+        discoveryStatusLiveData.postValue("Scanning local Wi-Fi network (mDNS + LAN UDP)...");
+        networkExecutor.execute(() -> {
+            TrustedLocalServerIdentity pinned = trustedLocalServerStore.load();
+            List<DiscoveredLocalServer> found = LanDiscoveryManager.discoverLocalServers(appContext, pinned, 2500);
+            discoveredLocalServersLiveData.postValue(found);
+            if (found.isEmpty()) {
+                discoveryStatusLiveData.postValue(
+                        "No PhoneKey PCs discovered on this Wi-Fi network. Confirm scripts/start-phonekey-wifi.ps1 is running and Windows Firewall allows Private LAN ports 8443/TCP & 45843/UDP, or scan the QR code / enter IP manually."
+                );
+            } else {
+                discoveryStatusLiveData.postValue(
+                        "Found " + found.size() + " PhoneKey PC(s) on local Wi-Fi. Discovery is unauthenticated; TLS pin verification is enforced on connect."
+                );
+            }
+        });
+    }
 
     public void setAppInForeground(boolean foreground) {
         this.appInForeground = foreground;
@@ -400,33 +757,44 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                     return;
                 }
 
-                ConnectionState next = wsClient.isAuthenticated()
+                boolean sameConnectedServer = wsClient.isAuthenticated()
+                        && currentSnapshot.serverBaseUrl.equalsIgnoreCase(ep.getNormalizedBaseUrl());
+                ConnectionState next = sameConnectedServer
                         ? ConnectionState.CONNECTED_AND_AUTHENTICATED
                         : (identityManager.isRevoked() ? ConnectionState.DEVICE_REVOKED : ConnectionState.SERVER_CONNECTED);
 
                 updateConnection(next, ep.getNormalizedBaseUrl(), true, reg,
-                        currentSnapshot.sessionAuthenticated, wsClient.isAuthenticated(),
-                        health, currentSnapshot.sessionExpiresAtUtc, currentSnapshot.lastSuccessfulConnectionMillis,
+                        sameConnectedServer && currentSnapshot.sessionAuthenticated, sameConnectedServer,
+                        health, sameConnectedServer ? currentSnapshot.sessionExpiresAtUtc : null,
+                        currentSnapshot.lastSuccessfulConnectionMillis,
                         "Server online (v" + health.getVersion() + ", DB: " + health.getDatabase()
-                                + "/" + health.getDatabaseProvider() + ", WS clients: "
-                                + health.getActiveWebSocketConnections() + ").",
+                                + "/" + health.getDatabaseProvider() + ").",
                         null);
 
                 recordActivity(ActivityLogItem.Category.INTERNET, ActivityLogItem.Outcome.SUCCESS,
                         "Server Health Verified",
                         "Connected to " + ep.getNormalizedBaseUrl() + " (db=" + health.getDatabase()
-                                + "/" + health.getDatabaseProvider() + ", activeWS=" + health.getActiveWebSocketConnections() + ").",
+                                + ", protocol=v" + health.getProtocolVersion() + ").",
                         null);
             } catch (Exception e) {
-                String msg = "Server unavailable at " + ep.getNormalizedBaseUrl() + ": " + safeMsg(e);
-                Log.w("PhoneKeyNet", "Health check failed (" + e.getClass().getSimpleName() + "): " + safeMsg(e));
+                boolean tlsError = isTlsCertificateError(e);
+                String msg = tlsError
+                        ? "TLS certificate validation failed for " + ep.getNormalizedBaseUrl() + ": " + safeMsg(e)
+                        : "Server unavailable at " + ep.getNormalizedBaseUrl() + ": " + safeMsg(e);
+                if (BuildConfig.DEBUG) {
+                    Log.w("PhoneKeyNet", "Health check failed (" + e.getClass().getSimpleName() + "): " + safeMsg(e));
+                }
                 updateConnection(
-                        wsClient.isAuthenticated() ? currentSnapshot.state : ConnectionState.SERVER_UNAVAILABLE,
+                        tlsError
+                                ? ConnectionState.CONNECTION_ERROR
+                                : (wsClient.isAuthenticated() ? currentSnapshot.state : ConnectionState.SERVER_UNAVAILABLE),
                         ep.getNormalizedBaseUrl(), false,
                         identityManager.isRegisteredForServer(ep.getNormalizedBaseUrl()),
                         currentSnapshot.sessionAuthenticated, wsClient.isAuthenticated(),
                         null, currentSnapshot.sessionExpiresAtUtc, currentSnapshot.lastSuccessfulConnectionMillis,
-                        "Unable to reach PhoneKey server.",
+                        tlsError
+                                ? "TLS certificate or hostname validation failed (connection blocked)."
+                                : "Unable to reach PhoneKey server.",
                         msg
                 );
             }
@@ -568,6 +936,7 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
      */
     public void connect() {
         userDisconnected = false;
+        reconnectAttempt.set(0);
         cancelReconnectTask();
         networkExecutor.execute(() -> connectInternal(false));
     }
@@ -578,6 +947,7 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
         cancelSessionRotationTask();
         cancelActiveChallenge("Disconnected by user");
         wsClient.disconnect("Disconnected by Android user");
+        PhoneKeyRelayService.stop(appContext);
 
         updateConnection(ConnectionState.DISCONNECTED, currentSnapshot.serverBaseUrl,
                 currentSnapshot.serverReachable, currentSnapshot.deviceRegistered,
@@ -695,13 +1065,21 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
 
             wsClient.connect(ep.getWebSocketUrl(), session.getSessionToken(), settings.getConnectionTimeoutSeconds());
         } catch (Exception e) {
-            String msg = "Unable to connect to " + ep.getNormalizedBaseUrl() + ": " + safeMsg(e);
-            updateConnection(ConnectionState.SERVER_UNAVAILABLE, ep.getNormalizedBaseUrl(), false,
+            boolean tlsError = isTlsCertificateError(e);
+            String msg = tlsError
+                    ? "TLS certificate validation failed for " + ep.getNormalizedBaseUrl() + ": " + safeMsg(e)
+                    : "Unable to connect to " + ep.getNormalizedBaseUrl() + ": " + safeMsg(e);
+            updateConnection(
+                    tlsError ? ConnectionState.CONNECTION_ERROR : ConnectionState.SERVER_UNAVAILABLE,
+                    ep.getNormalizedBaseUrl(), false,
                     identityManager.isRegisteredForServer(ep.getNormalizedBaseUrl()),
                     currentSnapshot.sessionAuthenticated, false,
                     null, currentSnapshot.sessionExpiresAtUtc, currentSnapshot.lastSuccessfulConnectionMillis,
-                    "PhoneKey backend server is unavailable.", msg);
-            if (isReconnect) {
+                    tlsError
+                            ? "TLS certificate or hostname validation failed (connection blocked)."
+                            : "PhoneKey backend server is unavailable.",
+                    msg);
+            if (!tlsError && (isReconnect || settings.isAutoReconnectEnabled())) {
                 scheduleReconnectIfAllowed(msg);
             }
         }
@@ -732,8 +1110,8 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                 return;
             }
             DeviceSession session = sessionStore.load();
-            if (session == null || session.isExpired(System.currentTimeMillis())) {
-                pairingFeedbackLiveData.postValue("Active session required before pairing. Connect or Reauthenticate first.");
+            if (!isSessionValidForServer(session, vr.getEndpoints().getNormalizedBaseUrl())) {
+                pairingFeedbackLiveData.postValue("Active session for the configured server is required before pairing. Connect or Reauthenticate first.");
                 return;
             }
 
@@ -965,8 +1343,8 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             AppSettings settings = settingsRepository.load();
             ServerUrlPolicy.ValidationResult vr = validateSettingsUrl(settings);
             DeviceSession session = sessionStore.load();
-            if (!vr.isValid() || vr.getEndpoints() == null || session == null
-                    || session.isExpired(System.currentTimeMillis())) {
+            if (!vr.isValid() || vr.getEndpoints() == null
+                    || !isSessionValidForServer(session, vr.getEndpoints().getNormalizedBaseUrl())) {
                 computersLiveData.postValue(trustedComputerStore.getAll());
                 return;
             }
@@ -996,7 +1374,8 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             AppSettings settings = settingsRepository.load();
             ServerUrlPolicy.ValidationResult vr = validateSettingsUrl(settings);
             DeviceSession session = sessionStore.load();
-            if (vr.isValid() && vr.getEndpoints() != null && session != null && !session.isExpired(System.currentTimeMillis())) {
+            if (vr.isValid() && vr.getEndpoints() != null
+                    && isSessionValidForServer(session, vr.getEndpoints().getNormalizedBaseUrl())) {
                 try {
                     apiClient.renameDevice(
                             vr.getEndpoints().getApiBaseUrl(),
@@ -1088,8 +1467,12 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                     req.registrationTimestampIso != null ? req.registrationTimestampIso : IsoTimestampParser.formatUtcIso(System.currentTimeMillis()),
                     req.registrationNonceBase64 != null ? req.registrationNonceBase64 : "",
                     signatureBase64,
-                    settings.getConnectionTimeoutSeconds()
+                    settings.getConnectionTimeoutSeconds(),
+                    pendingEnrollmentToken
             );
+
+            // Clear memory-only enrollment token immediately after successful registration
+            pendingEnrollmentToken = null;
 
             identityManager.markRegistered(ep.getNormalizedBaseUrl(), settings.getOwnerKey(), res.registeredAtUtc);
             sessionStore.save(res.session);
@@ -1160,8 +1543,8 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
     ) {
         PairingQrData qr = req.pairingQrData;
         DeviceSession session = sessionStore.load();
-        if (qr == null || session == null) {
-            pairingFeedbackLiveData.postValue("Pairing session context missing.");
+        if (qr == null || !isSessionValidForServer(session, ep.getNormalizedBaseUrl())) {
+            pairingFeedbackLiveData.postValue("Active session for the configured server is missing.");
             return;
         }
         try {
@@ -1272,12 +1655,16 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                 null);
 
         startSessionRotationLoop();
+        if (settingsRepository.load().isForegroundRelayServiceEnabled()) {
+            PhoneKeyRelayService.startIfPermitted(appContext);
+        }
         refreshComputersFromServer();
     }
 
     @Override
     public void onAuthenticationRejected(@NonNull String errorCode, @NonNull String message) {
         if ("DEVICE_REVOKED".equals(errorCode)) {
+            PhoneKeyRelayService.stop(appContext);
             identityManager.markRevoked();
             updateConnection(ConnectionState.DEVICE_REVOKED, currentSnapshot.serverBaseUrl,
                     true, true, false, false, currentSnapshot.lastHealth, null,
@@ -1604,6 +1991,9 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             if (!vr.isValid() || vr.getEndpoints() == null) {
                 return;
             }
+            if (!isSessionValidForServer(cur, vr.getEndpoints().getNormalizedBaseUrl())) {
+                return;
+            }
             try {
                 DeviceSession rotated = apiClient.rotateSession(
                         vr.getEndpoints().getApiBaseUrl(),
@@ -1612,12 +2002,25 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                         settings.getConnectionTimeoutSeconds()
                 );
                 sessionStore.save(rotated);
+                wsClient.sendSessionRefresh(rotated.getSessionToken());
                 updateConnection(currentSnapshot.state, currentSnapshot.serverBaseUrl, true, true,
                         true, wsClient.isAuthenticated(), currentSnapshot.lastHealth,
                         rotated.getExpiresAtUtcIso(), currentSnapshot.lastSuccessfulConnectionMillis,
                         currentSnapshot.statusMessage, null);
+            } catch (BackendApiException apiEx) {
+                if (apiEx.getHttpStatusCode() == 401) {
+                    sessionStore.clear();
+                    updateConnection(ConnectionState.SESSION_EXPIRED, currentSnapshot.serverBaseUrl, true, true,
+                            false, false, currentSnapshot.lastHealth, null,
+                            currentSnapshot.lastSuccessfulConnectionMillis,
+                            "Session expired during renewal. Tap 'Reauthenticate'.", apiEx.getServerMessage());
+                    wsClient.disconnect("Session expired");
+                } else if ("DEVICE_REVOKED".equals(apiEx.getErrorCode())) {
+                    onAuthenticationRejected("DEVICE_REVOKED", apiEx.getServerMessage());
+                    wsClient.disconnect("Device revoked");
+                }
             } catch (Exception ignored) {
-                // Next cycle or reconnect will handle session expiration safely
+                // Transient network error: retry on next cycle or reconnect
             }
         }, 2, 2, TimeUnit.MINUTES);
     }
@@ -1797,11 +2200,22 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
     }
 
     private ServerUrlPolicy.ValidationResult validateSettingsUrl(@NonNull AppSettings settings) {
-        return ServerUrlPolicy.validateAndResolve(
+        ServerUrlPolicy.ValidationResult vr = ServerUrlPolicy.validateAndResolve(
                 settings.getServerBaseUrl(),
                 BuildConfig.DEBUG,
-                settings.isAllowDebugLoopbackHttp()
+                settings.isAllowDebugLoopbackHttp(),
+                settings.getConnectionProfile()
         );
+        if (!vr.isValid()) {
+            return vr;
+        }
+        if (settings.getConnectionProfile() == ConnectionProfile.LOCAL_WIFI
+                && trustedLocalServerStore.load() == null) {
+            return ServerUrlPolicy.ValidationResult.fail(
+                    "Local Wi-Fi Mode requires explicit server certificate enrollment. Scan the Local Wi-Fi QR code shown on Windows first."
+            );
+        }
+        return vr;
     }
 
     private void updateConnection(

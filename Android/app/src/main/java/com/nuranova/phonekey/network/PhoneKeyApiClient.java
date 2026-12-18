@@ -3,6 +3,7 @@ package com.nuranova.phonekey.network;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import com.nuranova.phonekey.BuildConfig;
 import com.nuranova.phonekey.model.BackendApiException;
 import com.nuranova.phonekey.model.DeviceSession;
 import com.nuranova.phonekey.model.PairedComputer;
@@ -15,17 +16,21 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.Proxy;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.ConnectionPool;
+import okhttp3.ConnectionSpec;
 import okhttp3.HttpUrl;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -134,8 +139,14 @@ public final class PhoneKeyApiClient {
     }
 
     private final OkHttpClient baseClient;
+    private final boolean enforceTransportTls;
+    @Nullable private final PinnedLocalTlsSupport.LocalTlsConfigProvider localTlsConfigProvider;
 
     public PhoneKeyApiClient() {
+        this((PinnedLocalTlsSupport.LocalTlsConfigProvider) null);
+    }
+
+    public PhoneKeyApiClient(@Nullable PinnedLocalTlsSupport.LocalTlsConfigProvider localTlsConfigProvider) {
         this(new OkHttpClient.Builder()
                 // Short idle keep-alive window (3s < Node.js default 5s Keep-Alive timeout)
                 // plus retryOnConnectionFailure(true) so OkHttp transparently recovers if a
@@ -144,11 +155,26 @@ public final class PhoneKeyApiClient {
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .retryOnConnectionFailure(true)
-                .build());
+                .build(), true, localTlsConfigProvider);
     }
 
     public PhoneKeyApiClient(@NonNull OkHttpClient baseClient) {
+        this(baseClient, true, null);
+    }
+
+    /** Package-private constructor for local unit tests exercising keep-alive against MockWebServer hostnames. */
+    PhoneKeyApiClient(@NonNull OkHttpClient baseClient, boolean enforceTransportTls) {
+        this(baseClient, enforceTransportTls, null);
+    }
+
+    PhoneKeyApiClient(
+            @NonNull OkHttpClient baseClient,
+            boolean enforceTransportTls,
+            @Nullable PinnedLocalTlsSupport.LocalTlsConfigProvider localTlsConfigProvider
+    ) {
         this.baseClient = baseClient;
+        this.enforceTransportTls = enforceTransportTls || !BuildConfig.DEBUG;
+        this.localTlsConfigProvider = localTlsConfigProvider;
     }
 
     @NonNull
@@ -180,6 +206,37 @@ public final class PhoneKeyApiClient {
             @NonNull String proofOfPossessionSignatureBase64,
             int timeoutSeconds
     ) throws IOException, BackendApiException {
+        return registerAndroidDevice(
+                apiBaseUrl,
+                normalizedServerUrl,
+                ownerKey,
+                ownerDisplayName,
+                deviceId,
+                displayName,
+                publicKeySpkiBase64,
+                timestampUtcIso,
+                nonceBase64,
+                proofOfPossessionSignatureBase64,
+                timeoutSeconds,
+                null
+        );
+    }
+
+    @NonNull
+    public RegistrationResult registerAndroidDevice(
+            @NonNull String apiBaseUrl,
+            @NonNull String normalizedServerUrl,
+            @NonNull String ownerKey,
+            @Nullable String ownerDisplayName,
+            @NonNull String deviceId,
+            @NonNull String displayName,
+            @NonNull String publicKeySpkiBase64,
+            @NonNull String timestampUtcIso,
+            @NonNull String nonceBase64,
+            @NonNull String proofOfPossessionSignatureBase64,
+            int timeoutSeconds,
+            @Nullable String enrollmentToken
+    ) throws IOException, BackendApiException {
         try {
             JSONObject body = new JSONObject();
             body.put("ownerKey", ownerKey);
@@ -194,7 +251,14 @@ public final class PhoneKeyApiClient {
             body.put("nonceBase64", nonceBase64);
             body.put("proofOfPossessionSignatureBase64", proofOfPossessionSignatureBase64);
 
-            HttpResult res = execute("POST", apiBaseUrl + "/devices/register", body.toString(), null, timeoutSeconds);
+            HttpResult res = execute(
+                    "POST",
+                    apiBaseUrl + "/devices/register",
+                    body.toString(),
+                    null,
+                    enrollmentToken,
+                    timeoutSeconds
+            );
             ensureSuccess(res);
 
             JSONObject json = new JSONObject(res.body);
@@ -420,8 +484,31 @@ public final class PhoneKeyApiClient {
             @Nullable String bearerToken,
             int timeoutSeconds
     ) throws IOException {
-        int clamped = Math.max(5, Math.min(60, timeoutSeconds));
+        return execute(method, url, jsonBody, bearerToken, null, timeoutSeconds);
+    }
+
+    private HttpResult execute(
+            @NonNull String method,
+            @NonNull String url,
+            @Nullable String jsonBody,
+            @Nullable String bearerToken,
+            @Nullable String enrollmentToken,
+            int timeoutSeconds
+    ) throws IOException {
+        HttpUrl parsedUrl = HttpUrl.parse(url);
+        if (parsedUrl == null) {
+            throw new IOException("Invalid PhoneKey backend URL.");
+        }
+        boolean isHttps = "https".equalsIgnoreCase(parsedUrl.scheme());
         boolean loopbackCleartext = isLoopbackCleartextHttp(url);
+
+        // Defense-in-depth transport guard: release builds strictly prohibit all cleartext HTTP,
+        // and debug builds prohibit cleartext HTTP to any non-loopback host.
+        if (!isHttps && (!BuildConfig.DEBUG || (enforceTransportTls && !loopbackCleartext))) {
+            throw new IOException("Cleartext HTTP is strictly prohibited. Use HTTPS with valid TLS certificates.");
+        }
+
+        int clamped = Math.max(5, Math.min(60, timeoutSeconds));
 
         OkHttpClient.Builder clientBuilder = baseClient.newBuilder()
                 .connectTimeout(clamped, TimeUnit.SECONDS)
@@ -429,12 +516,28 @@ public final class PhoneKeyApiClient {
                 .writeTimeout(clamped, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true);
 
-        if (loopbackCleartext) {
-            // For debug ADB-reverse loopback HTTP: force pure HTTP/1.1 and bypass any device
-            // Wi-Fi proxy so localhost traffic goes directly over the USB reverse tunnel.
-            clientBuilder
-                    .protocols(Collections.singletonList(Protocol.HTTP_1_1))
-                    .proxy(Proxy.NO_PROXY);
+        if (isHttps) {
+            // Enforce modern TLS (TLS 1.2 / 1.3) with standard OS certificate and hostname validation
+            clientBuilder.connectionSpecs(Collections.singletonList(ConnectionSpec.MODERN_TLS));
+            // For explicitly enrolled Local Wi-Fi Mode private LAN hosts ONLY, attach pinned local TLS validator
+            if (localTlsConfigProvider != null) {
+                PinnedLocalTlsSupport.PinnedTlsBundle pinned = localTlsConfigProvider.getPinnedTlsForHost(parsedUrl.host());
+                if (pinned != null) {
+                    clientBuilder
+                            .sslSocketFactory(pinned.sslSocketFactory, pinned.trustManager)
+                            .hostnameVerifier(pinned.hostnameVerifier)
+                            .proxy(Proxy.NO_PROXY);
+                }
+            }
+        } else {
+            clientBuilder.connectionSpecs(Collections.singletonList(ConnectionSpec.CLEARTEXT));
+            if (loopbackCleartext) {
+                // For debug ADB-reverse loopback HTTP: force pure HTTP/1.1 and bypass any device
+                // Wi-Fi proxy so localhost traffic goes directly over the USB reverse tunnel.
+                clientBuilder
+                        .protocols(Collections.singletonList(Protocol.HTTP_1_1))
+                        .proxy(Proxy.NO_PROXY);
+            }
         }
 
         OkHttpClient client = clientBuilder.build();
@@ -455,6 +558,10 @@ public final class PhoneKeyApiClient {
             rb.header("Authorization", "Bearer " + bearerToken.trim());
         }
 
+        if (enrollmentToken != null && !enrollmentToken.trim().isEmpty()) {
+            rb.header("X-PhoneKey-Enrollment-Token", enrollmentToken.trim());
+        }
+
         if ("GET".equals(method)) {
             rb.get();
         } else {
@@ -466,11 +573,25 @@ public final class PhoneKeyApiClient {
             ResponseBody body = response.body();
             String text = "";
             if (body != null) {
-                byte[] bytes = body.bytes();
-                if (bytes.length > ProtocolConstants.MAX_HTTP_RESPONSE_BYTES) {
+                long declaredLength = body.contentLength();
+                if (declaredLength > ProtocolConstants.MAX_HTTP_RESPONSE_BYTES) {
                     throw new IOException("Backend HTTP response exceeded safe 256 KB limit.");
                 }
-                text = new String(bytes, StandardCharsets.UTF_8);
+                // Stream-bounded read prevents pre-check OOM if a malicious server omits Content-Length
+                try (InputStream is = body.byteStream()) {
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    byte[] chunk = new byte[4096];
+                    int total = 0;
+                    int read;
+                    while ((read = is.read(chunk)) != -1) {
+                        total += read;
+                        if (total > ProtocolConstants.MAX_HTTP_RESPONSE_BYTES) {
+                            throw new IOException("Backend HTTP response exceeded safe 256 KB limit.");
+                        }
+                        out.write(chunk, 0, read);
+                    }
+                    text = new String(out.toByteArray(), StandardCharsets.UTF_8);
+                }
             }
             return new HttpResult(response.code(), text);
         }

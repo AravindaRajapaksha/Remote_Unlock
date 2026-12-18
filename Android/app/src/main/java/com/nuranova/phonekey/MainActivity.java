@@ -1,8 +1,11 @@
 package com.nuranova.phonekey;
 
+import android.Manifest;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
 import android.widget.Toast;
 
@@ -14,6 +17,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.biometric.BiometricPrompt;
+import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.GravityCompat;
 import androidx.core.view.ViewCompat;
@@ -26,9 +30,12 @@ import com.nuranova.phonekey.auth.BiometricAuthManager;
 import com.nuranova.phonekey.auth.BiometricAuthResult;
 import com.nuranova.phonekey.auth.BiometricAvailability;
 import com.nuranova.phonekey.databinding.ActivityMainBinding;
+import com.nuranova.phonekey.model.LocalWifiQrData;
 import com.nuranova.phonekey.model.PairingQrData;
+import com.nuranova.phonekey.model.TrustedLocalServerIdentity;
 import com.nuranova.phonekey.network.PhoneKeyConnectionManager;
 import com.nuranova.phonekey.notifications.PhoneKeyNotificationHelper;
+import com.nuranova.phonekey.protocol.LocalWifiQrParser;
 import com.nuranova.phonekey.protocol.PairingQrParser;
 import com.nuranova.phonekey.security.KeystoreOperationException;
 import com.nuranova.phonekey.ui.ActivityFragment;
@@ -76,6 +83,17 @@ public class MainActivity extends AppCompatActivity implements BiometricAuthCall
                 }
             });
 
+    private final ActivityResultLauncher<String> notificationPermissionLauncher =
+            registerForActivityResult(new ActivityResultContracts.RequestPermission(), granted -> {
+                if (!granted) {
+                    Toast.makeText(
+                            this,
+                            "Notification permission denied. Background authentication challenge alerts will not appear until enabled in Android Settings.",
+                            Toast.LENGTH_LONG
+                    ).show();
+                }
+            });
+
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         EdgeToEdge.enable(
@@ -95,6 +113,7 @@ public class MainActivity extends AppCompatActivity implements BiometricAuthCall
 
         setupNavigation();
         observeConnectionAndCryptoRequests();
+        requestNotificationPermissionIfNeeded();
 
         if (savedInstanceState == null) {
             String target = getIntent() != null
@@ -144,6 +163,19 @@ public class MainActivity extends AppCompatActivity implements BiometricAuthCall
     public void launchQrPairingScanner() {
         Intent intent = new Intent(this, QrScannerActivity.class);
         qrScannerLauncher.launch(intent);
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return;
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        if (connectionManager.getSettingsRepository().load().isNotificationsEnabled()) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS);
+        }
     }
 
     public void navigateToTab(@NonNull String tabKey) {
@@ -286,6 +318,10 @@ public class MainActivity extends AppCompatActivity implements BiometricAuthCall
     }
 
     private void handleScannedPairingQr(@NonNull String rawQrPayload) {
+        if (LocalWifiQrParser.isLocalWifiQrPayload(rawQrPayload)) {
+            handleScannedLocalWifiTrustQr(rawQrPayload);
+            return;
+        }
         try {
             PairingQrData qr = PairingQrParser.parseAndValidate(rawQrPayload, System.currentTimeMillis());
 
@@ -307,7 +343,57 @@ public class MainActivity extends AppCompatActivity implements BiometricAuthCall
                     .show();
         } catch (IllegalArgumentException e) {
             new AlertDialog.Builder(this)
-                    .setTitle("Invalid Pairing QR Code")
+                    .setTitle("Invalid QR Code")
+                    .setMessage(e.getMessage())
+                    .setPositiveButton("OK", null)
+                    .show();
+        }
+    }
+
+    private void handleScannedLocalWifiTrustQr(@NonNull String rawQrPayload) {
+        try {
+            LocalWifiQrData qr = LocalWifiQrParser.parseAndValidate(rawQrPayload);
+            TrustedLocalServerIdentity existing = connectionManager.getTrustedLocalServerStore().load();
+            boolean replacingDifferentServer = existing != null
+                    && !existing.getSpkiPinSha256().equalsIgnoreCase(qr.getSpkiPinSha256());
+
+            String title = replacingDifferentServer
+                    ? "Replace Pinned Local Wi-Fi Server?"
+                    : "Enroll Local Wi-Fi Server Trust";
+
+            StringBuilder msg = new StringBuilder();
+            if (replacingDifferentServer) {
+                msg.append("WARNING: You already trust a different local server ('")
+                        .append(existing.getDisplayName())
+                        .append("'). Replacing it requires your explicit approval.\n\n");
+            }
+            msg.append("Pin this PC's self-hosted Local Wi-Fi HTTPS/WSS certificate and switch to Local Wi-Fi Mode?\n\n")
+                    .append("Computer Name:\n").append(qr.getComputerName()).append("\n\n")
+                    .append("Server ID:\n").append(qr.getServerId()).append("\n\n")
+                    .append("Local HTTPS URL:\n").append(qr.getHttpsBaseUrl()).append("\n\n")
+                    .append("Certificate SHA-256:\n").append(qr.getCertFingerprintSha256()).append("\n\n")
+                    .append("SPKI Pin SHA-256:\n").append(qr.getSpkiPinSha256()).append("\n\n")
+                    .append("Existing Android Keystore biometric keys and paired computers will be PRESERVED.");
+
+            new AlertDialog.Builder(this)
+                    .setTitle(title)
+                    .setMessage(msg.toString())
+                    .setPositiveButton(replacingDifferentServer ? "Replace & Trust" : "Trust & Connect", (d, w) -> {
+                        connectionManager.enrollLocalWifiServer(qr, replacingDifferentServer);
+                        navigateToTab("connections");
+                        Toast.makeText(
+                                this,
+                                "Local Wi-Fi server certificate pinned. Testing secure LAN HTTPS...",
+                                Toast.LENGTH_SHORT
+                        ).show();
+                    })
+                    .setNegativeButton("Reject", (d, w) ->
+                            Toast.makeText(this, "Local Wi-Fi server enrollment rejected.", Toast.LENGTH_SHORT).show()
+                    )
+                    .show();
+        } catch (IllegalArgumentException e) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Invalid Local Wi-Fi QR Code")
                     .setMessage(e.getMessage())
                     .setPositiveButton("OK", null)
                     .show();

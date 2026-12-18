@@ -3,6 +3,8 @@ package com.nuranova.phonekey.protocol;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import com.nuranova.phonekey.model.ConnectionProfile;
+
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Locale;
@@ -26,6 +28,7 @@ public final class ServerUrlPolicy {
         private final String webSocketUrl;
         private final boolean encryptedTls;
         private final boolean loopback;
+        private final boolean privateLan;
 
         public ResolvedEndpoints(
                 @NonNull String normalizedBaseUrl,
@@ -34,11 +37,23 @@ public final class ServerUrlPolicy {
                 boolean encryptedTls,
                 boolean loopback
         ) {
+            this(normalizedBaseUrl, apiBaseUrl, webSocketUrl, encryptedTls, loopback, false);
+        }
+
+        public ResolvedEndpoints(
+                @NonNull String normalizedBaseUrl,
+                @NonNull String apiBaseUrl,
+                @NonNull String webSocketUrl,
+                boolean encryptedTls,
+                boolean loopback,
+                boolean privateLan
+        ) {
             this.normalizedBaseUrl = normalizedBaseUrl;
             this.apiBaseUrl = apiBaseUrl;
             this.webSocketUrl = webSocketUrl;
             this.encryptedTls = encryptedTls;
             this.loopback = loopback;
+            this.privateLan = privateLan;
         }
 
         @NonNull public String getNormalizedBaseUrl() { return normalizedBaseUrl; }
@@ -46,6 +61,7 @@ public final class ServerUrlPolicy {
         @NonNull public String getWebSocketUrl() { return webSocketUrl; }
         public boolean isEncryptedTls() { return encryptedTls; }
         public boolean isLoopback() { return loopback; }
+        public boolean isPrivateLan() { return privateLan; }
     }
 
     public static final class ValidationResult {
@@ -78,8 +94,18 @@ public final class ServerUrlPolicy {
             boolean isDebugBuild,
             boolean allowDebugLoopbackHttp
     ) {
+        return validateAndResolve(rawBaseUrl, isDebugBuild, allowDebugLoopbackHttp, null);
+    }
+
+    @NonNull
+    public static ValidationResult validateAndResolve(
+            @Nullable String rawBaseUrl,
+            boolean isDebugBuild,
+            boolean allowDebugLoopbackHttp,
+            @Nullable ConnectionProfile connectionProfile
+    ) {
         if (rawBaseUrl == null || rawBaseUrl.trim().isEmpty()) {
-            return ValidationResult.fail("Server address is not configured. Enter your HTTPS PhoneKey server URL in Settings.");
+            return ValidationResult.fail("Server address is not configured. Enter your HTTPS PhoneKey server URL in Settings or scan the Local Wi-Fi QR code.");
         }
 
         String trimmed = rawBaseUrl.trim().replaceAll("/+$", "");
@@ -87,7 +113,7 @@ public final class ServerUrlPolicy {
         try {
             uri = new URI(trimmed);
         } catch (URISyntaxException e) {
-            return ValidationResult.fail("Server address is not a valid URL (example: https://phonekey.example.com).");
+            return ValidationResult.fail("Server address is not a valid URL (example: https://192.168.1.42:8443 or https://phonekey.example.com).");
         }
 
         String scheme = uri.getScheme();
@@ -116,6 +142,20 @@ public final class ServerUrlPolicy {
         }
 
         boolean loopback = isLoopbackHost(host);
+        boolean privateLan = isPrivateLanHost(host);
+
+        if (connectionProfile == ConnectionProfile.LOCAL_WIFI) {
+            if (!isHttps) {
+                return ValidationResult.fail("Local Wi-Fi Mode requires HTTPS/WSS with pinned certificate verification. Cleartext HTTP is prohibited.");
+            }
+            if (!loopback && !privateLan) {
+                return ValidationResult.fail("Host '" + host + "' is not a private LAN IP address. Use Public Internet Mode for remote public servers.");
+            }
+        } else if (connectionProfile == ConnectionProfile.PUBLIC_INTERNET) {
+            if (!isHttps) {
+                return ValidationResult.fail("Public Internet Mode requires HTTPS/WSS. Unencrypted HTTP is prohibited.");
+            }
+        }
 
         if (isHttp) {
             if (!isDebugBuild) {
@@ -136,7 +176,7 @@ public final class ServerUrlPolicy {
         String wsScheme = isHttps ? "wss" : "ws";
         String wsUrl = wsScheme + "://" + authority + ProtocolConstants.WEBSOCKET_PATH;
 
-        return ValidationResult.ok(new ResolvedEndpoints(normalizedBase, apiBase, wsUrl, isHttps, loopback));
+        return ValidationResult.ok(new ResolvedEndpoints(normalizedBase, apiBase, wsUrl, isHttps, loopback, privateLan));
     }
 
     public static boolean isLoopbackHost(@NonNull String host) {
@@ -145,5 +185,57 @@ public final class ServerUrlPolicy {
             cleaned = cleaned.substring(1, cleaned.length() - 1);
         }
         return "127.0.0.1".equals(cleaned) || "localhost".equals(cleaned) || "::1".equals(cleaned);
+    }
+
+    public static boolean isPrivateRfc1918Ipv4(@Nullable String host) {
+        if (host == null || host.trim().isEmpty()) {
+            return false;
+        }
+        String cleaned = host.trim();
+        String[] parts = cleaned.split("\\.");
+        if (parts.length != 4) {
+            return false;
+        }
+        int[] octets = new int[4];
+        for (int i = 0; i < 4; i++) {
+            try {
+                int v = Integer.parseInt(parts[i]);
+                if (v < 0 || v > 255) return false;
+                octets[i] = v;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        if (octets[0] == 10) return true;
+        if (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) return true;
+        return octets[0] == 192 && octets[1] == 168;
+    }
+
+    public static boolean isPrivateLanHost(@Nullable String host) {
+        if (host == null || host.trim().isEmpty()) {
+            return false;
+        }
+        String cleaned = host.trim().toLowerCase(Locale.US);
+        if (cleaned.startsWith("[") && cleaned.endsWith("]")) {
+            cleaned = cleaned.substring(1, cleaned.length() - 1);
+        }
+        int zoneIdx = cleaned.indexOf('%');
+        if (zoneIdx >= 0) {
+            cleaned = cleaned.substring(0, zoneIdx);
+        }
+        if (cleaned.startsWith("::ffff:")) {
+            cleaned = cleaned.substring("::ffff:".length());
+        }
+        if (isPrivateRfc1918Ipv4(cleaned)) {
+            return true;
+        }
+        return cleaned.startsWith("fc") || cleaned.startsWith("fd") || cleaned.startsWith("fe80:");
+    }
+
+    public static boolean isPrivateLanOrLoopbackHost(@Nullable String host) {
+        if (host == null || host.trim().isEmpty()) {
+            return false;
+        }
+        return isLoopbackHost(host) || isPrivateLanHost(host);
     }
 }

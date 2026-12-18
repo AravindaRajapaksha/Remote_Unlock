@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Sockets;
+using PhoneKey.Core.Models;
 
 namespace PhoneKey.Core.Protocol;
 
@@ -11,12 +13,14 @@ public sealed record ResolvedServerEndpoints
     public required Uri WebSocketUri { get; init; }
     public required bool IsLoopback { get; init; }
     public required bool IsEncryptedTls { get; init; }
+    public bool IsPrivateLan { get; init; }
     public string NormalizedBaseUrl => HttpBaseUri.GetLeftPart(UriPartial.Authority).TrimEnd('/');
 }
 
 /// <summary>
 /// Enforces transport security policy for PhoneKey server connections:
 /// - Production builds and ALL non-loopback hosts MUST use HTTPS and WSS.
+/// - Local Wi-Fi Mode MUST use HTTPS and WSS strictly on private RFC 1918 LAN or loopback hosts.
 /// - Unencrypted HTTP/WS is permitted ONLY for explicit local loopback development
 ///   (<c>127.0.0.1</c>, <c>localhost</c>, <c>::1</c>) when explicitly opted in.
 /// - Never automatically falls back from HTTPS/WSS to HTTP/WS.
@@ -29,7 +33,8 @@ public static class ServerUrlPolicy
         bool allowInsecureLoopbackHttp,
         out ResolvedServerEndpoints? endpoints,
         out string error,
-        bool requireStrictProductionTls = false)
+        bool requireStrictProductionTls = false,
+        NetworkConnectionProfile? connectionProfile = null)
     {
         endpoints = null;
         error = string.Empty;
@@ -43,7 +48,7 @@ public static class ServerUrlPolicy
         string trimmed = rawBaseUrl.Trim().TrimEnd('/');
         if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
         {
-            error = "Server address must be a valid absolute URL (for example, https://phonekey.example.com or http://127.0.0.1:8443).";
+            error = "Server address must be a valid absolute URL (for example, https://192.168.1.42:8443 or https://phonekey.example.com).";
             return false;
         }
 
@@ -68,12 +73,32 @@ public static class ServerUrlPolicy
         }
 
         bool isLoopback = IsLoopbackHost(uri.Host);
+        bool isPrivateLan = IsPrivateLanHost(uri.Host);
+
+        if (connectionProfile == NetworkConnectionProfile.LocalWifi)
+        {
+            if (!isHttps)
+            {
+                error = "Local Wi-Fi Mode requires HTTPS/WSS with pinned certificate verification. Unencrypted HTTP is prohibited on Wi-Fi.";
+                return false;
+            }
+
+            if (!isLoopback && !isPrivateLan)
+            {
+                error = $"Host '{uri.Host}' is not a private LAN or local address. Use Public Internet Mode for remote public servers.";
+                return false;
+            }
+        }
+        else if (connectionProfile == NetworkConnectionProfile.PublicInternet)
+        {
+            requireStrictProductionTls = true;
+        }
 
         if (isHttp)
         {
             if (requireStrictProductionTls)
             {
-                error = "Unencrypted HTTP is prohibited in production mode. Configure an HTTPS server URL.";
+                error = "Unencrypted HTTP is prohibited in production / Public Internet mode. Configure an HTTPS server URL.";
                 return false;
             }
 
@@ -85,7 +110,7 @@ public static class ServerUrlPolicy
 
             if (!allowInsecureLoopbackHttp)
             {
-                error = "Local loopback HTTP is disabled in Settings. Enable local loopback HTTP for development or use HTTPS.";
+                error = "Local loopback HTTP is disabled in Settings. Enable local loopback HTTP for USB development or use HTTPS.";
                 return false;
             }
         }
@@ -110,12 +135,13 @@ public static class ServerUrlPolicy
             HttpBaseUri = httpBuilder.Uri,
             WebSocketUri = wsBuilder.Uri,
             IsLoopback = isLoopback,
+            IsPrivateLan = isPrivateLan,
             IsEncryptedTls = isHttps
         };
         return true;
     }
 
-    public static bool IsLoopbackHost(string host)
+    public static bool IsLoopbackHost(string? host)
     {
         if (string.IsNullOrWhiteSpace(host))
         {
@@ -130,4 +156,61 @@ public static class ServerUrlPolicy
 
         return IPAddress.TryParse(cleaned, out var ip) && IPAddress.IsLoopback(ip);
     }
+
+    public static bool IsPrivateRfc1918Ipv4(IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+
+        if (ip.AddressFamily != AddressFamily.InterNetwork)
+        {
+            return false;
+        }
+
+        byte[] b = ip.GetAddressBytes();
+        if (b[0] == 10) return true;
+        if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
+        if (b[0] == 192 && b[1] == 168) return true;
+        return false;
+    }
+
+    public static bool IsPrivateLanHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+
+        string cleaned = host.Trim().Trim('[', ']');
+        int zoneIdx = cleaned.IndexOf('%');
+        if (zoneIdx >= 0)
+        {
+            cleaned = cleaned[..zoneIdx];
+        }
+
+        if (!IPAddress.TryParse(cleaned, out var ip))
+        {
+            return false;
+        }
+
+        if (IsPrivateRfc1918Ipv4(ip))
+        {
+            return true;
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            byte[] bytes = ip.GetAddressBytes();
+            // Unique Local Address fc00::/7 or Link-Local fe80::/10
+            if ((bytes[0] & 0xFE) == 0xFC) return true;
+            if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80) return true;
+        }
+
+        return false;
+    }
+
+    public static bool IsPrivateLanOrLoopbackHost(string? host)
+        => IsLoopbackHost(host) || IsPrivateLanHost(host);
 }
