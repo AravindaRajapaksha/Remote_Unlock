@@ -264,6 +264,97 @@ public class LiveBackendInteropTest {
         }
     }
 
+    @Test
+    public void liveLoopbackHealthAcrossNodeKeepAliveTimeout_andSimultaneousTwoWebSockets() throws Exception {
+        String flag = System.getProperty("phonekey.liveKeepAliveTest", System.getenv("PHONEKEY_LIVE_KEEPALIVE_TEST"));
+        Assume.assumeTrue("Opt-in live keep-alive test skipped.", "true".equalsIgnoreCase(flag));
+
+        ServerUrlPolicy.ValidationResult vr = ServerUrlPolicy.validateAndResolve("http://127.0.0.1:8443", true, true);
+        assertTrue(vr.isValid());
+        ServerUrlPolicy.ResolvedEndpoints ep = vr.getEndpoints();
+        assertNotNull(ep);
+
+        PhoneKeyApiClient apiClient = new PhoneKeyApiClient();
+
+        // 1. Initial health check
+        ServerHealthStatus h1 = apiClient.getHealth(ep.getApiBaseUrl(), 15);
+        assertTrue(h1.isHealthy());
+        assertEquals("connected", h1.getDatabase());
+        assertEquals("sqlite", h1.getDatabaseProvider());
+        assertFalse(h1.isWindowsUnlockAuthority());
+        int baselineWs = h1.getActiveWebSocketConnections();
+        System.out.println("[LIVE-KA] Health #1 OK: db=" + h1.getDatabase() + "/" + h1.getDatabaseProvider()
+                + ", activeWs=" + baselineWs);
+
+        // 2. Wait 6.5s (> Node.js 5s Keep-Alive timeout) and verify health #2 does NOT hit unexpected end of stream
+        Thread.sleep(6_500L);
+        ServerHealthStatus h2 = apiClient.getHealth(ep.getApiBaseUrl(), 15);
+        assertTrue(h2.isHealthy());
+        assertEquals("connected", h2.getDatabase());
+        System.out.println("[LIVE-KA] Health #2 after 6.5s keep-alive window OK: activeWs=" + h2.getActiveWebSocketConnections());
+
+        // 3. Register temporary Android device and establish authenticated WebSocket
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
+        kpg.initialize(new ECGenParameterSpec("secp256r1"));
+        KeyPair kp = kpg.generateKeyPair();
+        byte[] spki = kp.getPublic().getEncoded();
+        String spkiB64 = Base64Compat.encode(spki);
+        String fp = PublicKeyUtils.computeSha256Fingerprint(spki);
+
+        byte[] rand = new byte[6];
+        new SecureRandom().nextBytes(rand);
+        StringBuilder suffix = new StringBuilder();
+        for (byte b : rand) suffix.append(String.format("%02x", b & 0xFF));
+        String ownerKey = "owner_live_ka_" + suffix;
+        String deviceId = "and_ka_" + suffix;
+
+        String tsIso = IsoTimestampParser.formatUtcIso(System.currentTimeMillis());
+        byte[] nonce = new byte[32];
+        new SecureRandom().nextBytes(nonce);
+        String nonceB64 = Base64Compat.encode(nonce);
+        byte[] pop = ProofOfPossessionCodec.encodeRegistrationPayload(ownerKey, deviceId, "ANDROID", fp, tsIso, nonceB64);
+        String sigB64 = signEcdsaDer(kp, pop);
+
+        PhoneKeyApiClient.RegistrationResult reg = apiClient.registerAndroidDevice(
+                ep.getApiBaseUrl(), ep.getNormalizedBaseUrl(),
+                ownerKey, "Keep-Alive Verification Owner", deviceId, "Galaxy S21 FE (Verify)",
+                spkiB64, tsIso, nonceB64, sigB64, 15);
+        assertEquals(deviceId, reg.deviceId);
+
+        CountDownLatch authLatch = new CountDownLatch(1);
+        PhoneKeyWebSocketClient ws = new PhoneKeyWebSocketClient(new PhoneKeyWebSocketClient.Listener() {
+            @Override public void onAuthenticated(@NonNull String id, @NonNull String name, @NonNull List<String> paired, @NonNull List<String> online) { authLatch.countDown(); }
+            @Override public void onAuthenticationRejected(@NonNull String code, @NonNull String message) {}
+            @Override public void onDeviceStatusUpdate(@NonNull String id, @Nullable String type, @Nullable String name, boolean online, boolean revoked, @Nullable String lastSeen) {}
+            @Override public void onPairingNotification(@NonNull String ev, @NonNull String pid, @NonNull String winId, @Nullable String winFp, @Nullable String andId) {}
+            @Override public void onAuthChallengeReceived(@NonNull AuthChallenge ch) {}
+            @Override public void onAuthVerificationResult(@NonNull String sid, boolean v, @NonNull String st, @NonNull String msg) {}
+            @Override public void onAuthCancelled(@NonNull String sid, @Nullable String reason) {}
+            @Override public void onAuthExpired(@NonNull String sid, @Nullable String msg) {}
+            @Override public void onServerError(@NonNull String code, @NonNull String msg, @Nullable String sid) {}
+            @Override public void onDisconnected(boolean intentional, @NonNull String reason) {}
+        });
+
+        try {
+            assertTrue(ws.connect(ep.getWebSocketUrl(), reg.session.getSessionToken(), 15));
+            assertTrue("WebSocket failed to authenticate", authLatch.await(10, TimeUnit.SECONDS));
+
+            ServerHealthStatus hDuring = apiClient.getHealth(ep.getApiBaseUrl(), 15);
+            System.out.println("[LIVE-KA] Health while Windows + Android connected: activeWs=" + hDuring.getActiveWebSocketConnections());
+            assertEquals(baselineWs + 1, hDuring.getActiveWebSocketConnections());
+        } finally {
+            try {
+                apiClient.revokeDevice(ep.getApiBaseUrl(), reg.session.getSessionToken(), deviceId, "Verification cleanup", 10);
+            } catch (Exception ignored) {
+            }
+            ws.disconnect("Test complete");
+            ws.shutdown();
+            Thread.sleep(300);
+            ServerHealthStatus hAfter = apiClient.getHealth(ep.getApiBaseUrl(), 15);
+            System.out.println("[LIVE-KA] Health after cleanup: activeWs=" + hAfter.getActiveWebSocketConnections());
+        }
+    }
+
     private static String signEcdsaDer(KeyPair kp, byte[] data) throws Exception {
         Signature sig = Signature.getInstance("SHA256withECDSA");
         sig.initSign(kp.getPrivate());

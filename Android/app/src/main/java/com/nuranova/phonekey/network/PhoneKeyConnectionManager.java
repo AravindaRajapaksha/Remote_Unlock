@@ -1,6 +1,7 @@
 package com.nuranova.phonekey.network;
 
 import android.content.Context;
+import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -418,6 +419,7 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                         null);
             } catch (Exception e) {
                 String msg = "Server unavailable at " + ep.getNormalizedBaseUrl() + ": " + safeMsg(e);
+                Log.w("PhoneKeyNet", "Health check failed (" + e.getClass().getSimpleName() + "): " + safeMsg(e));
                 updateConnection(
                         wsClient.isAuthenticated() ? currentSnapshot.state : ConnectionState.SERVER_UNAVAILABLE,
                         ep.getNormalizedBaseUrl(), false,

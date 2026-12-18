@@ -16,14 +16,20 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.net.Proxy;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
+import okhttp3.ConnectionPool;
+import okhttp3.HttpUrl;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
@@ -131,9 +137,13 @@ public final class PhoneKeyApiClient {
 
     public PhoneKeyApiClient() {
         this(new OkHttpClient.Builder()
+                // Short idle keep-alive window (3s < Node.js default 5s Keep-Alive timeout)
+                // plus retryOnConnectionFailure(true) so OkHttp transparently recovers if a
+                // backend or reverse proxy closes a pooled keep-alive socket before reuse.
+                .connectionPool(new ConnectionPool(5, 3, TimeUnit.SECONDS))
                 .followRedirects(false)
                 .followSslRedirects(false)
-                .retryOnConnectionFailure(false)
+                .retryOnConnectionFailure(true)
                 .build());
     }
 
@@ -389,6 +399,20 @@ public final class PhoneKeyApiClient {
         }
     }
 
+    /**
+     * Returns {@code true} only for debug-mode cleartext HTTP URLs targeting loopback
+     * ({@code 127.0.0.1}, {@code localhost}, {@code ::1}) used with {@code adb reverse}.
+     * Always returns {@code false} for {@code https://} and all non-loopback hosts.
+     */
+    public static boolean isLoopbackCleartextHttp(@NonNull String url) {
+        HttpUrl parsed = HttpUrl.parse(url);
+        if (parsed == null || !"http".equalsIgnoreCase(parsed.scheme())) {
+            return false;
+        }
+        String host = parsed.host().toLowerCase(Locale.US);
+        return "127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host);
+    }
+
     private HttpResult execute(
             @NonNull String method,
             @NonNull String url,
@@ -397,16 +421,35 @@ public final class PhoneKeyApiClient {
             int timeoutSeconds
     ) throws IOException {
         int clamped = Math.max(5, Math.min(60, timeoutSeconds));
-        OkHttpClient client = baseClient.newBuilder()
+        boolean loopbackCleartext = isLoopbackCleartextHttp(url);
+
+        OkHttpClient.Builder clientBuilder = baseClient.newBuilder()
                 .connectTimeout(clamped, TimeUnit.SECONDS)
                 .readTimeout(clamped, TimeUnit.SECONDS)
                 .writeTimeout(clamped, TimeUnit.SECONDS)
-                .build();
+                .retryOnConnectionFailure(true);
+
+        if (loopbackCleartext) {
+            // For debug ADB-reverse loopback HTTP: force pure HTTP/1.1 and bypass any device
+            // Wi-Fi proxy so localhost traffic goes directly over the USB reverse tunnel.
+            clientBuilder
+                    .protocols(Collections.singletonList(Protocol.HTTP_1_1))
+                    .proxy(Proxy.NO_PROXY);
+        }
+
+        OkHttpClient client = clientBuilder.build();
 
         Request.Builder rb = new Request.Builder()
                 .url(url)
                 .header("Accept", "application/json")
                 .header("User-Agent", "PhoneKey-Android/1.0.0");
+
+        if (loopbackCleartext) {
+            // Close each ADB-reverse loopback REST socket cleanly after reading the response.
+            // Prevents USB tunnel (UsbFfs) half-closed keep-alive EOF races when Node.js closes
+            // idle sockets after its 5-second Keep-Alive timeout.
+            rb.header("Connection", "close");
+        }
 
         if (bearerToken != null && !bearerToken.trim().isEmpty()) {
             rb.header("Authorization", "Bearer " + bearerToken.trim());

@@ -34,6 +34,7 @@ import okhttp3.WebSocketListener;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
+import okhttp3.mockwebserver.SocketPolicy;
 
 /**
  * Integration-style JVM tests exercising real OkHttp REST calls and real OkHttp WebSocket
@@ -214,5 +215,67 @@ public class ApiAndWebSocketClientTest {
         }
         serverClosedLatch.await(3, TimeUnit.SECONDS);
         client.shutdown();
+    }
+
+    @Test
+    public void apiClient_usesHttp11ConnectionCloseOnLoopback_andRecoversFromServerClosedSockets() throws Exception {
+        // 1. Verify loopback cleartext classification is strictly limited to http:// loopback
+        assertTrue(PhoneKeyApiClient.isLoopbackCleartextHttp("http://127.0.0.1:8443/api/v1/health"));
+        assertTrue(PhoneKeyApiClient.isLoopbackCleartextHttp("http://localhost:8443/api/v1/health"));
+        assertTrue(PhoneKeyApiClient.isLoopbackCleartextHttp("http://[::1]:8443/api/v1/health"));
+        assertFalse(PhoneKeyApiClient.isLoopbackCleartextHttp("https://127.0.0.1:8443/api/v1/health"));
+        assertFalse(PhoneKeyApiClient.isLoopbackCleartextHttp("https://phonekey.example.com/api/v1/health"));
+        assertFalse(PhoneKeyApiClient.isLoopbackCleartextHttp("http://192.168.1.50:8443/api/v1/health"));
+
+        // 2. Verify explicit 127.0.0.1 loopback URL uses HTTP/1.1 + Connection: close cleanly
+        String loopbackApiBase = "http://127.0.0.1:" + mockServer.getPort() + "/api/v1";
+        String healthJson = "{\"status\":\"ok\",\"service\":\"phonekey-server\",\"version\":\"1.0.0\","
+                + "\"protocolVersion\":1,\"database\":\"connected\",\"databaseProvider\":\"sqlite\","
+                + "\"activeWebSocketConnections\":2,\"windowsUnlockAuthority\":false,"
+                + "\"timestampUtc\":\"2026-12-18T04:15:00.000Z\"}";
+
+        mockServer.enqueue(new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Connection", "keep-alive")
+                .setHeader("Keep-Alive", "timeout=5")
+                .setBody(healthJson)
+                .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END));
+        mockServer.enqueue(new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Connection", "keep-alive")
+                .setHeader("Keep-Alive", "timeout=5")
+                .setBody(healthJson));
+
+        ServerHealthStatus first = apiClient.getHealth(loopbackApiBase, 15);
+        assertTrue(first.isHealthy());
+        assertEquals("sqlite", first.getDatabaseProvider());
+
+        ServerHealthStatus second = apiClient.getHealth(loopbackApiBase, 15);
+        assertTrue(second.isHealthy());
+        assertEquals(2, second.getActiveWebSocketConnections());
+
+        RecordedRequest req1 = mockServer.takeRequest();
+        RecordedRequest req2 = mockServer.takeRequest();
+        assertEquals("/api/v1/health", req1.getPath());
+        assertEquals("/api/v1/health", req2.getPath());
+        assertEquals("close", req1.getHeader("Connection"));
+        assertEquals("close", req2.getHeader("Connection"));
+
+        // 3. Verify non-loopback Keep-Alive path ALSO recovers transparently when the server
+        //    drops a pooled TCP socket after sending response #1 (SocketPolicy.DISCONNECT_AT_END)
+        String hostnameApiBase = mockServer.url("").toString().replaceAll("/+$", "") + "/api/v1";
+        mockServer.enqueue(new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Connection", "keep-alive")
+                .setHeader("Keep-Alive", "timeout=5")
+                .setBody(healthJson)
+                .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END));
+        mockServer.enqueue(new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Connection", "keep-alive")
+                .setBody(healthJson));
+
+        assertTrue(apiClient.getHealth(hostnameApiBase, 15).isHealthy());
+        assertTrue(apiClient.getHealth(hostnameApiBase, 15).isHealthy());
     }
 }

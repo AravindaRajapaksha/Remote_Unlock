@@ -12,9 +12,11 @@ import com.nuranova.phonekey.protocol.WebSocketEnvelopeCodec;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.net.Proxy;
 import java.net.URI;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Executors;
@@ -23,7 +25,9 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import okhttp3.ConnectionPool;
 import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.WebSocket;
@@ -111,9 +115,13 @@ public final class PhoneKeyWebSocketClient {
 
     public PhoneKeyWebSocketClient(@NonNull Listener listener) {
         this(new OkHttpClient.Builder()
+                // Dedicated zero-idle pool ensures every WebSocket HTTP/1.1 Upgrade opens a
+                // fresh TCP socket and never collides with a stale server-closed keep-alive socket.
+                .connectionPool(new ConnectionPool(0, 1, TimeUnit.SECONDS))
                 .pingInterval(25, TimeUnit.SECONDS)
                 .followRedirects(false)
                 .followSslRedirects(false)
+                .retryOnConnectionFailure(true)
                 .build(), listener);
     }
 
@@ -154,10 +162,18 @@ public final class PhoneKeyWebSocketClient {
             authenticated = false;
             pendingSessionToken = sessionToken;
 
-            OkHttpClient client = baseClient.newBuilder()
+            OkHttpClient.Builder builder = baseClient.newBuilder()
                     .connectTimeout(Math.max(5, Math.min(60, timeoutSeconds)), TimeUnit.SECONDS)
                     .readTimeout(0, TimeUnit.MILLISECONDS) // Required for long-lived WebSockets
-                    .build();
+                    .retryOnConnectionFailure(true);
+
+            if (isLoopbackCleartextWs(uri)) {
+                // Debug ADB-reverse loopback WS: force pure HTTP/1.1 Upgrade & bypass device proxy
+                builder.protocols(Collections.singletonList(Protocol.HTTP_1_1))
+                        .proxy(Proxy.NO_PROXY);
+            }
+
+            OkHttpClient client = builder.build();
 
             Request request = new Request.Builder()
                     .url(webSocketUrl)
@@ -167,6 +183,21 @@ public final class PhoneKeyWebSocketClient {
             activeSocket = client.newWebSocket(request, new InternalWsListener());
             return true;
         }
+    }
+
+    private static boolean isLoopbackCleartextWs(@NonNull URI uri) {
+        if (!"ws".equalsIgnoreCase(uri.getScheme())) {
+            return false;
+        }
+        String host = uri.getHost();
+        if (host == null) {
+            return false;
+        }
+        String cleaned = host.trim().toLowerCase(Locale.US);
+        if (cleaned.startsWith("[") && cleaned.endsWith("]")) {
+            cleaned = cleaned.substring(1, cleaned.length() - 1);
+        }
+        return "127.0.0.1".equals(cleaned) || "localhost".equals(cleaned) || "::1".equals(cleaned);
     }
 
     public boolean sendAuthSessionRequest(
