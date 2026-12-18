@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using PhoneKey.Core.Authentication;
 using PhoneKey.Core.Interfaces;
 using PhoneKey.Core.Models;
@@ -36,7 +37,8 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
         IStartupManager startupManager,
         ProximityEvaluator proximityEvaluator,
         DiagnosticsExporter diagnosticsExporter,
-        AppDataPaths paths)
+        AppDataPaths paths,
+        ILogger<AuthenticationViewModel>? authLogger = null)
     {
         _systemInfo = systemInfo;
         _settingsStore = settingsStore;
@@ -79,7 +81,8 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
             systemInfo,
             transport,
             internetManager,
-            activityHistory);
+            activityHistory,
+            authLogger);
 
         ActivityHistory = new ActivityHistoryViewModel(activityHistory);
 
@@ -105,6 +108,13 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
 
         _discoveryService.ProximityUpdated += (_, snap) => Dashboard.UpdateProximity(snap);
         _internetManager.SnapshotChanged += (_, _) => UpdateTraySummary();
+        _internetManager.PairingNotificationReceived += (_, evt) =>
+        {
+            if (string.Equals(evt.Event, "PAIRING_CONFIRMED", StringComparison.Ordinal))
+            {
+                _ = RefreshAllAsync();
+            }
+        };
     }
 
     public string ApplicationVersion { get; }

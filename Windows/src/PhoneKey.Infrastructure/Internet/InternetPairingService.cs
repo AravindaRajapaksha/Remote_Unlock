@@ -217,6 +217,20 @@ public sealed class InternetPairingService : IInternetPairingService
             attestationVerified: false,
             cancellationToken);
 
+        // 6. Persist newly approved smartphone as the active target so Authentication immediately selects it
+        settings.SelectedRegisteredDeviceId = registered.DeviceId;
+        await _settingsStore.SaveAsync(settings, cancellationToken);
+
+        // 7. Synchronize live PairedSmartphoneIds & OnlinePairedSmartphoneIds from the server right away
+        try
+        {
+            await _connectionManager.RefreshServerDevicesAsync(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogDebug(ex, "Post-pairing device list refresh skipped.");
+        }
+
         ClearSessionState();
 
         await _activityHistory.RecordAsync(

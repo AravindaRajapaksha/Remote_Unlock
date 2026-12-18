@@ -20,7 +20,21 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0">
                             <TextBlock Text="Selected Smartphone" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Text="{Binding SelectedPhoneName}" Style="{StaticResource FieldValueStyle}" Margin="0,2,0,4" />
+                            <TextBlock Text="{Binding SelectedPhoneName}" Style="{StaticResource FieldValueStyle}" Margin="0,2,0,4" TextWrapping="Wrap" />
+                            <ComboBox Style="{StaticResource CyberComboBoxStyle}"
+                                      ItemsSource="{Binding PinnedSmartphones}"
+                                      SelectedItem="{Binding SelectedSmartphone}"
+                                      Visibility="{Binding HasMultiplePinnedSmartphones, Converter={StaticResource BoolToVis}}"
+                                      Margin="0,2,0,6">
+                                <ComboBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <TextBlock>
+                                            <Run Text="{Binding Name, Mode=OneWay}" FontWeight="SemiBold" />
+                                            <Run Text=" [" Foreground="{StaticResource MutedTextBrush}" /><Run Text="{Binding DeviceId, Mode=OneWay}" Foreground="{StaticResource MutedTextBrush}" /><Run Text="]" Foreground="{StaticResource MutedTextBrush}" />
+                                        </TextBlock>
+                                    </DataTemplate>
+                                </ComboBox.ItemTemplate>
+                            </ComboBox>
                             <TextBlock Text="{Binding SelectedPhoneKeyFingerprint}" Style="{StaticResource MonoValueStyle}" Foreground="{StaticResource MutedTextBrush}" Margin="0,0,0,10" TextWrapping="Wrap" />
 
                             <TextBlock Text="Authentication State" Style="{StaticResource FieldLabelStyle}" />
@@ -39,9 +53,48 @@
                             <TextBlock Text="{Binding CountdownText}" Style="{StaticResource FieldValueStyle}" Foreground="{StaticResource SuccessBrush}" Margin="0,2,0,10" />
 
                             <TextBlock Text="Last Verification Result" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Text="{Binding LastVerificationResult}" Style="{StaticResource FieldValueStyle}" Margin="0,2,0,0" />
+                            <TextBlock Text="{Binding LastVerificationResult}" Style="{StaticResource FieldValueStyle}" Margin="0,2,0,0" TextWrapping="Wrap" />
                         </StackPanel>
                     </Grid>
+
+                    <!-- Transparent Live Authentication Prerequisites Diagnostics -->
+                    <Border Style="{StaticResource CyberInsetBoxStyle}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <TextBlock Text="LIVE AUTHENTICATION PREREQUISITES" Style="{StaticResource SectionLabelStyle}" Margin="0,0,0,8" />
+                            <UniformGrid Columns="3" Margin="0,0,0,8">
+                                <TextBlock Style="{StaticResource MonoValueStyle}" Margin="0,2,8,2">
+                                    <Run Text="Backend authenticated: " Foreground="{StaticResource MutedTextBrush}" /><Run Text="{Binding PrereqBackendAuthenticated, Mode=OneWay}" Foreground="{StaticResource PrimaryAccentBrush}" FontWeight="SemiBold" />
+                                </TextBlock>
+                                <TextBlock Style="{StaticResource MonoValueStyle}" Margin="0,2,8,2">
+                                    <Run Text="Windows registered: " Foreground="{StaticResource MutedTextBrush}" /><Run Text="{Binding PrereqWindowsRegistered, Mode=OneWay}" Foreground="{StaticResource PrimaryAccentBrush}" FontWeight="SemiBold" />
+                                </TextBlock>
+                                <TextBlock Style="{StaticResource MonoValueStyle}" Margin="0,2,8,2">
+                                    <Run Text="Smartphone online: " Foreground="{StaticResource MutedTextBrush}" /><Run Text="{Binding PrereqSmartphoneOnline, Mode=OneWay}" Foreground="{StaticResource PrimaryAccentBrush}" FontWeight="SemiBold" />
+                                </TextBlock>
+                                <TextBlock Style="{StaticResource MonoValueStyle}" Margin="0,2,8,2">
+                                    <Run Text="Smartphone enabled: " Foreground="{StaticResource MutedTextBrush}" /><Run Text="{Binding PrereqSmartphoneEnabled, Mode=OneWay}" Foreground="{StaticResource PrimaryAccentBrush}" FontWeight="SemiBold" />
+                                </TextBlock>
+                                <TextBlock Style="{StaticResource MonoValueStyle}" Margin="0,2,8,2">
+                                    <Run Text="Public key pinned: " Foreground="{StaticResource MutedTextBrush}" /><Run Text="{Binding PrereqPublicKeyPinned, Mode=OneWay}" Foreground="{StaticResource PrimaryAccentBrush}" FontWeight="SemiBold" />
+                                </TextBlock>
+                                <TextBlock Style="{StaticResource MonoValueStyle}" Margin="0,2,8,2">
+                                    <Run Text="Biometric key enrolled: " Foreground="{StaticResource MutedTextBrush}" /><Run Text="{Binding PrereqBiometricKeyEnrolled, Mode=OneWay}" Foreground="{StaticResource PrimaryAccentBrush}" FontWeight="SemiBold" />
+                                </TextBlock>
+                                <TextBlock Style="{StaticResource MonoValueStyle}" Margin="0,2,8,2">
+                                    <Run Text="Live protocol supported: " Foreground="{StaticResource MutedTextBrush}" /><Run Text="{Binding PrereqProtocolSupported, Mode=OneWay}" Foreground="{StaticResource PrimaryAccentBrush}" FontWeight="SemiBold" />
+                                </TextBlock>
+                                <TextBlock Style="{StaticResource MonoValueStyle}" Margin="0,2,8,2">
+                                    <Run Text="Active challenge: " Foreground="{StaticResource MutedTextBrush}" /><Run Text="{Binding PrereqActiveChallenge, Mode=OneWay}" Foreground="{StaticResource PrimaryAccentBrush}" FontWeight="SemiBold" />
+                                </TextBlock>
+                                <TextBlock Style="{StaticResource MonoValueStyle}" Margin="0,2,8,2">
+                                    <Run Text="Request command enabled: " Foreground="{StaticResource MutedTextBrush}" /><Run Text="{Binding PrereqRequestCommandEnabled, Mode=OneWay}" Foreground="{StaticResource SuccessBrush}" FontWeight="Bold" />
+                                </TextBlock>
+                            </UniformGrid>
+                            <TextBlock Style="{StaticResource PageSubtitleStyle}" TextWrapping="Wrap">
+                                <Run Text="Blocking reason: " FontWeight="SemiBold" Foreground="{StaticResource WarningBrush}" /><Run Text="{Binding BlockingReason, Mode=OneWay}" />
+                            </TextBlock>
+                        </StackPanel>
+                    </Border>
 
                     <WrapPanel>
                         <Button Content="Request Fingerprint Authentication"
@@ -51,6 +104,10 @@
                         <Button Content="Cancel Authentication Request"
                                 Style="{StaticResource DangerButtonStyle}"
                                 Command="{Binding CancelRequestCommand}"
+                                Margin="0,0,10,8" />
+                        <Button Content="Refresh Status"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Command="{Binding RefreshPrerequisitesCommand}"
                                 Margin="0,0,10,8" />
                         <Button Content="Issue Single-Use Challenge (Test Engine)"
                                 Style="{StaticResource SecondaryButtonStyle}"

@@ -1,3 +1,4 @@
+using PhoneKey.Core.Authentication;
 using PhoneKey.Core.Interfaces;
 using PhoneKey.Core.Models;
 
@@ -195,10 +196,11 @@ public sealed class DashboardViewModel : ViewModelBase
         }
 
         var devices = await _deviceStore.GetAllAsync();
-        var primary = devices.FirstOrDefault(d => d.DeviceId == settings.SelectedRegisteredDeviceId)
-                      ?? devices.FirstOrDefault();
-
         var snap = _internetManager.CurrentSnapshot;
+        var primary = AuthenticationPrerequisiteEvaluator.SelectBestSmartphone(
+            devices,
+            settings.SelectedRegisteredDeviceId,
+            snap.OnlinePairedSmartphoneIds);
         if (primary is null)
         {
             RegisteredPhoneName = "Not Paired";
@@ -244,18 +246,17 @@ public sealed class DashboardViewModel : ViewModelBase
 
         _primaryPairedDeviceId = primary?.DeviceId;
 
-        bool canRequest = AuthenticationViewModel.EvaluateCanRequestLiveAuthentication(
+        var prereq = AuthenticationPrerequisiteEvaluator.Evaluate(
             snap,
             storeIntegrityOk,
             primary,
             _internetManager.HasActiveRemoteAuthentication,
-            isRequestInFlight: false,
-            out string readinessHint);
+            isRequestInFlight: false);
 
-        CanRequestFingerprint = canRequest;
-        RequestButtonHint = canRequest
-            ? $"Ready to request cryptographic fingerprint authorization from {primary!.Name}. (Windows unlock integration is not implemented.)"
-            : readinessHint;
+        CanRequestFingerprint = prereq.RequestCommandEnabled;
+        RequestButtonHint = prereq.RequestCommandEnabled
+            ? $"Ready to request cryptographic fingerprint authorization from {primary!.Name} ({primary.DeviceId}). (Windows unlock integration is not implemented.)"
+            : prereq.BlockingReason;
     }
 
     private async Task RequestLiveFingerprintFromDashboardAsync()

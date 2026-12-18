@@ -1140,13 +1140,15 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
 
     private void OnWsPairingNotificationReceived(object? sender, PairingNotificationEvent evt)
     {
+        bool pairingConfirmed = string.Equals(evt.Event, "PAIRING_CONFIRMED", StringComparison.Ordinal) &&
+                                !string.IsNullOrWhiteSpace(evt.AndroidDeviceId);
+
         UpdateSnapshot(s =>
         {
             var paired = new HashSet<string>(s.PairedSmartphoneIds, StringComparer.Ordinal);
-            if (string.Equals(evt.Event, "PAIRING_CONFIRMED", StringComparison.Ordinal) &&
-                !string.IsNullOrWhiteSpace(evt.AndroidDeviceId))
+            if (pairingConfirmed)
             {
-                paired.Add(evt.AndroidDeviceId);
+                paired.Add(evt.AndroidDeviceId!);
             }
 
             return s with
@@ -1155,7 +1157,24 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 LastCommunicationUtc = _clock.UtcNow
             };
         });
+
         PairingNotificationReceived?.Invoke(this, evt);
+
+        if (pairingConfirmed)
+        {
+            // Refresh live server device online flags so OnlinePairedSmartphoneIds updates immediately
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await RefreshServerDevicesAsync(CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    _logger?.LogDebug(ex, "Background post-pairing server device sync skipped.");
+                }
+            });
+        }
     }
 
     private void OnWsServerErrorReceived(object? sender, WebSocketServerErrorEvent evt)

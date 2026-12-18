@@ -666,6 +666,107 @@ public sealed class InternetConnectionAndPairingTests : IDisposable
         Assert.False(manager.HasActiveRemoteAuthentication);
     }
 
+    [Fact]
+    public async Task ApprovePendingClaimAsync_SelectsNewPhone_SyncsOnlineStatus_AndEnablesLiveAuthCommand()
+    {
+        var api = new FakeBackendApiClient(_clock);
+        var ws = new FakeWebSocketClient();
+        using var owner = new ConnectionOwnershipCoordinator(_paths);
+        await using var manager = CreateManager(api, ws, owner);
+        var pairingService = new InternetPairingService(
+            connectionManager: manager,
+            apiClient: api,
+            settingsStore: _settingsStore,
+            identityStore: _identityStore,
+            trustedDeviceStore: _trustedStore,
+            deviceRegistrationService: _registrationService,
+            activityHistory: _activityStore,
+            clock: _clock);
+
+        // Pre-existing stale offline phone in trusted store (reproduces post-reinstall scenario)
+        using var staleKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var stalePhone = await _registrationService.RegisterWithApprovedPublicKeyAsync(
+            "and_stale_offline", "Samsung SM-G990B2", Convert.ToBase64String(staleKey.ExportSubjectPublicKeyInfo()));
+
+        await manager.ConnectAsync();
+
+        // Before pairing new online phone, live auth command MUST remain disabled (stale phone is offline)
+        var beforeReport = AuthenticationPrerequisiteEvaluator.Evaluate(
+            manager.CurrentSnapshot, true, stalePhone, manager.HasActiveRemoteAuthentication, false);
+        Assert.False(beforeReport.RequestCommandEnabled);
+        Assert.False(beforeReport.SmartphoneOnline);
+
+        // Create QR session & simulate claim from new online Android device
+        var session = await pairingService.CreatePairingSessionAsync();
+        using var newPhoneKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string newPhoneSpki = Convert.ToBase64String(newPhoneKey.ExportSubjectPublicKeyInfo());
+        string newPhoneFp = DevicePublicKeyValidator.ImportAndValidateSpkiBase64(newPhoneSpki, _clock.UtcNow).FingerprintSha256;
+        const string newPhoneId = "and_new_s21fe_online";
+        api.RegisterClaimSpki(session.PairingId, newPhoneSpki);
+
+        // Server reports both Windows and newly paired online Android when refreshed
+        string winId = api.PreRegisteredDeviceIds.Keys.First();
+        api.FakeServerDevices.Add(new ServerDeviceSummary
+        {
+            DeviceId = winId,
+            DisplayName = "RUSALA_SM02",
+            DeviceType = "WINDOWS",
+            PublicKeyAlgorithm = "EC-P256",
+            PublicKeyFormat = "X.509-SPKI-DER",
+            PublicKeyFingerprint = "AA:BB",
+            IsEnabled = true,
+            IsOnline = true,
+            RegisteredAtUtc = _clock.UtcNow,
+            PairedWithDeviceIds = [stalePhone.DeviceId, newPhoneId]
+        });
+        api.FakeServerDevices.Add(new ServerDeviceSummary
+        {
+            DeviceId = newPhoneId,
+            DisplayName = "Samsung SM-G990B2",
+            DeviceType = "ANDROID",
+            PublicKeyAlgorithm = "EC-P256",
+            PublicKeyFormat = "X.509-SPKI-DER",
+            PublicKeyFingerprint = newPhoneFp,
+            IsEnabled = true,
+            IsOnline = true,
+            RegisteredAtUtc = _clock.UtcNow,
+            PairedWithDeviceIds = [winId]
+        });
+
+        ws.RaisePairingNotification(new PairingNotificationEvent
+        {
+            Event = "PAIRING_CLAIM_RECEIVED",
+            PairingId = session.PairingId,
+            WindowsDeviceId = winId,
+            AndroidDeviceId = newPhoneId,
+            AndroidDisplayName = "Samsung SM-G990B2",
+            AndroidPublicKeySpkiBase64 = newPhoneSpki,
+            AndroidPublicKeyFingerprint = newPhoneFp
+        });
+
+        var newlyApproved = await pairingService.ApprovePendingClaimAsync();
+
+        // 1. Settings now persist newly approved device ID
+        var updatedSettings = await _settingsStore.LoadAsync();
+        Assert.Equal(newPhoneId, updatedSettings.SelectedRegisteredDeviceId);
+
+        // 2. OnlinePairedSmartphoneIds immediately contains the newly approved online phone
+        Assert.Contains(newPhoneId, manager.CurrentSnapshot.OnlinePairedSmartphoneIds);
+
+        // 3. Prerequisite evaluator now enables Request Fingerprint Authentication!
+        var allPinned = await _trustedStore.GetAllAsync();
+        var best = AuthenticationPrerequisiteEvaluator.SelectBestSmartphone(
+            allPinned, updatedSettings.SelectedRegisteredDeviceId, manager.CurrentSnapshot.OnlinePairedSmartphoneIds);
+        Assert.Equal(newlyApproved.DeviceId, best?.DeviceId);
+
+        var afterReport = AuthenticationPrerequisiteEvaluator.Evaluate(
+            manager.CurrentSnapshot, true, best, manager.HasActiveRemoteAuthentication, false);
+        Assert.True(afterReport.RequestCommandEnabled);
+        Assert.True(afterReport.SmartphoneOnline);
+        Assert.True(afterReport.PublicKeyPinned);
+        Assert.True(afterReport.BiometricSigningKeyEnrolled);
+    }
+
     private sealed class StubSystemInfoProvider : ISystemInfoProvider
     {
         public LaptopSystemInfo GetSystemInfo() => new()
@@ -693,6 +794,7 @@ public sealed class InternetConnectionAndPairingTests : IDisposable
         public bool SessionLoginPopVerified { get; private set; }
         public bool PairingConfirmPopVerified { get; private set; }
         public Dictionary<string, string> PreRegisteredDeviceIds { get; } = new(StringComparer.Ordinal);
+        public List<ServerDeviceSummary> FakeServerDevices { get; } = new();
 
         public Task<ServerHealthStatus> GetHealthAsync(Uri baseUri, TimeSpan timeout, CancellationToken ct = default) =>
             Task.FromResult(new ServerHealthStatus
@@ -809,7 +911,7 @@ public sealed class InternetConnectionAndPairingTests : IDisposable
 
         public Task RevokeCurrentSessionAsync(Uri baseUri, string bearerToken, TimeSpan timeout, CancellationToken ct = default) => Task.CompletedTask;
         public Task<IReadOnlyList<ServerDeviceSummary>> ListDevicesAsync(Uri baseUri, string bearerToken, TimeSpan timeout, CancellationToken ct = default) =>
-            Task.FromResult<IReadOnlyList<ServerDeviceSummary>>(Array.Empty<ServerDeviceSummary>());
+            Task.FromResult<IReadOnlyList<ServerDeviceSummary>>(FakeServerDevices.ToList());
         public Task<ServerDeviceSummary> UpdateDeviceAsync(Uri baseUri, string bearerToken, string targetDeviceId, string? displayName, bool? isEnabled, TimeSpan timeout, CancellationToken ct = default) =>
             throw new NotImplementedException();
         public Task<DateTimeOffset> RevokeDeviceAsync(Uri baseUri, string bearerToken, string targetDeviceId, string? reason, TimeSpan timeout, CancellationToken ct = default) =>

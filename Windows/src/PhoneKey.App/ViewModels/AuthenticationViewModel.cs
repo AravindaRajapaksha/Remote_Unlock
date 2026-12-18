@@ -1,10 +1,9 @@
 using System.Collections.ObjectModel;
 using System.Windows.Threading;
+using Microsoft.Extensions.Logging;
 using PhoneKey.Core.Authentication;
-using PhoneKey.Core.Cryptography;
 using PhoneKey.Core.Interfaces;
 using PhoneKey.Core.Models;
-using PhoneKey.Core.Protocol;
 
 namespace PhoneKey.App.ViewModels;
 
@@ -17,12 +16,17 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
     private readonly IPhoneKeyTransport _transport;
     private readonly IInternetConnectionManager _internetManager;
     private readonly IActivityHistoryStore _activityHistory;
+    private readonly ILogger<AuthenticationViewModel>? _logger;
     private readonly DispatcherTimer _countdownTimer;
 
     private DevelopmentAuthSimulator? _simulator;
     private RegisteredDevice? _selectedDevice;
+    private bool _isSuppressingSelectionSave;
     private bool _isRequestPending;
     private bool _lastStoreIntegrityOk = true;
+    private string? _lastLoggedPrerequisiteSignature;
+
+    private AuthenticationPrerequisiteReport _prerequisiteReport = new();
     private string _selectedPhoneName = "Not Paired";
     private string _selectedPhoneKeyFingerprint = "No smartphone public key pinned";
     private string _engineStatus = "Ready";
@@ -44,7 +48,8 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         ISystemInfoProvider systemInfo,
         IPhoneKeyTransport transport,
         IInternetConnectionManager internetManager,
-        IActivityHistoryStore activityHistory)
+        IActivityHistoryStore activityHistory,
+        ILogger<AuthenticationViewModel>? logger = null)
     {
         _authEngine = authEngine;
         _deviceStore = deviceStore;
@@ -53,19 +58,23 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         _transport = transport;
         _internetManager = internetManager;
         _activityHistory = activityHistory;
+        _logger = logger;
 
+        PinnedSmartphones = new ObservableCollection<RegisteredDevice>();
         SimulationResults = new ObservableCollection<SimulationScenarioResult>();
         AuthHistory = new ObservableCollection<ActivityLogEntry>();
 
         RequestFingerprintCommand = new AsyncRelayCommand(RequestRealFingerprintAsync, () => CanRequestRealFingerprint);
         CancelRequestCommand = new AsyncRelayCommand(CancelRequestAsync, () => CanCancelRequest);
         IssueTestChallengeCommand = new AsyncRelayCommand(IssueLiveEngineChallengeAsync);
+        RefreshPrerequisitesCommand = new AsyncRelayCommand(RefreshLiveStatusAndPrerequisitesAsync);
         RunFullSimulationCommand = new AsyncRelayCommand(RunFullSimulationSuiteAsync, () => IsSimulatorEnabled);
         RunSingleScenarioCommand = new AsyncRelayCommand(RunSingleScenarioAsync, _ => IsSimulatorEnabled);
 
         _authEngine.StateChanged += (_, s) => Dispatch(() => RefreshEngineSnapshot(s));
         _internetManager.SnapshotChanged += (_, _) => Dispatch(() => _ = RefreshAsync());
         _internetManager.PairedDeviceStatusChanged += (_, _) => Dispatch(() => _ = RefreshAsync());
+        _internetManager.PairingNotificationReceived += (_, _) => Dispatch(() => _ = RefreshAsync());
         _internetManager.RemoteAuthWorkflowChanged += (_, wf) => Dispatch(() => ApplyWorkflowSnapshot(wf));
         _internetManager.RemoteAuthenticationCompleted += (_, outcome) => Dispatch(() =>
         {
@@ -90,8 +99,33 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         _countdownTimer.Start();
     }
 
+    public ObservableCollection<RegisteredDevice> PinnedSmartphones { get; }
     public ObservableCollection<SimulationScenarioResult> SimulationResults { get; }
     public ObservableCollection<ActivityLogEntry> AuthHistory { get; }
+
+    public RegisteredDevice? SelectedSmartphone
+    {
+        get => _selectedDevice;
+        set
+        {
+            if (string.Equals(_selectedDevice?.DeviceId, value?.DeviceId, StringComparison.Ordinal) &&
+                ReferenceEquals(_selectedDevice, value))
+            {
+                return;
+            }
+
+            _selectedDevice = value;
+            OnPropertyChanged();
+            RecomputeReadiness();
+
+            if (!_isSuppressingSelectionSave && value is not null)
+            {
+                _ = PersistSelectedDeviceAsync(value.DeviceId);
+            }
+        }
+    }
+
+    public bool HasMultiplePinnedSmartphones => PinnedSmartphones.Count > 1;
 
     public string SimulationBanner => DevelopmentAuthSimulator.SimulationBanner;
     public string SelectedPhoneName { get => _selectedPhoneName; private set => SetProperty(ref _selectedPhoneName, value); }
@@ -105,15 +139,48 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
     public string SimulatorKeyFingerprint { get => _simulatorKeyFingerprint; private set => SetProperty(ref _simulatorKeyFingerprint, value); }
     public string SimulatorSummary { get => _simulatorSummary; private set => SetProperty(ref _simulatorSummary, value); }
 
+    public AuthenticationPrerequisiteReport PrerequisiteReport
+    {
+        get => _prerequisiteReport;
+        private set
+        {
+            if (SetProperty(ref _prerequisiteReport, value))
+            {
+                OnPropertyChanged(nameof(PrereqBackendAuthenticated));
+                OnPropertyChanged(nameof(PrereqWindowsRegistered));
+                OnPropertyChanged(nameof(PrereqSmartphoneOnline));
+                OnPropertyChanged(nameof(PrereqSmartphoneEnabled));
+                OnPropertyChanged(nameof(PrereqPublicKeyPinned));
+                OnPropertyChanged(nameof(PrereqBiometricKeyEnrolled));
+                OnPropertyChanged(nameof(PrereqProtocolSupported));
+                OnPropertyChanged(nameof(PrereqActiveChallenge));
+                OnPropertyChanged(nameof(PrereqRequestCommandEnabled));
+                OnPropertyChanged(nameof(BlockingReason));
+                OnPropertyChanged(nameof(HasBlockingReason));
+            }
+        }
+    }
+
+    public string PrereqBackendAuthenticated => FormatYesNo(PrerequisiteReport.BackendAuthenticated);
+    public string PrereqWindowsRegistered => FormatYesNo(PrerequisiteReport.WindowsRegistrationValid);
+    public string PrereqSmartphoneOnline => FormatYesNo(PrerequisiteReport.SmartphoneOnline);
+    public string PrereqSmartphoneEnabled => FormatYesNo(PrerequisiteReport.SmartphoneEnabled);
+    public string PrereqPublicKeyPinned => FormatYesNo(PrerequisiteReport.PublicKeyPinned);
+    public string PrereqBiometricKeyEnrolled => FormatYesNo(PrerequisiteReport.BiometricSigningKeyEnrolled);
+    public string PrereqProtocolSupported => FormatYesNo(PrerequisiteReport.LiveProtocolSupported);
+    public string PrereqActiveChallenge => FormatYesNo(PrerequisiteReport.ActiveChallengeInProgress);
+    public string PrereqRequestCommandEnabled => FormatYesNo(PrerequisiteReport.RequestCommandEnabled);
+    public string BlockingReason => PrerequisiteReport.BlockingReason;
+    public bool HasBlockingReason => !PrerequisiteReport.RequestCommandEnabled;
+
     public bool CanRequestRealFingerprint
     {
         get => _canRequestRealFingerprint;
         private set
         {
-            if (SetProperty(ref _canRequestRealFingerprint, value))
-            {
-                RequestFingerprintCommand.RaiseCanExecuteChanged();
-            }
+            SetProperty(ref _canRequestRealFingerprint, value);
+            // Always notify ICommand listeners so WPF Buttons never remain stale
+            RequestFingerprintCommand.RaiseCanExecuteChanged();
         }
     }
 
@@ -122,10 +189,8 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         get => _canCancelRequest;
         private set
         {
-            if (SetProperty(ref _canCancelRequest, value))
-            {
-                CancelRequestCommand.RaiseCanExecuteChanged();
-            }
+            SetProperty(ref _canCancelRequest, value);
+            CancelRequestCommand.RaiseCanExecuteChanged();
         }
     }
 
@@ -146,8 +211,26 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
     public AsyncRelayCommand RequestFingerprintCommand { get; }
     public AsyncRelayCommand CancelRequestCommand { get; }
     public AsyncRelayCommand IssueTestChallengeCommand { get; }
+    public AsyncRelayCommand RefreshPrerequisitesCommand { get; }
     public AsyncRelayCommand RunFullSimulationCommand { get; }
     public AsyncRelayCommand RunSingleScenarioCommand { get; }
+
+    private async Task RefreshLiveStatusAndPrerequisitesAsync()
+    {
+        if (_internetManager.CurrentSnapshot.IsWebSocketAuthenticated)
+        {
+            try
+            {
+                await _internetManager.RefreshServerDevicesAsync();
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogDebug(ex, "Live server device refresh skipped.");
+            }
+        }
+
+        await RefreshAsync();
+    }
 
     public async Task RefreshAsync()
     {
@@ -156,8 +239,29 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
 
         _lastStoreIntegrityOk = await _deviceStore.VerifyStoreIntegrityAsync();
         var devices = _lastStoreIntegrityOk ? await _deviceStore.GetAllAsync() : Array.Empty<RegisteredDevice>();
-        _selectedDevice = devices.FirstOrDefault(d => d.DeviceId == settings.SelectedRegisteredDeviceId)
-                          ?? devices.FirstOrDefault();
+        var netSnap = _internetManager.CurrentSnapshot;
+
+        var chosen = AuthenticationPrerequisiteEvaluator.SelectBestSmartphone(
+            devices,
+            settings.SelectedRegisteredDeviceId,
+            netSnap.OnlinePairedSmartphoneIds);
+
+        _isSuppressingSelectionSave = true;
+        try
+        {
+            PinnedSmartphones.Clear();
+            foreach (var d in devices)
+            {
+                PinnedSmartphones.Add(d);
+            }
+            OnPropertyChanged(nameof(HasMultiplePinnedSmartphones));
+            _selectedDevice = chosen;
+            OnPropertyChanged(nameof(SelectedSmartphone));
+        }
+        finally
+        {
+            _isSuppressingSelectionSave = false;
+        }
 
         RecomputeReadiness();
         ApplyWorkflowSnapshot(_internetManager.CurrentRemoteAuthWorkflow);
@@ -171,10 +275,6 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         }
     }
 
-    /// <summary>
-    /// Evaluates all 7 mandatory live-authentication preconditions without any hardcoded Phase 04/05
-    /// placeholders or insecure overrides.
-    /// </summary>
     public static bool EvaluateCanRequestLiveAuthentication(
         InternetConnectionSnapshot netSnap,
         bool storeIntegrityOk,
@@ -183,93 +283,25 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         bool isRequestInFlight,
         out string statusSummary)
     {
-        if (!storeIntegrityOk)
-        {
-            statusSummary = "Blocked — Local trusted device store failed HMAC integrity check.";
-            return false;
-        }
-
-        if (!netSnap.IsWebSocketAuthenticated)
-        {
-            statusSummary = $"Relay {ConnectionsViewModel.FormatInternetState(netSnap.State)} — Connect to server first";
-            return false;
-        }
-
-        if (!netSnap.IsDeviceRegistered || netSnap.WindowsIdentity is null || netSnap.WindowsIdentity.IsRevoked)
-        {
-            statusSummary = "Windows device registration invalid or revoked";
-            return false;
-        }
-
-        if (selected is null)
-        {
-            statusSummary = "Relay Connected & Authenticated — No paired smartphone pinned locally";
-            return false;
-        }
-
-        if (selected.IsSimulated)
-        {
-            statusSummary = "Blocked — Simulated devices cannot be used for live authentication";
-            return false;
-        }
-
-        if (!selected.IsEnabled)
-        {
-            statusSummary = $"Relay Connected — Paired smartphone '{selected.Name}' is disabled";
-            return false;
-        }
-
-        if (!IsLocallyPinnedKeyValidForProtocolV1(selected))
-        {
-            statusSummary = $"Blocked — Pinned public key for '{selected.Name}' does not support ECDSA P-256 Protocol v1";
-            return false;
-        }
-
-        bool isOnline = netSnap.OnlinePairedSmartphoneIds.Contains(selected.DeviceId, StringComparer.Ordinal);
-        if (!isOnline)
-        {
-            statusSummary = $"Relay Connected & Authenticated — Paired smartphone '{selected.Name}' is offline";
-            return false;
-        }
-
-        if (hasActiveRemoteAuth || isRequestInFlight)
-        {
-            statusSummary = $"Relay Connected & Authenticated — Authentication request in progress with '{selected.Name}'";
-            return false;
-        }
-
-        statusSummary = $"Relay Connected & Authenticated • '{selected.Name}' online (ECDSA P-256 Protocol v1 Ready)";
-        return true;
-    }
-
-    private static bool IsLocallyPinnedKeyValidForProtocolV1(RegisteredDevice device)
-    {
-        if (device.PublicKey is null ||
-            !string.Equals(device.PublicKey.Algorithm, PhoneKeyProtocolConstants.SupportedPublicKeyAlgorithm, StringComparison.Ordinal) ||
-            !string.Equals(device.PublicKey.Format, PhoneKeyProtocolConstants.SupportedPublicKeyFormat, StringComparison.Ordinal) ||
-            string.IsNullOrWhiteSpace(device.PublicKey.SubjectPublicKeyInfoBase64))
-        {
-            return false;
-        }
-
-        try
-        {
-            byte[] spki = Convert.FromBase64String(device.PublicKey.SubjectPublicKeyInfoBase64);
-            var validated = DevicePublicKeyValidator.ImportAndValidateSpkiBytes(
-                spki,
-                device.PublicKey.ImportedAtUtc,
-                device.PublicKey.AttestationVerified);
-            return string.Equals(validated.FingerprintSha256, device.PublicKey.FingerprintSha256, StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
-            return false;
-        }
+        var report = AuthenticationPrerequisiteEvaluator.Evaluate(
+            netSnap, storeIntegrityOk, selected, hasActiveRemoteAuth, isRequestInFlight);
+        statusSummary = report.ConnectionSummary;
+        return report.RequestCommandEnabled;
     }
 
     private void RecomputeReadiness()
     {
         var netSnap = _internetManager.CurrentSnapshot;
+        bool hasActive = _internetManager.HasActiveRemoteAuthentication;
+
+        var report = AuthenticationPrerequisiteEvaluator.Evaluate(
+            netSnap,
+            _lastStoreIntegrityOk,
+            _selectedDevice,
+            hasActive,
+            _isRequestPending);
+
+        PrerequisiteReport = report;
 
         if (!_lastStoreIntegrityOk)
         {
@@ -278,11 +310,9 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         }
         else if (_selectedDevice is not null)
         {
-            bool isOnline = netSnap.IsWebSocketAuthenticated &&
-                            netSnap.OnlinePairedSmartphoneIds.Contains(_selectedDevice.DeviceId, StringComparer.Ordinal);
-            string onlineTag = isOnline ? "Online" : "Offline";
+            string onlineTag = report.SmartphoneOnline ? "Online" : "Offline";
             string enabledTag = _selectedDevice.IsEnabled ? "Enabled" : "Disabled";
-            SelectedPhoneName = $"{_selectedDevice.Name} ({enabledTag} • {onlineTag})";
+            SelectedPhoneName = $"{_selectedDevice.Name} [{_selectedDevice.DeviceId}] ({enabledTag} • {onlineTag})";
             SelectedPhoneKeyFingerprint = $"{_selectedDevice.PublicKey.Algorithm} • {_selectedDevice.PublicKey.FingerprintSha256}";
         }
         else
@@ -291,17 +321,8 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
             SelectedPhoneKeyFingerprint = "No smartphone public key pinned";
         }
 
-        bool hasActive = _internetManager.HasActiveRemoteAuthentication;
-        bool canRequest = EvaluateCanRequestLiveAuthentication(
-            netSnap,
-            _lastStoreIntegrityOk,
-            _selectedDevice,
-            hasActive,
-            _isRequestPending,
-            out string connSummary);
-
-        ConnectionStatus = connSummary;
-        CanRequestRealFingerprint = canRequest;
+        ConnectionStatus = report.ConnectionSummary;
+        CanRequestRealFingerprint = report.RequestCommandEnabled;
         CanCancelRequest = hasActive || _isRequestPending || (_authEngine.CurrentChallenge is not null &&
             _authEngine.CurrentState is AuthenticationState.AuthenticationRequested or AuthenticationState.WaitingForPhoneApproval);
 
@@ -309,10 +330,46 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
             _internetManager.CurrentRemoteAuthWorkflow.State == AuthenticationState.Idle &&
             _authEngine.CurrentState == AuthenticationState.Idle)
         {
-            EngineStatus = canRequest ? "Ready" : FormatFriendlyState(_authEngine.CurrentState, canRequest);
-            WorkflowDetail = canRequest
-                ? $"Ready to request fingerprint authorization from {_selectedDevice!.Name}. Windows unlock integration is not implemented."
-                : connSummary;
+            EngineStatus = report.RequestCommandEnabled ? "Ready" : FormatFriendlyState(_authEngine.CurrentState, false);
+            WorkflowDetail = report.RequestCommandEnabled && _selectedDevice is not null
+                ? $"Ready to request fingerprint authorization from {_selectedDevice.Name} ({_selectedDevice.DeviceId}). Windows unlock integration is not implemented."
+                : report.BlockingReason;
+        }
+
+        LogPrerequisiteDiagnosticsIfChanged(report);
+    }
+
+    private void LogPrerequisiteDiagnosticsIfChanged(AuthenticationPrerequisiteReport r)
+    {
+        string sig =
+            $"BackendAuth={r.BackendAuthenticated}|WinReg={r.WindowsRegistrationValid}|StoreOk={r.TrustedStoreIntegrityVerified}|" +
+            $"Device={r.SelectedDeviceId ?? "none"}|Online={r.SmartphoneOnline}|Enabled={r.SmartphoneEnabled}|" +
+            $"KeyPinned={r.PublicKeyPinned}|BioKey={r.BiometricSigningKeyEnrolled}|Proto={r.LiveProtocolSupported}|" +
+            $"ActiveChallenge={r.ActiveChallengeInProgress}|CmdEnabled={r.RequestCommandEnabled}|Reason={r.BlockingReason}";
+
+        if (string.Equals(_lastLoggedPrerequisiteSignature, sig, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastLoggedPrerequisiteSignature = sig;
+        _logger?.LogInformation("Live Fingerprint Auth Prerequisites: {Diagnostics}", sig);
+    }
+
+    private async Task PersistSelectedDeviceAsync(string deviceId)
+    {
+        try
+        {
+            var settings = await _settingsStore.LoadAsync();
+            if (!string.Equals(settings.SelectedRegisteredDeviceId, deviceId, StringComparison.Ordinal))
+            {
+                settings.SelectedRegisteredDeviceId = deviceId;
+                await _settingsStore.SaveAsync(settings);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogDebug(ex, "Unable to persist selected smartphone '{DeviceId}'.", deviceId);
         }
     }
 
@@ -327,7 +384,7 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         _isRequestPending = true;
         CanRequestRealFingerprint = false;
         EngineStatus = "Request Sent";
-        WorkflowDetail = $"Issuing fresh single-use ECDSA P-256 challenge to {_selectedDevice.Name}...";
+        WorkflowDetail = $"Issuing fresh single-use ECDSA P-256 challenge to {_selectedDevice.Name} ({_selectedDevice.DeviceId})...";
 
         try
         {
@@ -409,8 +466,8 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         {
             EngineStatus = CanRequestRealFingerprint ? "Ready" : "Idle";
             WorkflowDetail = CanRequestRealFingerprint && _selectedDevice is not null
-                ? $"Ready to request fingerprint authorization from {_selectedDevice.Name}. Windows unlock integration is not implemented."
-                : ConnectionStatus;
+                ? $"Ready to request fingerprint authorization from {_selectedDevice.Name} ({_selectedDevice.DeviceId}). Windows unlock integration is not implemented."
+                : PrerequisiteReport.BlockingReason;
         }
 
         if (wf.LastOutcome is { } outcome)
@@ -499,6 +556,8 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         }
         RecomputeReadiness();
     }
+
+    private static string FormatYesNo(bool value) => value ? "Yes" : "No";
 
     private static string FormatFriendlyState(AuthenticationState state, bool readyForRequest) => state switch
     {

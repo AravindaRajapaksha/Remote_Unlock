@@ -305,3 +305,26 @@ public sealed record RemoteAuthWorkflowSnapshot
     public VerificationOutcome? LastOutcome { get; init; }
     public bool IsInProgress { get; init; }
 }
+
+/// <summary>
+/// Transparent, auditable snapshot of every mandatory security prerequisite governing whether
+/// live remote fingerprint authentication can be requested.
+/// </summary>
+public sealed record AuthenticationPrerequisiteReport
+{
+    public bool BackendAuthenticated { get; init; }
+    public bool WindowsRegistrationValid { get; init; }
+    public bool TrustedStoreIntegrityVerified { get; init; }
+    public bool SmartphoneSelected { get; init; }
+    public string? SelectedDeviceId { get; init; }
+    public string? SelectedDeviceName { get; init; }
+    public bool SmartphoneOnline { get; init; }
+    public bool SmartphoneEnabled { get; init; }
+    public bool PublicKeyPinned { get; init; }
+    public bool BiometricSigningKeyEnrolled { get; init; }
+    public bool LiveProtocolSupported { get; init; }
+    public bool ActiveChallengeInProgress { get; init; }
+    public bool RequestCommandEnabled { get; init; }
+    public string BlockingReason { get; init; } = "None — ready to request live fingerprint authorization.";
+    public string ConnectionSummary { get; init; } = string.Empty;
+}

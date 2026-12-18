@@ -89,6 +89,23 @@ export class PhoneKeyWebSocketHub {
     if (!client || client.socket.readyState !== WebSocket.OPEN) return;
 
     this.sendEnvelope(client.socket, 'PAIRING_NOTIFICATION', generatePrefixedId('pair', 8), event);
+
+    // Immediately inform the newly paired device if its peer is already online over WebSocket,
+    // so both clients see accurate real-time online status without reconnecting.
+    if (event.event === 'PAIRING_CONFIRMED' && event.androidDeviceId) {
+      const peerDeviceId =
+        deviceId === event.windowsDeviceId ? event.androidDeviceId : event.windowsDeviceId;
+      const peerClient = this.authenticatedByDeviceId.get(peerDeviceId);
+      if (peerClient && peerClient.authContext && peerClient.socket.readyState === WebSocket.OPEN) {
+        this.sendEnvelope(client.socket, 'DEVICE_STATUS', generatePrefixedId('sts', 8), {
+          deviceId: peerClient.authContext.device.deviceId,
+          deviceType: peerClient.authContext.device.deviceType,
+          displayName: peerClient.authContext.device.displayName,
+          online: true,
+          lastSeenAtUtc: new Date().toISOString(),
+        });
+      }
+    }
   }
 
   notifyExpiredAuthSessions(

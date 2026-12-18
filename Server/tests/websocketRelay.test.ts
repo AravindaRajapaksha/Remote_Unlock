@@ -372,4 +372,82 @@ describe('WebSocket Authentication, Cross-Device Isolation, Relay & Concurrent R
 
     win.disconnectWebSocket();
   });
+
+  it('broadcasts live DEVICE_STATUS online immediately upon PAIRING_CONFIRMED when both peers are connected', async () => {
+    const win = new SimulatedPhoneKeyClient(harness.baseUrl, {
+      ownerKey: 'owner_pair_status',
+      deviceId: 'win_ps_01',
+      displayName: 'RUSALA_SM02',
+      deviceType: 'WINDOWS',
+    });
+    const android = new SimulatedPhoneKeyClient(harness.baseUrl, {
+      ownerKey: 'owner_pair_status',
+      deviceId: 'and_ps_01',
+      displayName: 'Galaxy S21 FE',
+      deviceType: 'ANDROID',
+    });
+    await win.register();
+    await android.register();
+
+    // Connect BOTH WebSockets BEFORE pairing (exact real-world user sequence!)
+    await win.connectWebSocket();
+    await android.connectWebSocket();
+
+    const p = await win.apiRequest<{ pairingId: string; pairingSecret: string }>(
+      'POST',
+      '/api/v1/pairing/sessions',
+      {},
+    );
+    const claimSig = signEcdsaP256Der(
+      android.privateKey,
+      encodeProofOfPossessionPayload(PROTOCOL_CONSTANTS.POP_PAIRING_CLAIM_DOMAIN, [
+        p.data.pairingId,
+        sha256Hex(p.data.pairingSecret),
+        android.deviceId,
+        win.deviceId,
+        android.publicKeyFingerprint,
+      ]),
+    );
+    await android.apiRequest('POST', `/api/v1/pairing/sessions/${p.data.pairingId}/claim`, {
+      pairingSecret: p.data.pairingSecret,
+      proofOfPossessionSignatureBase64: claimSig,
+    });
+    await win.waitForMessage((m) => m.type === 'PAIRING_NOTIFICATION', 3000);
+
+    const confirmSig = signEcdsaP256Der(
+      win.privateKey,
+      encodeProofOfPossessionPayload(PROTOCOL_CONSTANTS.POP_PAIRING_CONFIRM_DOMAIN, [
+        p.data.pairingId,
+        win.deviceId,
+        android.deviceId,
+        android.publicKeyFingerprint,
+      ]),
+    );
+    await win.apiRequest('POST', `/api/v1/pairing/sessions/${p.data.pairingId}/confirm`, {
+      androidDeviceId: android.deviceId,
+      androidPublicKeyFingerprint: android.publicKeyFingerprint,
+      approvalSignatureBase64: confirmSig,
+    });
+
+    // Both peers MUST immediately receive live DEVICE_STATUS { online: true } without reconnecting!
+    const winSeesAndroidOnline = await win.waitForMessage(
+      (m) =>
+        m.type === 'DEVICE_STATUS' &&
+        (m.payload as { deviceId: string; online: boolean }).deviceId === android.deviceId &&
+        (m.payload as { online: boolean }).online === true,
+      3000,
+    );
+    const androidSeesWinOnline = await android.waitForMessage(
+      (m) =>
+        m.type === 'DEVICE_STATUS' &&
+        (m.payload as { deviceId: string; online: boolean }).deviceId === win.deviceId &&
+        (m.payload as { online: boolean }).online === true,
+      3000,
+    );
+    expect(winSeesAndroidOnline.type).toBe('DEVICE_STATUS');
+    expect(androidSeesWinOnline.type).toBe('DEVICE_STATUS');
+
+    win.disconnectWebSocket();
+    android.disconnectWebSocket();
+  });
 });
