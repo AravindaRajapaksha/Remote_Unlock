@@ -1,8 +1,11 @@
-﻿<#
+<#
 .SYNOPSIS
     Starts PhoneKey in Self-Hosted Local Wi-Fi Mode (Backend + 1 Background Service + Desktop UI).
 .DESCRIPTION
-    Phase 08A unified launcher using strictly relative paths:
+    Phase 08A unified launcher compatible with Windows PowerShell 5.1 and PowerShell 7+:
+      - Uses strictly ASCII-safe script text and relative paths (no hardcoded developer paths).
+      - Detects existing PhoneKey Local Wi-Fi or USB Development backend processes without
+        touching unrelated Node.js applications.
       - Prevents duplicate backend, background service, and desktop processes.
       - Starts the PhoneKey Node.js backend in DEPLOYMENT_MODE=local_wifi (HTTPS/WSS + pinned ECDSA P-256 cert).
       - Waits for backend readiness and displays the PC's private LAN HTTPS URL and certificate fingerprints.
@@ -15,6 +18,10 @@
     Optional local bind address (default: 0.0.0.0; server enforces RFC 1918 private LAN isolation).
 .PARAMETER Configuration
     Windows build configuration to launch: Release (default) or Debug.
+.PARAMETER StopExistingDevBackend
+    If a PhoneKey USB Development Mode backend (npm run dev / tsx watch / dist/server.js) is
+    already listening on the target port, stop that verified PhoneKey dev backend first before
+    starting Local Wi-Fi Mode. Never terminates unrelated Node.js processes.
 .PARAMETER NoDesktop
     Start only the Local Wi-Fi backend and Background Service without opening the WPF desktop window.
 #>
@@ -24,6 +31,7 @@ param(
     [string]$BindAddress = "0.0.0.0",
     [ValidateSet("Release", "Debug")]
     [string]$Configuration = "Release",
+    [switch]$StopExistingDevBackend,
     [switch]$NoDesktop
 )
 
@@ -39,24 +47,116 @@ $ServerLogOut = Join-Path $TlsDir "local-server.stdout.log"
 $ServerLogErr = Join-Path $TlsDir "local-server.stderr.log"
 
 function Test-TcpPortListening {
-    param([string]$TargetHost, [int]$TargetPort)
+    param(
+        [string]$TargetHost,
+        [int]$TargetPort
+    )
+    $client = $null
     try {
         $client = New-Object System.Net.Sockets.TcpClient
         $async = $client.BeginConnect($TargetHost, $TargetPort, $null, $null)
         $connected = $async.AsyncWaitHandle.WaitOne(500, $false)
         if ($connected -and $client.Connected) {
             $client.EndConnect($async)
-            $client.Close()
             return $true
         }
-        $client.Close()
         return $false
     } catch {
         return $false
+    } finally {
+        if ($null -ne $client) {
+            try { $client.Close() } catch {}
+        }
     }
 }
 
-function Get-RunningLocalBackendPid {
+function Get-ListeningPidsOnPort {
+    param([int]$TargetPort)
+    $pids = New-Object System.Collections.Generic.List[int]
+    try {
+        $conns = @(Get-NetTCPConnection -LocalPort $TargetPort -State Listen -ErrorAction Stop)
+        foreach ($c in $conns) {
+            $ownerPid = [int]$c.OwningProcess
+            if ($ownerPid -gt 0 -and -not $pids.Contains($ownerPid)) {
+                $pids.Add($ownerPid)
+            }
+        }
+        if ($pids.Count -gt 0) {
+            return $pids.ToArray()
+        }
+    } catch {
+        # Fallback to netstat below
+    }
+
+    try {
+        $lines = @(netstat -ano -p TCP 2>$null)
+        $pattern = "^\s*TCP\s+\S+:" + [regex]::Escape([string]$TargetPort) + "\s+\S+\s+LISTENING\s+(\d+)\s*$"
+        foreach ($line in $lines) {
+            if ($line -match $pattern) {
+                $parsed = [int]$Matches[1]
+                if ($parsed -gt 0 -and -not $pids.Contains($parsed)) {
+                    $pids.Add($parsed)
+                }
+            }
+        }
+    } catch {
+        # Ignore netstat fallback errors
+    }
+
+    return $pids.ToArray()
+}
+
+function Get-ProcessInfoTable {
+    try {
+        return @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop |
+            Select-Object ProcessId, ParentProcessId, Name, CommandLine)
+    } catch {
+        try {
+            return @(Get-WmiObject -Class Win32_Process -ErrorAction Stop |
+                Select-Object ProcessId, ParentProcessId, Name, CommandLine)
+        } catch {
+            return @()
+        }
+    }
+}
+
+function Test-IsPhoneKeyServerCommandLine {
+    param(
+        [string]$CommandLine,
+        [string]$ExpectedServerDir
+    )
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) {
+        return $false
+    }
+
+    $lowerCmd = $CommandLine.ToLowerInvariant()
+    $winDir = $ExpectedServerDir.ToLowerInvariant()
+    $slashDir = $winDir.Replace("\", "/")
+    $uriDir = $slashDir.Replace(" ", "%20")
+
+    $referencesThisServerDir =
+        $lowerCmd.Contains($winDir) -or
+        $lowerCmd.Contains($slashDir) -or
+        $lowerCmd.Contains($uriDir)
+
+    $referencesEntryPoint =
+        $lowerCmd.Contains("scripts/start-local-wifi.mjs") -or
+        $lowerCmd.Contains("scripts\start-local-wifi.mjs") -or
+        $lowerCmd.Contains("scripts/dev-local-wifi.ts") -or
+        $lowerCmd.Contains("scripts\dev-local-wifi.ts") -or
+        $lowerCmd.Contains("src/server.ts") -or
+        $lowerCmd.Contains("src\server.ts") -or
+        $lowerCmd.Contains("dist/server.js") -or
+        $lowerCmd.Contains("dist\server.js")
+
+    if ($referencesThisServerDir -and $referencesEntryPoint) {
+        return $true
+    }
+
+    return $false
+}
+
+function Get-RunningLocalWifiBackendPid {
     if (Test-Path $PidFile) {
         $raw = (Get-Content -Path $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
         $parsedPid = 0
@@ -70,9 +170,92 @@ function Get-RunningLocalBackendPid {
     return $null
 }
 
+function Get-VerifiedPhoneKeyBackendOnPort {
+    param([int]$TargetPort)
+    $listeningPids = @(Get-ListeningPidsOnPort -TargetPort $TargetPort)
+    if ($listeningPids.Count -eq 0) {
+        return $null
+    }
+
+    $procTable = @(Get-ProcessInfoTable)
+    $byId = @{}
+    foreach ($entry in $procTable) {
+        $byId[[int]$entry.ProcessId] = $entry
+    }
+
+    foreach ($listenPid in $listeningPids) {
+        if (-not $byId.ContainsKey($listenPid)) {
+            continue
+        }
+        $p = $byId[$listenPid]
+        $cmd = [string]$p.CommandLine
+        $isPhoneKey = Test-IsPhoneKeyServerCommandLine -CommandLine $cmd -ExpectedServerDir $ServerDir
+
+        # Also check immediate parent when node runs relative "scripts/start-local-wifi.mjs" or "src/server.ts"
+        $ancestors = New-Object System.Collections.Generic.List[object]
+        $cur = $p
+        for ($depth = 0; $depth -lt 3; $depth++) {
+            $parentId = [int]$cur.ParentProcessId
+            if ($parentId -le 0 -or -not $byId.ContainsKey($parentId)) {
+                break
+            }
+            $parent = $byId[$parentId]
+            $parentCmd = [string]$parent.CommandLine
+            $parentName = ([string]$parent.Name).ToLowerInvariant()
+            if (Test-IsPhoneKeyServerCommandLine -CommandLine $parentCmd -ExpectedServerDir $ServerDir) {
+                $isPhoneKey = $true
+                $ancestors.Add($parent)
+            } elseif (($parentName -eq "cmd.exe" -or $parentName -eq "node.exe") -and
+                      ($parentCmd.ToLowerInvariant().Contains("tsx watch src/server.ts") -or
+                       $parentCmd.ToLowerInvariant().Contains("scripts/start-local-wifi.mjs") -or
+                       $parentCmd.ToLowerInvariant().Contains("scripts\start-local-wifi.mjs"))) {
+                $ancestors.Add($parent)
+            } else {
+                break
+            }
+            $cur = $parent
+        }
+
+        if ($isPhoneKey) {
+            $mode = "usb_development"
+            if ($cmd.ToLowerInvariant().Contains("start-local-wifi") -or
+                $cmd.ToLowerInvariant().Contains("dev-local-wifi")) {
+                $mode = "local_wifi"
+            }
+            return [PSCustomObject]@{
+                IsPhoneKey  = $true
+                Mode        = $mode
+                ListenerPid = $listenPid
+                ProcessName = [string]$p.Name
+                CommandLine = $cmd
+                Ancestors   = $ancestors.ToArray()
+            }
+        }
+
+        return [PSCustomObject]@{
+            IsPhoneKey  = $false
+            Mode        = "unknown"
+            ListenerPid = $listenPid
+            ProcessName = [string]$p.Name
+            CommandLine = $cmd
+            Ancestors   = @()
+        }
+    }
+
+    return $null
+}
+
 function Resolve-WindowsBinary {
-    param([string]$ProjectRelativePath, [string]$ExeName)
-    $configs = @($Configuration, $(if ($Configuration -eq "Release") { "Debug" } else { "Release" }))
+    param(
+        [string]$ProjectRelativePath,
+        [string]$ExeName
+    )
+    if ($Configuration -eq "Release") {
+        $configs = @("Release", "Debug")
+    } else {
+        $configs = @("Debug", "Release")
+    }
+
     foreach ($cfg in $configs) {
         $candidate = Join-Path $RepoRoot ("Windows\src\" + $ProjectRelativePath + "\bin\" + $cfg + "\net10.0-windows10.0.19041.0\" + $ExeName)
         if (Test-Path $candidate) {
@@ -84,19 +267,64 @@ function Resolve-WindowsBinary {
 
 Write-Host ""
 Write-Host "==================================================================" -ForegroundColor Cyan
-Write-Host "  PhoneKey — Self-Hosted Local Wi-Fi Mode Launcher (Phase 08A)" -ForegroundColor Cyan
+Write-Host "  PhoneKey - Self-Hosted Local Wi-Fi Mode Launcher (Phase 08A)" -ForegroundColor Cyan
 Write-Host "  Your Phone. Your Key. | Nuranova Solutions" -ForegroundColor DarkCyan
 Write-Host "==================================================================" -ForegroundColor Cyan
 Write-Host ""
 
 # 1. Start or reuse Local Wi-Fi Backend Server (zero duplicates)
-$existingBackendPid = Get-RunningLocalBackendPid
-if ($existingBackendPid) {
-    Write-Host "[Backend] Already running in Local Wi-Fi Mode (PID $existingBackendPid). Skipping duplicate start." -ForegroundColor Green
-} elseif (Test-TcpPortListening -TargetHost "127.0.0.1" -TargetPort $Port) {
-    Write-Warning "[Backend] TCP port $Port is already in use by another process (possibly USB Development Mode). Stop it first (scripts\stop-phonekey.ps1) or pass -Port <port>."
-    exit 1
-} else {
+$existingWifiPid = Get-RunningLocalWifiBackendPid
+$portOwner = Get-VerifiedPhoneKeyBackendOnPort -TargetPort $Port
+
+if ($existingWifiPid -and (Test-TcpPortListening -TargetHost "127.0.0.1" -TargetPort $Port)) {
+    Write-Host "[Backend] Already running in Local Wi-Fi Mode (PID $existingWifiPid). Skipping duplicate start." -ForegroundColor Green
+} elseif ($null -ne $portOwner) {
+    if ($portOwner.IsPhoneKey -and $portOwner.Mode -eq "local_wifi") {
+        Write-Host "[Backend] Already running in Local Wi-Fi Mode on port $Port (PID $($portOwner.ListenerPid)). Skipping duplicate start." -ForegroundColor Green
+    } elseif ($portOwner.IsPhoneKey) {
+        if ($StopExistingDevBackend) {
+            Write-Host "[Backend] Stopping existing PhoneKey USB Development backend on port $Port (PID $($portOwner.ListenerPid))..." -ForegroundColor Yellow
+            # Stop watcher parents first so tsx watch does not respawn src/server.ts
+            $stopOrder = New-Object System.Collections.Generic.List[int]
+            for ($idx = $portOwner.Ancestors.Length - 1; $idx -ge 0; $idx--) {
+                $aPid = [int]$portOwner.Ancestors[$idx].ProcessId
+                if (-not $stopOrder.Contains($aPid)) { $stopOrder.Add($aPid) }
+            }
+            if (-not $stopOrder.Contains([int]$portOwner.ListenerPid)) {
+                $stopOrder.Add([int]$portOwner.ListenerPid)
+            }
+            foreach ($spid in $stopOrder) {
+                $proc = Get-Process -Id $spid -ErrorAction SilentlyContinue
+                if ($proc -and -not $proc.HasExited) {
+                    Stop-Process -Id $spid -Force -ErrorAction SilentlyContinue
+                    try { $null = $proc.WaitForExit(3000) } catch {}
+                }
+            }
+            Start-Sleep -Milliseconds 600
+            if (Test-TcpPortListening -TargetHost "127.0.0.1" -TargetPort $Port) {
+                Write-Warning "[Backend] Port $Port is still occupied after stopping PhoneKey dev backend. Run .\scripts\stop-phonekey.ps1 and retry."
+                exit 1
+            }
+            $portOwner = $null
+        } else {
+            Write-Warning "[Backend] PhoneKey USB Development Mode backend is currently listening on TCP port $Port (PID $($portOwner.ListenerPid))."
+            Write-Host "  Stop it safely first with:  .\scripts\stop-phonekey.ps1" -ForegroundColor Yellow
+            Write-Host "  Or re-run with switch:      .\scripts\start-phonekey-wifi.ps1 -StopExistingDevBackend" -ForegroundColor Yellow
+            exit 1
+        }
+    } else {
+        Write-Warning "[Backend] TCP port $Port is in use by a non-PhoneKey process: $($portOwner.ProcessName) (PID $($portOwner.ListenerPid))."
+        Write-Host "  PhoneKey will NOT terminate unrelated processes. Free port $Port or run with -Port <alternatePort>." -ForegroundColor Yellow
+        exit 1
+    }
+}
+
+if (-not ($existingWifiPid -and (Test-TcpPortListening -TargetHost "127.0.0.1" -TargetPort $Port)) -and ($null -eq $portOwner)) {
+    if (Test-TcpPortListening -TargetHost "127.0.0.1" -TargetPort $Port) {
+        Write-Warning "[Backend] TCP port $Port is already in use. Run .\scripts\stop-phonekey.ps1 or specify -Port <alternatePort>."
+        exit 1
+    }
+
     New-Item -ItemType Directory -Path $TlsDir -Force | Out-Null
     $distEntry = Join-Path $ServerDir "dist\server.js"
     if (-not (Test-Path $distEntry)) {
@@ -125,8 +353,9 @@ if ($existingBackendPid) {
         $env:REQUIRE_HTTPS = "true"
         $env:ALLOW_INSECURE_LOOPBACK_HTTP = "false"
 
+        $startWifiScript = Join-Path $ServerDir "scripts\start-local-wifi.mjs"
         $nodeProc = Start-Process -FilePath "node" `
-            -ArgumentList "scripts/start-local-wifi.mjs" `
+            -ArgumentList ("`"" + $startWifiScript + "`"") `
             -WorkingDirectory $ServerDir `
             -WindowStyle Hidden `
             -RedirectStandardOutput $ServerLogOut `
@@ -144,7 +373,7 @@ if ($existingBackendPid) {
     $ready = $false
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 500
-        if ((Get-RunningLocalBackendPid) -and (Test-Path $InfoFile) -and (Test-TcpPortListening -TargetHost "127.0.0.1" -TargetPort $Port)) {
+        if ((Get-RunningLocalWifiBackendPid) -and (Test-Path $InfoFile) -and (Test-TcpPortListening -TargetHost "127.0.0.1" -TargetPort $Port)) {
             $ready = $true
             break
         }

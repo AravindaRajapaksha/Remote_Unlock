@@ -1,15 +1,20 @@
 <#
 .SYNOPSIS
-    Safely stops PhoneKey Desktop, Background Service, and locally launched Local Wi-Fi Backend.
+    Safely stops PhoneKey Desktop, Background Service, and verified PhoneKey Backend instances.
 .DESCRIPTION
-    Phase 08A safe shutdown helper using strictly relative paths:
+    Phase 08A safe shutdown helper compatible with Windows PowerShell 5.1 and PowerShell 7+:
+      - Uses strictly ASCII-safe script text and relative paths.
       - Gracefully closes PhoneKey.exe (Desktop UI).
       - Stops PhoneKey.Service.exe so exclusive relay ownership mutex and named pipe close cleanly.
-      - Stops ONLY the verified PhoneKey Node.js PID recorded in Server/data/local-tls/local-server.pid
-        (never terminates unrelated Node.js processes).
+      - Stops ONLY verified PhoneKey backend processes:
+          1) The PID recorded in Server/data/local-tls/local-server.pid (Local Wi-Fi Mode), AND
+          2) Verified PhoneKey backend processes launched from this repository's Server folder
+             (such as npm run dev / tsx watch src/server.ts or node dist/server.js).
+        NEVER terminates unrelated Node.js applications.
 #>
 [CmdletBinding()]
 param(
+    [int]$Port = 8443,
     [switch]$KeepDesktop,
     [switch]$KeepBackend
 )
@@ -18,7 +23,79 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$PidFile = Join-Path $RepoRoot "Server\data\local-tls\local-server.pid"
+$ServerDir = Join-Path $RepoRoot "Server"
+$PidFile = Join-Path $ServerDir "data\local-tls\local-server.pid"
+
+function Get-ProcessInfoTable {
+    try {
+        return @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop |
+            Select-Object ProcessId, ParentProcessId, Name, CommandLine)
+    } catch {
+        try {
+            return @(Get-WmiObject -Class Win32_Process -ErrorAction Stop |
+                Select-Object ProcessId, ParentProcessId, Name, CommandLine)
+        } catch {
+            return @()
+        }
+    }
+}
+
+function Test-IsPhoneKeyServerCommandLine {
+    param(
+        [string]$CommandLine,
+        [string]$ExpectedServerDir
+    )
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) {
+        return $false
+    }
+
+    $lowerCmd = $CommandLine.ToLowerInvariant()
+    $winDir = $ExpectedServerDir.ToLowerInvariant()
+    $slashDir = $winDir.Replace("\", "/")
+    $uriDir = $slashDir.Replace(" ", "%20")
+
+    $referencesThisServerDir =
+        $lowerCmd.Contains($winDir) -or
+        $lowerCmd.Contains($slashDir) -or
+        $lowerCmd.Contains($uriDir)
+
+    $referencesEntryPoint =
+        $lowerCmd.Contains("scripts/start-local-wifi.mjs") -or
+        $lowerCmd.Contains("scripts\start-local-wifi.mjs") -or
+        $lowerCmd.Contains("scripts/dev-local-wifi.ts") -or
+        $lowerCmd.Contains("scripts\dev-local-wifi.ts") -or
+        $lowerCmd.Contains("src/server.ts") -or
+        $lowerCmd.Contains("src\server.ts") -or
+        $lowerCmd.Contains("dist/server.js") -or
+        $lowerCmd.Contains("dist\server.js")
+
+    return ($referencesThisServerDir -and $referencesEntryPoint)
+}
+
+function Stop-PidCleanly {
+    param(
+        [int]$TargetPid,
+        [string]$Label
+    )
+    $proc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+    if (-not $proc -or $proc.HasExited) {
+        return $false
+    }
+    try {
+        Stop-Process -Id $TargetPid -ErrorAction SilentlyContinue
+        try { $null = $proc.WaitForExit(3000) } catch {}
+        $still = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+        if ($still -and -not $still.HasExited) {
+            Stop-Process -Id $TargetPid -Force -ErrorAction SilentlyContinue
+            try { $null = $still.WaitForExit(2000) } catch {}
+        }
+        Write-Host "[Backend] Stopped $Label (PID $TargetPid)." -ForegroundColor Green
+        return $true
+    } catch {
+        Write-Warning "[Backend] Could not stop $Label (PID ${TargetPid}): $($_.Exception.Message)"
+        return $false
+    }
+}
 
 Write-Host ""
 Write-Host "Stopping PhoneKey local stack..." -ForegroundColor Cyan
@@ -65,31 +142,92 @@ if ($serviceProcs.Count -eq 0) {
     }
 }
 
-# 3. Stop ONLY the verified PhoneKey Local Wi-Fi backend PID (never kill unrelated node processes)
+# 3. Stop ONLY verified PhoneKey Backend instances (Local Wi-Fi PID file + verified workspace Server processes)
 if (-not $KeepBackend) {
+    $stoppedAnyBackend = $false
+    $stoppedPids = New-Object System.Collections.Generic.HashSet[int]
+
+    # 3a. Stop Local Wi-Fi Mode backend recorded in local-server.pid
     if (Test-Path $PidFile) {
         $rawPid = (Get-Content -Path $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
         $targetPid = 0
         if ($rawPid -and [int]::TryParse($rawPid.Trim(), [ref]$targetPid) -and $targetPid -gt 0) {
             $nodeProc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
             if ($nodeProc -and -not $nodeProc.HasExited -and $nodeProc.ProcessName -like "*node*") {
-                try {
-                    Stop-Process -Id $targetPid -ErrorAction SilentlyContinue
-                    $null = $nodeProc.WaitForExit(4000)
-                    if (-not $nodeProc.HasExited) {
-                        Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
-                    }
-                    Write-Host "[Backend] Stopped PhoneKey Local Wi-Fi backend (PID $targetPid)." -ForegroundColor Green
-                } catch {
-                    Write-Warning "[Backend] Could not stop PID ${targetPid}: $($_.Exception.Message)"
+                if (Stop-PidCleanly -TargetPid $targetPid -Label "PhoneKey Local Wi-Fi backend") {
+                    $stoppedAnyBackend = $true
+                    $null = $stoppedPids.Add($targetPid)
                 }
-            } else {
-                Write-Host "[Backend] PID $targetPid is no longer running." -ForegroundColor Gray
             }
         }
         Remove-Item -Path $PidFile -Force -ErrorAction SilentlyContinue
-    } else {
-        Write-Host "[Backend] No active local-server.pid found." -ForegroundColor Gray
+    }
+
+    # 3b. Detect and stop verified PhoneKey dev/CLI backend instances from this repository's Server folder
+    #     (e.g., npm run dev -> cmd.exe tsx watch -> node tsx -> node src/server.ts)
+    $procTable = @(Get-ProcessInfoTable)
+    $byId = @{}
+    foreach ($entry in $procTable) {
+        $byId[[int]$entry.ProcessId] = $entry
+    }
+
+    $matchedBackendPids = New-Object System.Collections.Generic.List[int]
+    $watcherWrapperPids = New-Object System.Collections.Generic.List[int]
+
+    foreach ($entry in $procTable) {
+        $entryPid = [int]$entry.ProcessId
+        if ($stoppedPids.Contains($entryPid)) {
+            continue
+        }
+        $nameLower = ([string]$entry.Name).ToLowerInvariant()
+        $cmd = [string]$entry.CommandLine
+        if ($nameLower -ne "node.exe") {
+            continue
+        }
+        if (Test-IsPhoneKeyServerCommandLine -CommandLine $cmd -ExpectedServerDir $ServerDir) {
+            $isWatcher = $cmd.ToLowerInvariant().Contains("tsx") -and $cmd.ToLowerInvariant().Contains(" watch ")
+            if ($isWatcher) {
+                $watcherWrapperPids.Add($entryPid)
+            } else {
+                $matchedBackendPids.Add($entryPid)
+            }
+
+            # Also include immediate cmd.exe watcher wrapper ("cmd.exe /d /s /c tsx watch src/server.ts")
+            $parentId = [int]$entry.ParentProcessId
+            if ($parentId -gt 0 -and $byId.ContainsKey($parentId)) {
+                $parent = $byId[$parentId]
+                $parentName = ([string]$parent.Name).ToLowerInvariant()
+                $parentCmd = ([string]$parent.CommandLine).ToLowerInvariant()
+                if ($parentName -eq "cmd.exe" -and $parentCmd.Contains("tsx watch src/server.ts")) {
+                    if (-not $watcherWrapperPids.Contains($parentId)) {
+                        $watcherWrapperPids.Add($parentId)
+                    }
+                }
+            }
+        }
+    }
+
+    # Stop watcher wrappers FIRST so tsx watch cannot respawn src/server.ts during shutdown
+    foreach ($wPid in $watcherWrapperPids) {
+        if (-not $stoppedPids.Contains($wPid)) {
+            if (Stop-PidCleanly -TargetPid $wPid -Label "PhoneKey backend watcher") {
+                $stoppedAnyBackend = $true
+                $null = $stoppedPids.Add($wPid)
+            }
+        }
+    }
+
+    foreach ($bPid in $matchedBackendPids) {
+        if (-not $stoppedPids.Contains($bPid)) {
+            if (Stop-PidCleanly -TargetPid $bPid -Label "PhoneKey backend process") {
+                $stoppedAnyBackend = $true
+                $null = $stoppedPids.Add($bPid)
+            }
+        }
+    }
+
+    if (-not $stoppedAnyBackend) {
+        Write-Host "[Backend] No active PhoneKey backend process found." -ForegroundColor Gray
     }
 }
 

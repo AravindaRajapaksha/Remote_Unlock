@@ -71,6 +71,7 @@ Optional parameters:
 - `-Port 8443` — custom TCP port (default `8443`)
 - `-BindAddress 192.168.1.42` — bind to a specific private LAN IP (default `0.0.0.0`, still enforced LAN-only)
 - `-Configuration Release` (default) or `-Configuration Debug`
+- `-StopExistingDevBackend` — safely stop a verified PhoneKey USB Development Mode backend (`npm run dev` / `tsx watch`) on the target port before starting Local Wi-Fi Mode (never touches unrelated Node.js apps)
 - `-NoDesktop` — launch only the Local Wi-Fi backend + `PhoneKey.Service.exe`
 
 What the launcher guarantees:
