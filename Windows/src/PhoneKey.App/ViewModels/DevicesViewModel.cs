@@ -105,7 +105,7 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
     public ObservableCollection<DeviceListItem> Devices { get; }
 
     public string AndroidIntegrationNotice =>
-        "Android Phase 05 Internet & QR-code pairing integration is pending. You can generate live short-lived QR sessions against the backend server now; paired smartphone public keys are pinned locally only after explicit Windows approval.";
+        "PhoneKey Android Internet, Keystore biometric signing, and QR-code pairing are active. Generate a short-lived QR code below, scan it in PhoneKey Android, and explicitly approve the smartphone to pin its ECDSA P-256 public key locally.";
 
     public DeviceListItem? SelectedDevice
     {
@@ -253,7 +253,7 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
             HasError = false;
             StatusMessage = Devices.Count == 0
                 ? (syncedFromServer
-                    ? "No smartphones paired yet (Status: Not Paired). Create a QR pairing session once Android Phase 05 is ready."
+                    ? "No smartphones paired yet (Status: Not Paired). Create a QR pairing session below and scan it with PhoneKey Android."
                     : "No smartphones registered locally. Local HMAC store integrity verified.")
                 : $"Loaded {Devices.Count} smartphone record(s) ({(syncedFromServer ? "synced with backend server" : "local HMAC store")}).";
         }

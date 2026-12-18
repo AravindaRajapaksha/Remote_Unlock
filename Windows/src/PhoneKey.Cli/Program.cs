@@ -109,7 +109,7 @@ public static class Program
         Console.WriteLine("=== Security & Integration Status ===");
         Console.WriteLine($"Trusted Store HMAC   : {(integrityOk ? "VERIFIED" : "INTEGRITY FAILURE (FAIL-CLOSED)")}");
         Console.WriteLine($"Locally Pinned Phones: {devices.Count}");
-        Console.WriteLine("Android Client       : Pending Android Phase 05 Internet/QR/Keystore integration");
+        Console.WriteLine("Android Client       : Phase 06 Live Internet/QR/Keystore Biometric Signing Active");
         Console.WriteLine("Windows Unlock       : Windows unlock integration is not implemented.");
         return integrityOk ? 0 : 1;
     }

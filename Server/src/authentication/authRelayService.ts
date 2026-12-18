@@ -134,44 +134,21 @@ export class AuthRelayService {
 
   /**
    * Step 2: Paired Windows computer generates a fresh cryptographic challenge and submits it
-   * for relay to its paired Android smartphone. Server validates challenge structure & bindings.
+   * for relay to its paired Android smartphone.
+   *
+   * Supports BOTH:
+   * - Android-initiated sessions (existing AuthSession in REQUESTED state), and
+   * - Windows-initiated sessions (creates a new AuthSession directly in CHALLENGE_FORWARDED
+   *   state after validating ownership, active pairing, pinned key fingerprints, and no
+   *   conflicting active request for the device pair).
    */
   async attachAndForwardChallenge(
     windowsContext: AuthenticatedDeviceContext,
     authSessionId: string,
     challenge: AuthChallengeWire,
-  ): Promise<{ androidDeviceId: string; expiresAtUtc: string }> {
+  ): Promise<{ androidDeviceId: string; expiresAtUtc: string; windowsInitiated: boolean }> {
     if (windowsContext.device.deviceType !== 'WINDOWS') {
       throw forbidden('WINDOWS_DEVICE_REQUIRED', 'Only the paired Windows computer may submit authentication challenges.');
-    }
-
-    const session = await this.prisma.authSession.findUnique({
-      where: { authSessionId },
-      include: { windowsDevice: true, androidDevice: true },
-    });
-
-    if (!session) {
-      throw notFound('AUTH_SESSION_NOT_FOUND', 'Authentication session not found.');
-    }
-    if (session.windowsDeviceId !== windowsContext.device.id || session.ownerId !== windowsContext.owner.id) {
-      throw forbidden('UNAUTHORIZED_SESSION_PARTICIPANT', 'This Windows device is not authorized for this session.');
-    }
-
-    const now = new Date();
-    if (session.expiresAt <= now) {
-      await this.markExpiredIfActive(session.id);
-      throw gone('AUTH_SESSION_EXPIRED', 'Authentication session has expired.');
-    }
-
-    // Validate strict challenge bindings against the authorized session
-    if (challenge.laptopDeviceId !== session.windowsDevice.deviceId) {
-      throw badRequest('CHALLENGE_DEVICE_MISMATCH', 'Challenge laptopDeviceId does not match the issuing Windows device.');
-    }
-    if (challenge.smartphoneDeviceId !== session.androidDevice.deviceId) {
-      throw badRequest('CHALLENGE_DEVICE_MISMATCH', 'Challenge smartphoneDeviceId does not match the paired Android device.');
-    }
-    if (challenge.purpose !== session.purpose) {
-      throw badRequest('CHALLENGE_PURPOSE_MISMATCH', 'Challenge purpose does not match the requested session purpose.');
     }
 
     const nonceBytes = Buffer.from(challenge.nonceBase64, 'base64');
@@ -182,6 +159,7 @@ export class AuthRelayService {
       throw badRequest('INVALID_CHALLENGE_NONCE', 'Challenge nonce must be between 32 and 64 random bytes.');
     }
 
+    const now = new Date();
     const issuedMs = Date.parse(challenge.issuedAtUtc);
     const expiresMs = Date.parse(challenge.expiresAtUtc);
     const lifetimeSec = (expiresMs - issuedMs) / 1000;
@@ -200,6 +178,43 @@ export class AuthRelayService {
 
     const canonicalBytes = encodeCanonicalAuthChallenge(challenge);
     const challengeHash = sha256Hex(canonicalBytes);
+
+    const session = await this.prisma.authSession.findUnique({
+      where: { authSessionId },
+      include: { windowsDevice: true, androidDevice: true },
+    });
+
+    if (!session) {
+      return this.createWindowsInitiatedChallengeSession(
+        windowsContext,
+        authSessionId,
+        challenge,
+        challengeHash,
+        now,
+        new Date(expiresMs),
+      );
+    }
+
+    if (session.windowsDeviceId !== windowsContext.device.id || session.ownerId !== windowsContext.owner.id) {
+      throw forbidden('UNAUTHORIZED_SESSION_PARTICIPANT', 'This Windows device is not authorized for this session.');
+    }
+
+    if (session.expiresAt <= now) {
+      await this.markExpiredIfActive(session.id);
+      throw gone('AUTH_SESSION_EXPIRED', 'Authentication session has expired.');
+    }
+
+    // Validate strict challenge bindings against the authorized session
+    if (challenge.laptopDeviceId !== session.windowsDevice.deviceId) {
+      throw badRequest('CHALLENGE_DEVICE_MISMATCH', 'Challenge laptopDeviceId does not match the issuing Windows device.');
+    }
+    if (challenge.smartphoneDeviceId !== session.androidDevice.deviceId) {
+      throw badRequest('CHALLENGE_DEVICE_MISMATCH', 'Challenge smartphoneDeviceId does not match the paired Android device.');
+    }
+    if (challenge.purpose !== session.purpose) {
+      throw badRequest('CHALLENGE_PURPOSE_MISMATCH', 'Challenge purpose does not match the requested session purpose.');
+    }
+
     const effectiveExpiresAt = new Date(Math.min(session.expiresAt.getTime(), expiresMs));
 
     const updated = await this.prisma.$transaction(async (tx) => {
@@ -245,6 +260,116 @@ export class AuthRelayService {
     return {
       androidDeviceId: session.androidDevice.deviceId,
       expiresAtUtc: effectiveExpiresAt.toISOString(),
+      windowsInitiated: false,
+    };
+  }
+
+  private async createWindowsInitiatedChallengeSession(
+    windowsContext: AuthenticatedDeviceContext,
+    authSessionId: string,
+    challenge: AuthChallengeWire,
+    challengeHash: string,
+    now: Date,
+    challengeExpiresAt: Date,
+  ): Promise<{ androidDeviceId: string; expiresAtUtc: string; windowsInitiated: boolean }> {
+    if (challenge.laptopDeviceId !== windowsContext.device.deviceId) {
+      throw badRequest('CHALLENGE_DEVICE_MISMATCH', 'Challenge laptopDeviceId does not match the issuing Windows device.');
+    }
+
+    const androidDevice = await this.prisma.device.findUnique({
+      where: { deviceId: challenge.smartphoneDeviceId },
+    });
+    if (!androidDevice || androidDevice.deviceType !== 'ANDROID') {
+      throw notFound('ANDROID_DEVICE_NOT_FOUND', 'Target Android smartphone was not found.');
+    }
+    if (androidDevice.ownerId !== windowsContext.owner.id) {
+      throw forbidden('CROSS_OWNER_DENIED', 'Target Android smartphone does not belong to this owner.');
+    }
+    if (androidDevice.revokedAt || !androidDevice.isEnabled) {
+      throw forbidden('TARGET_DEVICE_UNAVAILABLE', 'Target Android smartphone is disabled or revoked.');
+    }
+
+    const link = await this.prisma.deviceLink.findUnique({
+      where: {
+        windowsDeviceId_androidDeviceId: {
+          windowsDeviceId: windowsContext.device.id,
+          androidDeviceId: androidDevice.id,
+        },
+      },
+    });
+    if (!link || !link.isActive || link.revokedAt) {
+      throw forbidden(
+        'DEVICES_NOT_PAIRED',
+        'Windows computer is not actively paired with the target Android smartphone.',
+      );
+    }
+
+    if (
+      link.windowsPublicKeyFp !== windowsContext.device.publicKeyFingerprint ||
+      link.androidPublicKeyFp !== androidDevice.publicKeyFingerprint
+    ) {
+      throw forbidden(
+        'PINNED_KEY_MISMATCH',
+        'Device public key fingerprint no longer matches the approved pairing link.',
+      );
+    }
+
+    const maxSessionExpiry = new Date(now.getTime() + this.config.AUTH_SESSION_TTL_SECONDS * 1000);
+    const effectiveExpiresAt = new Date(Math.min(challengeExpiresAt.getTime(), maxSessionExpiry.getTime()));
+
+    await this.prisma.$transaction(async (tx) => {
+      const existingChallenge = await tx.authSession.findUnique({
+        where: { challengeId: challenge.challengeId },
+      });
+      if (existingChallenge) {
+        throw conflict('DUPLICATE_CHALLENGE_ID', 'Challenge ID has already been used.');
+      }
+
+      const conflicting = await tx.authSession.findFirst({
+        where: {
+          windowsDeviceId: windowsContext.device.id,
+          androidDeviceId: androidDevice.id,
+          status: { in: ['REQUESTED', 'CHALLENGE_FORWARDED', 'RESPONSE_FORWARDED'] },
+          expiresAt: { gt: now },
+        },
+      });
+      if (conflicting) {
+        throw conflict(
+          'CONFLICTING_AUTH_SESSION',
+          'Another active authentication request is already in progress for this device pair.',
+        );
+      }
+
+      await tx.authSession.create({
+        data: {
+          authSessionId,
+          ownerId: windowsContext.owner.id,
+          deviceLinkId: link.id,
+          windowsDeviceId: windowsContext.device.id,
+          androidDeviceId: androidDevice.id,
+          protocolVersion: PROTOCOL_CONSTANTS.CURRENT_PROTOCOL_VERSION,
+          purpose: challenge.purpose,
+          status: 'CHALLENGE_FORWARDED',
+          challengeId: challenge.challengeId,
+          challengeHash,
+          expiresAt: effectiveExpiresAt,
+        },
+      });
+    });
+
+    await this.activity.record({
+      ownerId: windowsContext.owner.id,
+      deviceId: windowsContext.device.deviceId,
+      category: 'AUTH',
+      outcome: 'INFO',
+      eventName: 'Windows-Initiated Challenge Forwarded',
+      description: `Windows '${windowsContext.device.displayName}' initiated ${challenge.purpose} session ${authSessionId} (challenge ${challenge.challengeId}) to Android '${androidDevice.displayName}'.`,
+    });
+
+    return {
+      androidDeviceId: androidDevice.deviceId,
+      expiresAtUtc: effectiveExpiresAt.toISOString(),
+      windowsInitiated: true,
     };
   }
 

@@ -218,9 +218,14 @@ public class LiveBackendInteropTest {
                     pairedLatch.await(20, TimeUnit.SECONDS));
             System.out.println("[AND] Received PAIRING_CONFIRMED from Windows!");
 
-            // 9. Request authentication session from paired Windows computer
-            assertTrue(wsClient.sendAuthSessionRequest(
-                    windowsDeviceId, ProtocolConstants.PURPOSE_WORKSTATION_UNLOCK, "req_live_interop_1"));
+            // 9. Either wait directly for Windows-initiated AUTH_CHALLENGE (Phase 06) or request from Android
+            boolean windowsInitiated = handoff.optBoolean("windowsInitiated", false);
+            if (!windowsInitiated) {
+                assertTrue(wsClient.sendAuthSessionRequest(
+                        windowsDeviceId, ProtocolConstants.PURPOSE_WORKSTATION_UNLOCK, "req_live_interop_1"));
+            } else {
+                System.out.println("[AND] Waiting directly for Windows-initiated AUTH_CHALLENGE (Phase 06 flow)...");
+            }
             assertTrue("Timed out waiting for live Windows AUTH_CHALLENGE",
                     challengeLatch.await(20, TimeUnit.SECONDS));
 

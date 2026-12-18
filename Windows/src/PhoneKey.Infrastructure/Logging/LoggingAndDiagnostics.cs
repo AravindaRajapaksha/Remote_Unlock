@@ -162,7 +162,7 @@ public sealed class DiagnosticsExporter
                 })
             },
             WindowsUnlockStatus = "Not Implemented (Credential Provider intentionally deferred to reviewed later phase)",
-            AndroidIntegrationStatus = "Pending Android Internet/WebSocket & Keystore Phase 05 integration",
+            AndroidIntegrationStatus = "Active (Phase 06 live remote fingerprint challenge-response over authenticated relay)",
             RecentActivityCount = recentEvents.Count,
             RecentActivity = recentEvents
         };

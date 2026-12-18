@@ -213,8 +213,11 @@ public interface IInternetConnectionManager : IAsyncDisposable
     event EventHandler<DeviceOnlineStatusEvent>? PairedDeviceStatusChanged;
     event EventHandler<PairingNotificationEvent>? PairingNotificationReceived;
     event EventHandler<VerificationOutcome>? RemoteAuthenticationCompleted;
+    event EventHandler<RemoteAuthWorkflowSnapshot>? RemoteAuthWorkflowChanged;
 
     InternetConnectionSnapshot CurrentSnapshot { get; }
+    RemoteAuthWorkflowSnapshot CurrentRemoteAuthWorkflow { get; }
+    bool HasActiveRemoteAuthentication { get; }
 
     Task<ServerHealthStatus?> TestServerConnectionAsync(CancellationToken cancellationToken = default);
     Task<WindowsDeviceIdentityInfo> EnsureRegisteredAsync(CancellationToken cancellationToken = default);
@@ -227,6 +230,17 @@ public interface IInternetConnectionManager : IAsyncDisposable
     Task RevokeServerDeviceAsync(string targetDeviceId, string? reason = null, CancellationToken cancellationToken = default);
     Task<bool> RotateSessionAsync(CancellationToken cancellationToken = default);
     Task<string> GetValidAccessTokenAsync(CancellationToken cancellationToken = default);
+
+    Task<RemoteAuthWorkflowSnapshot> RequestRemoteFingerprintAuthenticationAsync(
+        string targetDeviceId,
+        AuthenticationPurpose purpose = AuthenticationPurpose.WorkstationUnlock,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> CancelActiveRemoteAuthenticationAsync(
+        string? reason = null,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> CheckAndExpireActiveRemoteAuthenticationAsync(CancellationToken cancellationToken = default);
 }
 
 /// <summary>

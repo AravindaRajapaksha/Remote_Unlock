@@ -53,7 +53,8 @@ public sealed class DashboardViewModel : ViewModelBase
     private string _challengeExpirationText = "No active challenge";
     private string _authMethodText = "ECDSA P-256 Challenge-Response over Authenticated Relay";
     private bool _canRequestFingerprint;
-    private string _requestButtonHint = "Android Internet & Keystore integration is pending Phase 05. Remote authorization is disabled by default in Settings.";
+    private string _requestButtonHint = "Requires an online, enabled, locally pinned paired smartphone over an authenticated relay connection.";
+    private string? _primaryPairedDeviceId;
 
     // Optional Bluetooth / Proximity status
     private string _bluetoothScanningStatus = "Standby";
@@ -64,7 +65,7 @@ public sealed class DashboardViewModel : ViewModelBase
     // Windows integration
     private string _windowsIntegrationStatus = "Windows unlock integration is not implemented.";
     private string _credentialProviderStatus = "Not Installed (Deferred to reviewed later phase)";
-    private string _developmentPhaseStatus = "Phase 04 — Windows Internet Integration (Relay + PoP + QR Pairing)";
+    private string _developmentPhaseStatus = "Phase 06 — Live Remote Fingerprint Authorization (Windows ↔ Relay ↔ Android)";
 
     public DashboardViewModel(
         ISystemInfoProvider systemInfoProvider,
@@ -93,11 +94,21 @@ public sealed class DashboardViewModel : ViewModelBase
         TestAuthEngineCommand = new RelayCommand(() => _navigate("Authentication"));
         ViewActivityCommand = new RelayCommand(() => _navigate("ActivityHistory"));
         OpenSettingsCommand = new RelayCommand(() => _navigate("Settings"));
-        RequestFingerprintCommand = new RelayCommand(() => { }, () => CanRequestFingerprint);
+        RequestFingerprintCommand = new AsyncRelayCommand(RequestLiveFingerprintFromDashboardAsync, () => CanRequestFingerprint);
 
         _authEngine.StateChanged += (_, state) => Dispatch(() => AuthStateText = FormatAuthState(state));
         _bluetoothScanner.CapabilityChanged += (_, cap) => Dispatch(() => ApplyBluetoothCapability(cap));
-        _internetManager.SnapshotChanged += (_, snap) => Dispatch(() => ApplyInternetSnapshot(snap));
+        _internetManager.SnapshotChanged += (_, snap) => Dispatch(() => { ApplyInternetSnapshot(snap); _ = RefreshAsync(); });
+        _internetManager.PairedDeviceStatusChanged += (_, _) => Dispatch(() => _ = RefreshAsync());
+        _internetManager.RemoteAuthWorkflowChanged += (_, wf) => Dispatch(() =>
+        {
+            AuthStateText = wf.StatusTitle;
+            if (wf.LastOutcome is { } o)
+            {
+                LastVerificationResultText = $"{o.Status}: {o.Message}";
+            }
+            _ = RefreshAsync();
+        });
     }
 
     public string ComputerName { get => _computerName; private set => SetProperty(ref _computerName, value); }
@@ -152,7 +163,7 @@ public sealed class DashboardViewModel : ViewModelBase
     public RelayCommand TestAuthEngineCommand { get; }
     public RelayCommand ViewActivityCommand { get; }
     public RelayCommand OpenSettingsCommand { get; }
-    public RelayCommand RequestFingerprintCommand { get; }
+    public AsyncRelayCommand RequestFingerprintCommand { get; }
 
     public async Task RefreshAsync()
     {
@@ -231,15 +242,40 @@ public sealed class DashboardViewModel : ViewModelBase
             LastVerificationResultText = "Not Yet Verified";
         }
 
-        // Real smartphone auth remains unavailable until a paired smartphone is actually online AND Android Phase 05 client is integrated.
-        bool phoneOnline = primary is { IsEnabled: true } &&
-                           snap.IsWebSocketAuthenticated &&
-                           snap.OnlinePairedSmartphoneIds.Contains(primary.DeviceId, StringComparer.Ordinal);
+        _primaryPairedDeviceId = primary?.DeviceId;
 
-        CanRequestFingerprint = phoneOnline && _transport.IsProtocolSupportedByPeer;
-        RequestButtonHint = phoneOnline
-            ? "Smartphone online; waiting on Android Phase 05 challenge-signing client integration."
-            : "Requires an online paired smartphone with Android Internet & Keystore support (Phase 05 pending).";
+        bool canRequest = AuthenticationViewModel.EvaluateCanRequestLiveAuthentication(
+            snap,
+            storeIntegrityOk,
+            primary,
+            _internetManager.HasActiveRemoteAuthentication,
+            isRequestInFlight: false,
+            out string readinessHint);
+
+        CanRequestFingerprint = canRequest;
+        RequestButtonHint = canRequest
+            ? $"Ready to request cryptographic fingerprint authorization from {primary!.Name}. (Windows unlock integration is not implemented.)"
+            : readinessHint;
+    }
+
+    private async Task RequestLiveFingerprintFromDashboardAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_primaryPairedDeviceId))
+        {
+            return;
+        }
+
+        _navigate("Authentication");
+        try
+        {
+            await _internetManager.RequestRemoteFingerprintAuthenticationAsync(
+                _primaryPairedDeviceId,
+                AuthenticationPurpose.WorkstationUnlock);
+        }
+        catch (Exception ex)
+        {
+            LastVerificationResultText = $"Request Blocked: {ex.Message}";
+        }
     }
 
     public void UpdateProximity(ProximitySnapshot snapshot)

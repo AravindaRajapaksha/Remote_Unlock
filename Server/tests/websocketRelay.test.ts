@@ -268,4 +268,108 @@ describe('WebSocket Authentication, Cross-Device Isolation, Relay & Concurrent R
     android.disconnectWebSocket();
     stranger.disconnectWebSocket();
   });
+
+  it('supports Windows-initiated AUTH_CHALLENGE relay, blocks duplicates/offline/disabled, and forwards cancellation', async () => {
+    const { win, android } = await setupPairedClients();
+
+    const makeChallenge = (challengeId: string, targetAndroidId = android.deviceId): AuthChallengeWire => {
+      const issued = new Date();
+      const expires = new Date(issued.getTime() + 60_000);
+      return {
+        protocolVersion: 1,
+        challengeId,
+        nonceBase64: Buffer.alloc(32, 0x5a).toString('base64'),
+        laptopDeviceId: win.deviceId,
+        smartphoneDeviceId: targetAndroidId,
+        purpose: 'WORKSTATION_UNLOCK',
+        issuedAtUtc: issued.toISOString(),
+        expiresAtUtc: expires.toISOString(),
+      };
+    };
+
+    // 1. Windows initiates challenge directly without prior Android AUTH_SESSION_REQUEST
+    const sessionId1 = 'auth_win_init_0001';
+    const ch1 = makeChallenge('chk_win_init_0001');
+    win.sendWs('AUTH_CHALLENGE', { authSessionId: sessionId1, challenge: ch1 });
+
+    const delivered = await android.waitForMessage((m) => m.type === 'AUTH_CHALLENGE', 3000);
+    expect((delivered.payload as { authSessionId: string }).authSessionId).toBe(sessionId1);
+
+    // 2. Duplicate concurrent Windows-initiated request while session 1 is active MUST be blocked
+    const sessionIdDup = 'auth_win_init_dup2';
+    win.sendWs('AUTH_CHALLENGE', {
+      authSessionId: sessionIdDup,
+      challenge: makeChallenge('chk_win_init_dup2'),
+    });
+    const dupErr = await win.waitForMessage((m) => m.type === 'ERROR', 3000);
+    expect((dupErr.payload as { code: string }).code).toBe('CONFLICTING_AUTH_SESSION');
+
+    // 3. Android signs canonical challenge and returns AUTH_RESPONSE -> Windows verifies
+    const sig1 = signEcdsaP256Der(android.privateKey, encodeCanonicalAuthChallenge(ch1));
+    const resp1: AuthResponseWire = {
+      protocolVersion: 1,
+      challengeId: ch1.challengeId,
+      smartphoneDeviceId: android.deviceId,
+      signatureAlgorithm: PROTOCOL_CONSTANTS.SUPPORTED_SIGNATURE_ALGORITHM,
+      signatureBase64: sig1,
+      respondedAtUtc: new Date().toISOString(),
+    };
+    android.sendWs('AUTH_RESPONSE', { authSessionId: sessionId1, response: resp1 });
+
+    const receivedAtWin = await win.waitForMessage((m) => m.type === 'AUTH_RESPONSE', 3000);
+    expect(
+      verifyEcdsaP256DerSignature(
+        android.publicKeySpkiBase64,
+        encodeCanonicalAuthChallenge(ch1),
+        (receivedAtWin.payload as { response: AuthResponseWire }).response.signatureBase64,
+      ),
+    ).toBe(true);
+
+    win.sendWs('AUTH_VERIFICATION_RESULT', {
+      authSessionId: sessionId1,
+      verified: true,
+      status: 'VERIFIED',
+      message: 'Fingerprint authorization verified. Windows unlock integration is not implemented.',
+    });
+    const verAtAnd = await android.waitForMessage((m) => m.type === 'AUTH_VERIFICATION_RESULT', 3000);
+    expect((verAtAnd.payload as { verified: boolean }).verified).toBe(true);
+
+    // 4. Windows-initiated cancellation forwards AUTH_CANCEL to Android
+    const sessionIdCancel = 'auth_win_cancel_02';
+    win.sendWs('AUTH_CHALLENGE', {
+      authSessionId: sessionIdCancel,
+      challenge: makeChallenge('chk_win_cancel_02'),
+    });
+    await android.waitForMessage(
+      (m) => m.type === 'AUTH_CHALLENGE' && (m.payload as { authSessionId: string }).authSessionId === sessionIdCancel,
+      3000,
+    );
+    win.sendWs('AUTH_CANCEL', { authSessionId: sessionIdCancel, reason: 'Cancelled by Windows user' });
+    const cancelAtAnd = await android.waitForMessage((m) => m.type === 'AUTH_CANCEL', 3000);
+    expect((cancelAtAnd.payload as { authSessionId: string }).authSessionId).toBe(sessionIdCancel);
+
+    // 5. Offline Android returns ANDROID_DEVICE_OFFLINE cleanly and does not leak an active session
+    android.disconnectWebSocket();
+    await win.waitForMessage(
+      (m) => m.type === 'DEVICE_STATUS' && (m.payload as { online: boolean }).online === false,
+      3000,
+    );
+    win.sendWs('AUTH_CHALLENGE', {
+      authSessionId: 'auth_win_offline_03',
+      challenge: makeChallenge('chk_win_offline_03'),
+    });
+    const offErr = await win.waitForMessage((m) => m.type === 'ERROR', 3000);
+    expect((offErr.payload as { code: string }).code).toBe('ANDROID_DEVICE_OFFLINE');
+
+    // 6. Disabled Android returns TARGET_DEVICE_UNAVAILABLE
+    await win.apiRequest('PATCH', `/api/v1/devices/${android.deviceId}`, { isEnabled: false });
+    win.sendWs('AUTH_CHALLENGE', {
+      authSessionId: 'auth_win_disabled_04',
+      challenge: makeChallenge('chk_win_disabled_04'),
+    });
+    const disErr = await win.waitForMessage((m) => m.type === 'ERROR', 3000);
+    expect((disErr.payload as { code: string }).code).toBe('TARGET_DEVICE_UNAVAILABLE');
+
+    win.disconnectWebSocket();
+  });
 });

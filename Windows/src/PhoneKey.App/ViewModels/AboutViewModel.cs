@@ -29,5 +29,5 @@ public sealed class AboutViewModel : ViewModelBase
         "Windows device identity private keys are protected by Windows CNG / DPAPI and never leave the device; trusted smartphone public keys are protected by DPAPI-keyed HMAC-SHA256 integrity checks. " +
         "Raw fingerprint data, Android private keys, and Windows passwords are never stored or transmitted.";
     public string CurrentPhaseNotice =>
-        "Phase 04 Windows Internet Integration Complete (REST PoP + Authenticated WebSocket + QR Pairing) • Android Phase 05 Internet/Keystore Integration Pending • Windows Credential Provider Unlock Not Yet Implemented.";
+        "Phase 06 Live Remote Fingerprint Authentication Active (Windows ↔ Relay ↔ Android Keystore ECDSA P-256) • Windows Credential Provider Unlock Not Yet Implemented.";
 }

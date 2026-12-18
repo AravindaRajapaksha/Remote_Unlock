@@ -285,3 +285,23 @@ public sealed class BackendApiException : Exception
         ServerMessage = serverMessage;
     }
 }
+
+/// <summary>
+/// Live immutable snapshot of an active or recently completed remote cryptographic fingerprint
+/// authentication workflow over the authenticated PhoneKey relay.
+/// </summary>
+public sealed record RemoteAuthWorkflowSnapshot
+{
+    public AuthenticationState State { get; init; } = AuthenticationState.Idle;
+    public string? AuthSessionId { get; init; }
+    public string? ChallengeId { get; init; }
+    public string? TargetDeviceId { get; init; }
+    public string? TargetDeviceName { get; init; }
+    public AuthenticationPurpose? Purpose { get; init; }
+    public DateTimeOffset? IssuedAtUtc { get; init; }
+    public DateTimeOffset? ExpiresAtUtc { get; init; }
+    public string StatusTitle { get; init; } = "Ready";
+    public string StatusDetail { get; init; } = "Ready to request remote fingerprint authorization.";
+    public VerificationOutcome? LastOutcome { get; init; }
+    public bool IsInProgress { get; init; }
+}

@@ -1390,20 +1390,30 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             return;
         }
         PairedComputer trusted = trustedComputerStore.getById(challenge.getLaptopDeviceId());
-        if (trusted == null || !trusted.isLocallyPinned()) {
-            wsClient.sendAuthCancel(challenge.getAuthSessionId(), "Issuing computer is not locally pinned/trusted", challenge.getCorrelationId());
+        if (trusted == null || !trusted.isLocallyPinned() || !trusted.isEnabled() || trusted.isRevoked()) {
+            wsClient.sendAuthCancel(challenge.getAuthSessionId(), "Issuing computer is not locally pinned, enabled, and trusted", challenge.getCorrelationId());
             recordActivity(ActivityLogItem.Category.SECURITY, ActivityLogItem.Outcome.FAILURE,
                     "Untrusted Challenge Rejected",
-                    "Rejected AUTH_CHALLENGE from unpinned Windows device '" + challenge.getLaptopDeviceId() + "'.",
+                    "Rejected AUTH_CHALLENGE from untrusted/disabled Windows device '" + challenge.getLaptopDeviceId() + "'.",
                     null);
             return;
         }
-        if (challenge.isExpired(System.currentTimeMillis())) {
+        long nowMs = System.currentTimeMillis();
+        if (challenge.isExpired(nowMs)) {
             postAuthState(RemoteAuthState.CHALLENGE_EXPIRED, trusted, null,
                     "Challenge Expired", "Received challenge had already expired.", false);
             return;
         }
+        AuthChallenge existing = activeChallenge;
+        if (existing != null && !existing.isExpired(nowMs)
+                && !existing.getChallengeId().equals(challenge.getChallengeId())) {
+            wsClient.sendAuthCancel(challenge.getAuthSessionId(),
+                    "Another authentication challenge is already active on this smartphone.",
+                    challenge.getCorrelationId());
+            return;
+        }
 
+        trustedComputerStore.setSelectedComputerId(trusted.getDeviceId());
         activeChallenge = challenge;
         startChallengeCountdownTimer(challenge, trusted);
 

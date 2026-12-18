@@ -296,16 +296,25 @@ export class PhoneKeyWebSocketHub {
           break;
       }
     } catch (err) {
+      const maybeAuthSessionId =
+        typeof msg.payload === 'object' &&
+        msg.payload !== null &&
+        'authSessionId' in msg.payload &&
+        typeof (msg.payload as { authSessionId?: unknown }).authSessionId === 'string'
+          ? (msg.payload as { authSessionId: string }).authSessionId
+          : undefined;
       if (err instanceof AppError) {
         this.sendEnvelope(client.socket, 'ERROR', msg.correlationId, {
           code: err.code,
           message: err.message,
+          ...(maybeAuthSessionId ? { authSessionId: maybeAuthSessionId } : {}),
         });
       } else {
         this.logger.error({ err, type: msg.type }, 'Unexpected WebSocket handler error');
         this.sendEnvelope(client.socket, 'ERROR', msg.correlationId, {
           code: 'INTERNAL_ERROR',
           message: 'An internal error occurred while processing the message.',
+          ...(maybeAuthSessionId ? { authSessionId: maybeAuthSessionId } : {}),
         });
       }
     }
@@ -417,9 +426,18 @@ export class PhoneKeyWebSocketHub {
     );
 
     if (!this.isDeviceOnline(forwarded.androidDeviceId)) {
+      try {
+        await this.authRelayService.cancelAuthSession(
+          ctx,
+          msg.payload.authSessionId,
+          'Paired Android smartphone is currently offline.',
+        );
+      } catch {
+        // Best-effort cleanup if already cancelled/expired
+      }
       this.sendToDevice(ctx.device.deviceId, 'ERROR', msg.correlationId, {
         code: 'ANDROID_DEVICE_OFFLINE',
-        message: 'Paired Android smartphone disconnected before challenge could be delivered.',
+        message: 'Paired Android smartphone is offline and could not receive the challenge.',
         authSessionId: msg.payload.authSessionId,
       });
       return;

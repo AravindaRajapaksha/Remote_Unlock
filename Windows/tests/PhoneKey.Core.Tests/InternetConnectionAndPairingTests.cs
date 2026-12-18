@@ -419,6 +419,253 @@ public sealed class InternetConnectionAndPairingTests : IDisposable
         public void Advance(TimeSpan delta) => UtcNow = UtcNow.Add(delta);
     }
 
+    [Fact]
+    public async Task WindowsInitiatedRemoteAuth_ValidSignature_VerifiesAndBlocksReplayAndDuplicates()
+    {
+        var api = new FakeBackendApiClient(_clock);
+        var ws = new FakeWebSocketClient();
+        using var owner = new ConnectionOwnershipCoordinator(_paths);
+        await using var manager = CreateManager(api, ws, owner);
+        await manager.ConnectAsync();
+
+        using var phoneKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string phoneSpkiB64 = Convert.ToBase64String(phoneKey.ExportSubjectPublicKeyInfo());
+        var pinned = await _registrationService.RegisterWithApprovedPublicKeyAsync("and_s21fe_live", "Galaxy S21 FE", phoneSpkiB64);
+
+        // Bring paired smartphone online via WS DEVICE_STATUS
+        ws.RaiseStatus(new DeviceOnlineStatusEvent
+        {
+            DeviceId = pinned.DeviceId,
+            DeviceType = "ANDROID",
+            DisplayName = pinned.Name,
+            IsOnline = true,
+            IsRevoked = false
+        });
+
+        var workflowStates = new List<AuthenticationState>();
+        manager.RemoteAuthWorkflowChanged += (_, wf) => workflowStates.Add(wf.State);
+        var completedTcs = new TaskCompletionSource<VerificationOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.RemoteAuthenticationCompleted += (_, o) => completedTcs.TrySetResult(o);
+
+        // 1. Windows initiates live remote fingerprint challenge
+        var wf = await manager.RequestRemoteFingerprintAuthenticationAsync(pinned.DeviceId, AuthenticationPurpose.WorkstationUnlock);
+        Assert.Equal(AuthenticationState.WaitingForPhoneApproval, wf.State);
+        Assert.True(manager.HasActiveRemoteAuthentication);
+        Assert.NotNull(ws.LastSentChallenge);
+        Assert.NotNull(ws.LastSentAuthSessionId);
+
+        // 2. Duplicate authentication request while one is in progress MUST be rejected
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            manager.RequestRemoteFingerprintAuthenticationAsync(pinned.DeviceId, AuthenticationPurpose.WorkstationUnlock));
+
+        // 3. Smartphone signs canonical challenge bytes using ECDSA P-256 SHA-256 DER
+        var ch = ws.LastSentChallenge!;
+        string sessionId = ws.LastSentAuthSessionId!;
+        byte[] canonical = ChallengePayloadCodec.EncodeCanonicalSignableBytes(ch);
+        byte[] derSig = phoneKey.SignData(canonical, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+
+        var response = new AuthenticationResponse
+        {
+            ProtocolVersion = 1,
+            ChallengeId = ch.ChallengeId,
+            SmartphoneDeviceId = pinned.DeviceId,
+            SignatureAlgorithm = PhoneKeyProtocolConstants.SupportedSignatureAlgorithm,
+            SignatureBase64 = Convert.ToBase64String(derSig),
+            RespondedAtUtc = _clock.UtcNow
+        };
+
+        ws.RaiseAuthResponse(new RemoteAuthResponseEvent
+        {
+            CorrelationId = ws.LastSentCorrelationId ?? "corr_1",
+            AuthSessionId = sessionId,
+            Response = response
+        });
+
+        var outcome = await completedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(VerificationStatus.Verified, outcome.Status);
+        Assert.True(outcome.IsAuthorized);
+        Assert.False(manager.HasActiveRemoteAuthentication);
+        Assert.Equal(AuthenticationState.AuthorizationVerified, manager.CurrentRemoteAuthWorkflow.State);
+        Assert.Contains(AuthenticationState.AuthenticationRequested, workflowStates);
+        Assert.Contains(AuthenticationState.WaitingForPhoneApproval, workflowStates);
+        Assert.Contains(AuthenticationState.VerifyingSignature, workflowStates);
+        Assert.Contains(AuthenticationState.AuthorizationVerified, workflowStates);
+        Assert.True(ws.LastVerificationSent?.Verified);
+
+        // 4. Replayed identical response MUST be rejected and NEVER emit a second verified result
+        int priorCount = ws.VerificationResultsCount;
+        ws.RaiseAuthResponse(new RemoteAuthResponseEvent
+        {
+            CorrelationId = "corr_replay",
+            AuthSessionId = sessionId,
+            Response = response
+        });
+        await Task.Delay(100);
+        Assert.Equal(priorCount, ws.VerificationResultsCount);
+    }
+
+    [Fact]
+    public async Task WindowsInitiatedRemoteAuth_RejectsInvalidSignature_WrongKey_AndModifiedChallenge()
+    {
+        var api = new FakeBackendApiClient(_clock);
+        var ws = new FakeWebSocketClient();
+        using var owner = new ConnectionOwnershipCoordinator(_paths);
+        await using var manager = CreateManager(api, ws, owner);
+        await manager.ConnectAsync();
+
+        using var pinnedKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var attackerKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var pinned = await _registrationService.RegisterWithApprovedPublicKeyAsync(
+            "and_s21fe_neg", "Galaxy S21 FE", Convert.ToBase64String(pinnedKey.ExportSubjectPublicKeyInfo()));
+        ws.RaiseStatus(new DeviceOnlineStatusEvent { DeviceId = pinned.DeviceId, IsOnline = true });
+
+        // Scenario A: Invalid (tampered) signature
+        var tcsA = new TaskCompletionSource<VerificationOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void HandlerA(object? _, VerificationOutcome o) => tcsA.TrySetResult(o);
+        manager.RemoteAuthenticationCompleted += HandlerA;
+        await manager.RequestRemoteFingerprintAuthenticationAsync(pinned.DeviceId);
+        var chA = ws.LastSentChallenge!;
+        byte[] sigA = pinnedKey.SignData(ChallengePayloadCodec.EncodeCanonicalSignableBytes(chA), HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        sigA[^1] ^= 0xFF;
+        ws.RaiseAuthResponse(new RemoteAuthResponseEvent
+        {
+            CorrelationId = "c_bad",
+            AuthSessionId = ws.LastSentAuthSessionId!,
+            Response = new AuthenticationResponse
+            {
+                ProtocolVersion = 1,
+                ChallengeId = chA.ChallengeId,
+                SmartphoneDeviceId = pinned.DeviceId,
+                SignatureAlgorithm = PhoneKeyProtocolConstants.SupportedSignatureAlgorithm,
+                SignatureBase64 = Convert.ToBase64String(sigA),
+                RespondedAtUtc = _clock.UtcNow
+            }
+        });
+        var outA = await tcsA.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        manager.RemoteAuthenticationCompleted -= HandlerA;
+        Assert.Equal(VerificationStatus.InvalidSignature, outA.Status);
+        Assert.False(outA.IsAuthorized);
+        Assert.Equal(AuthenticationState.AuthorizationRejected, manager.CurrentRemoteAuthWorkflow.State);
+
+        // Scenario B: Incorrect public key (signed by attacker key)
+        var tcsB = new TaskCompletionSource<VerificationOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void HandlerB(object? _, VerificationOutcome o) => tcsB.TrySetResult(o);
+        manager.RemoteAuthenticationCompleted += HandlerB;
+        await manager.RequestRemoteFingerprintAuthenticationAsync(pinned.DeviceId);
+        var chB = ws.LastSentChallenge!;
+        byte[] sigB = attackerKey.SignData(ChallengePayloadCodec.EncodeCanonicalSignableBytes(chB), HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        ws.RaiseAuthResponse(new RemoteAuthResponseEvent
+        {
+            CorrelationId = "c_wrongkey",
+            AuthSessionId = ws.LastSentAuthSessionId!,
+            Response = new AuthenticationResponse
+            {
+                ProtocolVersion = 1,
+                ChallengeId = chB.ChallengeId,
+                SmartphoneDeviceId = pinned.DeviceId,
+                SignatureAlgorithm = PhoneKeyProtocolConstants.SupportedSignatureAlgorithm,
+                SignatureBase64 = Convert.ToBase64String(sigB),
+                RespondedAtUtc = _clock.UtcNow
+            }
+        });
+        var outB = await tcsB.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        manager.RemoteAuthenticationCompleted -= HandlerB;
+        Assert.Equal(VerificationStatus.InvalidSignature, outB.Status);
+        Assert.False(outB.IsAuthorized);
+
+        // Scenario C: Modified challenge bytes signed by genuine key
+        var tcsC = new TaskCompletionSource<VerificationOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void HandlerC(object? _, VerificationOutcome o) => tcsC.TrySetResult(o);
+        manager.RemoteAuthenticationCompleted += HandlerC;
+        await manager.RequestRemoteFingerprintAuthenticationAsync(pinned.DeviceId);
+        var chC = ws.LastSentChallenge!;
+        var tamperedChallenge = chC with { Purpose = AuthenticationPurpose.SessionVerification };
+        byte[] sigC = pinnedKey.SignData(ChallengePayloadCodec.EncodeCanonicalSignableBytes(tamperedChallenge), HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        ws.RaiseAuthResponse(new RemoteAuthResponseEvent
+        {
+            CorrelationId = "c_mod",
+            AuthSessionId = ws.LastSentAuthSessionId!,
+            Response = new AuthenticationResponse
+            {
+                ProtocolVersion = 1,
+                ChallengeId = chC.ChallengeId,
+                SmartphoneDeviceId = pinned.DeviceId,
+                SignatureAlgorithm = PhoneKeyProtocolConstants.SupportedSignatureAlgorithm,
+                SignatureBase64 = Convert.ToBase64String(sigC),
+                RespondedAtUtc = _clock.UtcNow
+            }
+        });
+        var outC = await tcsC.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        manager.RemoteAuthenticationCompleted -= HandlerC;
+        Assert.Equal(VerificationStatus.InvalidSignature, outC.Status);
+        Assert.False(outC.IsAuthorized);
+    }
+
+    [Fact]
+    public async Task WindowsInitiatedRemoteAuth_EnforcesOffline_Disabled_Untrusted_Expiry_Cancel_AndConnectionLoss()
+    {
+        var api = new FakeBackendApiClient(_clock);
+        var ws = new FakeWebSocketClient();
+        using var owner = new ConnectionOwnershipCoordinator(_paths);
+        await using var manager = CreateManager(api, ws, owner);
+        await manager.ConnectAsync();
+
+        // Untrusted smartphone MUST be blocked
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            manager.RequestRemoteFingerprintAuthenticationAsync("and_unknown_unpinned"));
+
+        using var phoneKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var pinned = await _registrationService.RegisterWithApprovedPublicKeyAsync(
+            "and_s21fe_edge", "Galaxy S21 FE", Convert.ToBase64String(phoneKey.ExportSubjectPublicKeyInfo()));
+
+        // Offline smartphone MUST be blocked
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            manager.RequestRemoteFingerprintAuthenticationAsync(pinned.DeviceId));
+
+        // Disabled smartphone MUST be blocked even if online
+        await _registrationService.SetDeviceEnabledAsync(pinned.DeviceId, false);
+        ws.RaiseStatus(new DeviceOnlineStatusEvent { DeviceId = pinned.DeviceId, IsOnline = true });
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            manager.RequestRemoteFingerprintAuthenticationAsync(pinned.DeviceId));
+
+        // Re-enable -> Windows-initiated Cancel sends AUTH_CANCEL and transitions to Cancelled
+        await _registrationService.SetDeviceEnabledAsync(pinned.DeviceId, true);
+        await manager.RequestRemoteFingerprintAuthenticationAsync(pinned.DeviceId);
+        bool cancelled = await manager.CancelActiveRemoteAuthenticationAsync("User pressed cancel");
+        Assert.True(cancelled);
+        Assert.Equal(1, ws.CancelSentCount);
+        Assert.Equal(AuthenticationState.AuthenticationCancelled, manager.CurrentRemoteAuthWorkflow.State);
+        Assert.False(manager.HasActiveRemoteAuthentication);
+
+        // Smartphone-side Fingerprint Cancellation (AUTH_CANCEL from Android) -> transitions to Cancelled
+        await manager.RequestRemoteFingerprintAuthenticationAsync(pinned.DeviceId);
+        ws.RaiseLifecycle(new RemoteAuthLifecycleEvent
+        {
+            CorrelationId = "c_and_cancel",
+            AuthSessionId = ws.LastSentAuthSessionId!,
+            EventType = WsMessageTypes.AuthCancel,
+            CancelledByDeviceId = pinned.DeviceId,
+            Message = "Fingerprint prompt cancelled by user."
+        });
+        await Task.Delay(50);
+        Assert.Equal(AuthenticationState.AuthenticationCancelled, manager.CurrentRemoteAuthWorkflow.State);
+        Assert.False(manager.HasActiveRemoteAuthentication);
+
+        // Expired challenge -> transitions cleanly to Challenge Expired
+        await manager.RequestRemoteFingerprintAuthenticationAsync(pinned.DeviceId);
+        _clock.Advance(TimeSpan.FromSeconds(120));
+        bool expired = await manager.CheckAndExpireActiveRemoteAuthenticationAsync();
+        Assert.True(expired);
+        Assert.Equal(AuthenticationState.AuthenticationExpired, manager.CurrentRemoteAuthWorkflow.State);
+        Assert.False(manager.HasActiveRemoteAuthentication);
+
+        // Connection loss during active request -> transitions immediately to Connection Lost
+        await manager.RequestRemoteFingerprintAuthenticationAsync(pinned.DeviceId);
+        ws.RaiseDisconnect("Simulated network drop");
+        Assert.Equal(AuthenticationState.ConnectionLost, manager.CurrentRemoteAuthWorkflow.State);
+        Assert.False(manager.HasActiveRemoteAuthentication);
+    }
+
     private sealed class StubSystemInfoProvider : ISystemInfoProvider
     {
         public LaptopSystemInfo GetSystemInfo() => new()
@@ -645,8 +892,12 @@ public sealed class InternetConnectionAndPairingTests : IDisposable
         public bool IsAuthenticated { get; private set; }
         public DateTimeOffset? LastActivityUtc { get; private set; }
         public AuthenticationChallenge? LastSentChallenge { get; set; }
+        public string? LastSentAuthSessionId { get; private set; }
+        public string? LastSentCorrelationId { get; private set; }
         public (bool Verified, string Status, string Message)? LastVerificationSent { get; private set; }
         public int VerificationResultsCount { get; private set; }
+        public int CancelSentCount { get; private set; }
+        public string? LastCancelReason { get; private set; }
 
         public Task<WebSocketAuthAckEvent> ConnectAndAuthenticateAsync(Uri webSocketUri, string sessionToken, TimeSpan connectTimeout, CancellationToken ct = default)
         {
@@ -672,6 +923,8 @@ public sealed class InternetConnectionAndPairingTests : IDisposable
 
         public Task SendAuthChallengeAsync(string authSessionId, AuthenticationChallenge challenge, string correlationId, CancellationToken ct = default)
         {
+            LastSentAuthSessionId = authSessionId;
+            LastSentCorrelationId = correlationId;
             LastSentChallenge = challenge;
             return Task.CompletedTask;
         }
@@ -683,7 +936,12 @@ public sealed class InternetConnectionAndPairingTests : IDisposable
             return Task.CompletedTask;
         }
 
-        public Task SendAuthCancelAsync(string authSessionId, string? reason, string correlationId, CancellationToken ct = default) => Task.CompletedTask;
+        public Task SendAuthCancelAsync(string authSessionId, string? reason, string correlationId, CancellationToken ct = default)
+        {
+            CancelSentCount++;
+            LastCancelReason = reason;
+            return Task.CompletedTask;
+        }
 
         public Task DisconnectAsync(string reason = "Client disconnecting", CancellationToken ct = default)
         {

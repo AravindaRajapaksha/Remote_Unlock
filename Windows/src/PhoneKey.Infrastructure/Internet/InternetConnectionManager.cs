@@ -4,6 +4,7 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using Microsoft.Extensions.Logging;
 using PhoneKey.Core.Authentication;
+using PhoneKey.Core.Cryptography;
 using PhoneKey.Core.Interfaces;
 using PhoneKey.Core.Models;
 using PhoneKey.Core.Protocol;
@@ -34,12 +35,16 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
     private readonly ILogger<InternetConnectionManager>? _logger;
 
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private readonly SemaphoreSlim _remoteAuthGate = new(1, 1);
     private readonly object _snapshotLock = new();
+    private readonly object _workflowLock = new();
     private readonly ConcurrentDictionary<string, ActiveRemoteAuthSession> _activeRemoteAuthSessions = new(StringComparer.Ordinal);
 
     private InternetConnectionSnapshot _snapshot = new();
+    private RemoteAuthWorkflowSnapshot _remoteAuthWorkflow = new();
     private CancellationTokenSource? _reconnectCts;
     private CancellationTokenSource? _sessionRenewalCts;
+    private CancellationTokenSource? _challengeExpiryCts;
     private volatile bool _userRequestedDisconnect;
     private volatile bool _disposed;
 
@@ -47,7 +52,10 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         string AuthSessionId,
         string ChallengeId,
         string AndroidDeviceId,
+        string AndroidDisplayName,
+        AuthenticationPurpose Purpose,
         string CorrelationId,
+        DateTimeOffset IssuedAtUtc,
         DateTimeOffset ExpiresAtUtc);
 
     public InternetConnectionManager(
@@ -92,11 +100,20 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
     public event EventHandler<DeviceOnlineStatusEvent>? PairedDeviceStatusChanged;
     public event EventHandler<PairingNotificationEvent>? PairingNotificationReceived;
     public event EventHandler<VerificationOutcome>? RemoteAuthenticationCompleted;
+    public event EventHandler<RemoteAuthWorkflowSnapshot>? RemoteAuthWorkflowChanged;
 
     public InternetConnectionSnapshot CurrentSnapshot
     {
         get { lock (_snapshotLock) return _snapshot; }
     }
+
+    public RemoteAuthWorkflowSnapshot CurrentRemoteAuthWorkflow
+    {
+        get { lock (_workflowLock) return _remoteAuthWorkflow; }
+    }
+
+    public bool HasActiveRemoteAuthentication =>
+        _activeRemoteAuthSessions.Values.Any(s => s.ExpiresAtUtc > _clock.UtcNow);
 
     public async Task<ServerHealthStatus?> TestServerConnectionAsync(CancellationToken cancellationToken = default)
     {
@@ -311,9 +328,37 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         try
         {
             bool wasConnected = _wsClient.IsConnected || _wsClient.IsAuthenticated;
+            bool hadActiveAuth = !_activeRemoteAuthSessions.IsEmpty;
+            CancelChallengeExpiryWatchdog();
+            if (hadActiveAuth && _wsClient.IsAuthenticated)
+            {
+                foreach (var pending in _activeRemoteAuthSessions.Values.ToList())
+                {
+                    try
+                    {
+                        await _wsClient.SendAuthCancelAsync(pending.AuthSessionId, "Windows client disconnected.", pending.CorrelationId, CancellationToken.None);
+                    }
+                    catch
+                    {
+                        // Best-effort cancel before disconnect
+                    }
+                }
+            }
+            _activeRemoteAuthSessions.Clear();
+            if (hadActiveAuth)
+            {
+                _authEngine.CancelActiveAuthentication();
+                UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+                {
+                    State = AuthenticationState.AuthenticationCancelled,
+                    StatusTitle = "Cancelled",
+                    StatusDetail = "Active authentication request cancelled because Windows disconnected.",
+                    IsInProgress = false
+                });
+            }
+
             await _wsClient.DisconnectAsync("Disconnected by user", cancellationToken);
             _ownershipCoordinator.ReleaseOwnership();
-            _activeRemoteAuthSessions.Clear();
 
             UpdateSnapshot(s => s with
             {
@@ -1067,12 +1112,49 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
             };
         });
 
+        if (evt.IsRevoked)
+        {
+            var revokedSession = _activeRemoteAuthSessions.Values
+                .FirstOrDefault(s => string.Equals(s.AndroidDeviceId, evt.DeviceId, StringComparison.Ordinal));
+            if (revokedSession is not null && _activeRemoteAuthSessions.TryRemove(revokedSession.AuthSessionId, out _))
+            {
+                CancelChallengeExpiryWatchdog();
+                _authEngine.CancelActiveAuthentication();
+                UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+                {
+                    State = AuthenticationState.AuthorizationRejected,
+                    AuthSessionId = revokedSession.AuthSessionId,
+                    ChallengeId = revokedSession.ChallengeId,
+                    TargetDeviceId = revokedSession.AndroidDeviceId,
+                    TargetDeviceName = revokedSession.AndroidDisplayName,
+                    Purpose = revokedSession.Purpose,
+                    StatusTitle = "Authentication Rejected",
+                    StatusDetail = $"Smartphone '{revokedSession.AndroidDisplayName}' was revoked.",
+                    IsInProgress = false
+                });
+            }
+        }
+
         PairedDeviceStatusChanged?.Invoke(this, evt);
     }
 
     private void OnWsPairingNotificationReceived(object? sender, PairingNotificationEvent evt)
     {
-        UpdateSnapshot(s => s with { LastCommunicationUtc = _clock.UtcNow });
+        UpdateSnapshot(s =>
+        {
+            var paired = new HashSet<string>(s.PairedSmartphoneIds, StringComparer.Ordinal);
+            if (string.Equals(evt.Event, "PAIRING_CONFIRMED", StringComparison.Ordinal) &&
+                !string.IsNullOrWhiteSpace(evt.AndroidDeviceId))
+            {
+                paired.Add(evt.AndroidDeviceId);
+            }
+
+            return s with
+            {
+                PairedSmartphoneIds = paired.ToList(),
+                LastCommunicationUtc = _clock.UtcNow
+            };
+        });
         PairingNotificationReceived?.Invoke(this, evt);
     }
 
@@ -1095,6 +1177,35 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
             return;
         }
 
+        if (evt.AuthSessionId is not null &&
+            _activeRemoteAuthSessions.TryRemove(evt.AuthSessionId, out var failedSession))
+        {
+            CancelChallengeExpiryWatchdog();
+            _authEngine.CancelActiveAuthentication();
+            var nextState = evt.Code is "ANDROID_DEVICE_OFFLINE" or "TARGET_DEVICE_UNAVAILABLE" or "DEVICES_NOT_PAIRED"
+                ? AuthenticationState.DeviceUnavailable
+                : AuthenticationState.Error;
+            string title = evt.Code switch
+            {
+                "ANDROID_DEVICE_OFFLINE" => "Smartphone Offline",
+                "TARGET_DEVICE_UNAVAILABLE" => "Smartphone Unavailable",
+                "CONFLICTING_AUTH_SESSION" => "Duplicate Request Blocked",
+                _ => "Authentication Rejected"
+            };
+            UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+            {
+                State = nextState,
+                AuthSessionId = failedSession.AuthSessionId,
+                ChallengeId = failedSession.ChallengeId,
+                TargetDeviceId = failedSession.AndroidDeviceId,
+                TargetDeviceName = failedSession.AndroidDisplayName,
+                Purpose = failedSession.Purpose,
+                StatusTitle = title,
+                StatusDetail = $"[{evt.Code}] {evt.Message}",
+                IsInProgress = false
+            });
+        }
+
         UpdateSnapshot(s => s with { LastError = $"[{evt.Code}] {evt.Message}" });
         _ = RecordActivitySafeAsync(
             ActivityCategory.Internet,
@@ -1108,6 +1219,26 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
     private void OnWsUnexpectedDisconnect(object? sender, string reason)
     {
         CancelSessionRenewalLoop();
+        CancelChallengeExpiryWatchdog();
+
+        if (!_activeRemoteAuthSessions.IsEmpty)
+        {
+            var dropped = _activeRemoteAuthSessions.Values.FirstOrDefault();
+            _activeRemoteAuthSessions.Clear();
+            _authEngine.CancelActiveAuthentication();
+            UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+            {
+                State = AuthenticationState.ConnectionLost,
+                AuthSessionId = dropped?.AuthSessionId,
+                ChallengeId = dropped?.ChallengeId,
+                TargetDeviceId = dropped?.AndroidDeviceId,
+                TargetDeviceName = dropped?.AndroidDisplayName,
+                Purpose = dropped?.Purpose,
+                StatusTitle = "Connection Lost",
+                StatusDetail = $"Relay connection lost while waiting for smartphone approval: {reason}",
+                IsInProgress = false
+            });
+        }
 
         if (_userRequestedDisconnect || _disposed || CurrentSnapshot.State == InternetConnectionState.DeviceRevoked)
         {
@@ -1249,6 +1380,366 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         });
     }
 
+    public async Task<RemoteAuthWorkflowSnapshot> RequestRemoteFingerprintAuthenticationAsync(
+        string targetDeviceId,
+        AuthenticationPurpose purpose = AuthenticationPurpose.WorkstationUnlock,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(targetDeviceId))
+        {
+            throw new ArgumentException("A paired smartphone device ID is required.", nameof(targetDeviceId));
+        }
+
+        if (purpose == AuthenticationPurpose.DevelopmentSimulation)
+        {
+            throw new InvalidOperationException(
+                "Development simulation purpose is prohibited on live remote fingerprint authentication.");
+        }
+
+        await _remoteAuthGate.WaitAsync(cancellationToken);
+        try
+        {
+            // Clean up any already-expired stale session before checking single-flight conflict
+            await ExpireStaleSessionsLockedAsync(cancellationToken);
+
+            if (HasActiveRemoteAuthentication)
+            {
+                throw new InvalidOperationException(
+                    "An authentication request is already in progress. Wait for it to finish or cancel it first.");
+            }
+
+            var snap = CurrentSnapshot;
+            if (!snap.IsWebSocketAuthenticated || !_wsClient.IsAuthenticated)
+            {
+                var failed = UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+                {
+                    State = AuthenticationState.ConnectionLost,
+                    TargetDeviceId = targetDeviceId,
+                    Purpose = purpose,
+                    StatusTitle = "Connection Lost",
+                    StatusDetail = "Connect and authenticate with the PhoneKey relay server before requesting fingerprint authorization.",
+                    IsInProgress = false
+                });
+                throw new InvalidOperationException(failed.StatusDetail);
+            }
+
+            var settings = await _settingsStore.LoadAsync(cancellationToken);
+            var endpoints = ValidateEndpointsOrThrow(settings);
+            var identity = await _identityStore.LoadExistingIdentityAsync(cancellationToken);
+            if (!IsRegisteredForServer(identity, endpoints.NormalizedBaseUrl) || identity is null)
+            {
+                throw new InvalidOperationException(
+                    "Windows device registration is invalid or revoked for the configured server.");
+            }
+
+            bool storeIntegrityOk = await _trustedDeviceStore.VerifyStoreIntegrityAsync(cancellationToken);
+            if (!storeIntegrityOk)
+            {
+                throw new InvalidOperationException(
+                    "Trusted device store failed HMAC integrity verification. Authentication blocked fail-closed.");
+            }
+
+            var targetDevice = await _trustedDeviceStore.GetByIdAsync(targetDeviceId, cancellationToken);
+            if (targetDevice is null || targetDevice.IsSimulated)
+            {
+                throw new InvalidOperationException(
+                    $"Smartphone '{targetDeviceId}' is not locally pinned and trusted in Windows PhoneKey.");
+            }
+
+            if (!targetDevice.IsEnabled)
+            {
+                throw new InvalidOperationException(
+                    $"Smartphone '{targetDevice.Name}' is currently disabled in Windows PhoneKey.");
+            }
+
+            // Re-validate locally pinned ECDSA P-256 public key before issuing a live challenge
+            if (!string.Equals(targetDevice.PublicKey.Algorithm, PhoneKeyProtocolConstants.SupportedPublicKeyAlgorithm, StringComparison.Ordinal) ||
+                !string.Equals(targetDevice.PublicKey.Format, PhoneKeyProtocolConstants.SupportedPublicKeyFormat, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"Smartphone '{targetDevice.Name}' does not have a supported {PhoneKeyProtocolConstants.SupportedPublicKeyAlgorithm} ({PhoneKeyProtocolConstants.SupportedPublicKeyFormat}) public key.");
+            }
+
+            try
+            {
+                byte[] spki = Convert.FromBase64String(targetDevice.PublicKey.SubjectPublicKeyInfoBase64);
+                var validatedKey = DevicePublicKeyValidator.ImportAndValidateSpkiBytes(
+                    spki,
+                    targetDevice.PublicKey.ImportedAtUtc,
+                    targetDevice.PublicKey.AttestationVerified);
+                if (!string.Equals(validatedKey.FingerprintSha256, targetDevice.PublicKey.FingerprintSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("Pinned smartphone public-key fingerprint mismatch detected.");
+                }
+            }
+            catch (Exception ex) when (ex is not InvalidOperationException)
+            {
+                throw new InvalidOperationException(
+                    $"Locally pinned public key for '{targetDevice.Name}' failed cryptographic validation: {ex.Message}", ex);
+            }
+
+            if (!snap.OnlinePairedSmartphoneIds.Contains(targetDevice.DeviceId, StringComparer.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"Paired smartphone '{targetDevice.Name}' is currently offline.");
+            }
+
+            int lifetimeSeconds = Math.Clamp(
+                settings.ChallengeTimeoutSeconds,
+                PhoneKeyProtocolConstants.MinChallengeLifetimeSeconds,
+                PhoneKeyProtocolConstants.MaxChallengeLifetimeSeconds);
+
+            var challenge = await _authEngine.IssueChallengeAsync(
+                identity.DeviceId,
+                targetDevice.DeviceId,
+                purpose,
+                TimeSpan.FromSeconds(lifetimeSeconds),
+                cancellationToken);
+
+            string authSessionId = $"auth_{Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant()}";
+            string correlationId = $"req_{Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant()}";
+
+            var session = new ActiveRemoteAuthSession(
+                authSessionId,
+                challenge.ChallengeId,
+                targetDevice.DeviceId,
+                targetDevice.Name,
+                purpose,
+                correlationId,
+                challenge.IssuedAtUtc,
+                challenge.ExpiresAtUtc);
+
+            _activeRemoteAuthSessions[authSessionId] = session;
+
+            UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+            {
+                State = AuthenticationState.AuthenticationRequested,
+                AuthSessionId = authSessionId,
+                ChallengeId = challenge.ChallengeId,
+                TargetDeviceId = targetDevice.DeviceId,
+                TargetDeviceName = targetDevice.Name,
+                Purpose = purpose,
+                IssuedAtUtc = challenge.IssuedAtUtc,
+                ExpiresAtUtc = challenge.ExpiresAtUtc,
+                StatusTitle = "Request Sent",
+                StatusDetail = $"Sending fresh single-use challenge {challenge.ChallengeId} to {targetDevice.Name}...",
+                IsInProgress = true
+            });
+
+            try
+            {
+                await _wsClient.SendAuthChallengeAsync(authSessionId, challenge, correlationId, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                _activeRemoteAuthSessions.TryRemove(authSessionId, out _);
+                _authEngine.CancelActiveAuthentication();
+                UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+                {
+                    State = AuthenticationState.ConnectionLost,
+                    AuthSessionId = authSessionId,
+                    ChallengeId = challenge.ChallengeId,
+                    TargetDeviceId = targetDevice.DeviceId,
+                    TargetDeviceName = targetDevice.Name,
+                    Purpose = purpose,
+                    StatusTitle = "Connection Lost",
+                    StatusDetail = $"Failed to transmit authentication challenge over relay: {ex.Message}",
+                    IsInProgress = false
+                });
+                throw;
+            }
+
+            ScheduleChallengeExpiryWatchdog(session);
+            UpdateSnapshot(s => s with { LastCommunicationUtc = _clock.UtcNow });
+
+            await RecordActivitySafeAsync(
+                ActivityCategory.Authentication,
+                ActivityOutcome.Info,
+                "Fingerprint Authentication Requested",
+                $"Sent live single-use challenge {challenge.ChallengeId} ({ChallengePayloadCodec.EncodePurposeToken(purpose)}) to '{targetDevice.Name}'. Waiting for smartphone fingerprint signature.",
+                targetDevice.Name,
+                CancellationToken.None);
+
+            return UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+            {
+                State = AuthenticationState.WaitingForPhoneApproval,
+                AuthSessionId = authSessionId,
+                ChallengeId = challenge.ChallengeId,
+                TargetDeviceId = targetDevice.DeviceId,
+                TargetDeviceName = targetDevice.Name,
+                Purpose = purpose,
+                IssuedAtUtc = challenge.IssuedAtUtc,
+                ExpiresAtUtc = challenge.ExpiresAtUtc,
+                StatusTitle = "Fingerprint Required — Waiting for Signed Response",
+                StatusDetail = $"Waiting for {targetDevice.Name} to authenticate with Android BiometricPrompt and return a signed ECDSA P-256 response...",
+                IsInProgress = true
+            });
+        }
+        finally
+        {
+            _remoteAuthGate.Release();
+        }
+    }
+
+    public async Task<bool> CancelActiveRemoteAuthenticationAsync(
+        string? reason = null,
+        CancellationToken cancellationToken = default)
+    {
+        await _remoteAuthGate.WaitAsync(cancellationToken);
+        try
+        {
+            CancelChallengeExpiryWatchdog();
+            var sessions = _activeRemoteAuthSessions.Values.ToList();
+            _activeRemoteAuthSessions.Clear();
+            bool engineCancelled = _authEngine.CancelActiveAuthentication();
+
+            if (sessions.Count == 0 && !engineCancelled)
+            {
+                return false;
+            }
+
+            string effectiveReason = string.IsNullOrWhiteSpace(reason)
+                ? "Cancelled by Windows user"
+                : reason.Trim();
+
+            foreach (var s in sessions)
+            {
+                if (_wsClient.IsAuthenticated)
+                {
+                    try
+                    {
+                        await _wsClient.SendAuthCancelAsync(s.AuthSessionId, effectiveReason, s.CorrelationId, cancellationToken);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.LogDebug(ex, "Best-effort AUTH_CANCEL send failed for session {SessionId}.", s.AuthSessionId);
+                    }
+                }
+            }
+
+            var primary = sessions.FirstOrDefault();
+            UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+            {
+                State = AuthenticationState.AuthenticationCancelled,
+                AuthSessionId = primary?.AuthSessionId,
+                ChallengeId = primary?.ChallengeId,
+                TargetDeviceId = primary?.AndroidDeviceId,
+                TargetDeviceName = primary?.AndroidDisplayName,
+                Purpose = primary?.Purpose,
+                StatusTitle = "Cancelled",
+                StatusDetail = effectiveReason,
+                IsInProgress = false
+            });
+
+            await RecordActivitySafeAsync(
+                ActivityCategory.Authentication,
+                ActivityOutcome.Warning,
+                "Authentication Cancelled",
+                $"Cancelled active authentication request ({primary?.ChallengeId ?? "local"}): {effectiveReason}",
+                primary?.AndroidDisplayName,
+                CancellationToken.None);
+
+            return true;
+        }
+        finally
+        {
+            _remoteAuthGate.Release();
+        }
+    }
+
+    public async Task<bool> CheckAndExpireActiveRemoteAuthenticationAsync(CancellationToken cancellationToken = default)
+    {
+        await _remoteAuthGate.WaitAsync(cancellationToken);
+        try
+        {
+            return await ExpireStaleSessionsLockedAsync(cancellationToken);
+        }
+        finally
+        {
+            _remoteAuthGate.Release();
+        }
+    }
+
+    private async Task<bool> ExpireStaleSessionsLockedAsync(CancellationToken ct)
+    {
+        var now = _clock.UtcNow;
+        var expired = _activeRemoteAuthSessions.Values.Where(s => s.ExpiresAtUtc <= now).ToList();
+        if (expired.Count == 0)
+        {
+            return false;
+        }
+
+        CancelChallengeExpiryWatchdog();
+        foreach (var s in expired)
+        {
+            _activeRemoteAuthSessions.TryRemove(s.AuthSessionId, out _);
+        }
+
+        var last = expired[^1];
+        UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+        {
+            State = AuthenticationState.AuthenticationExpired,
+            AuthSessionId = last.AuthSessionId,
+            ChallengeId = last.ChallengeId,
+            TargetDeviceId = last.AndroidDeviceId,
+            TargetDeviceName = last.AndroidDisplayName,
+            Purpose = last.Purpose,
+            IssuedAtUtc = last.IssuedAtUtc,
+            ExpiresAtUtc = last.ExpiresAtUtc,
+            StatusTitle = "Challenge Expired",
+            StatusDetail = $"Challenge {last.ChallengeId} expired before a valid signed response was received from {last.AndroidDisplayName}.",
+            IsInProgress = false
+        });
+
+        await RecordActivitySafeAsync(
+            ActivityCategory.Authentication,
+            ActivityOutcome.Warning,
+            "Authentication Challenge Expired",
+            $"Challenge {last.ChallengeId} expired before {last.AndroidDisplayName} returned a signed response.",
+            last.AndroidDisplayName,
+            ct);
+
+        return true;
+    }
+
+    private void ScheduleChallengeExpiryWatchdog(ActiveRemoteAuthSession session)
+    {
+        CancelChallengeExpiryWatchdog();
+        var cts = new CancellationTokenSource();
+        _challengeExpiryCts = cts;
+        var delay = session.ExpiresAtUtc - _clock.UtcNow + TimeSpan.FromMilliseconds(250);
+        if (delay < TimeSpan.FromMilliseconds(50))
+        {
+            delay = TimeSpan.FromMilliseconds(50);
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delay, cts.Token);
+                if (!cts.IsCancellationRequested && _activeRemoteAuthSessions.ContainsKey(session.AuthSessionId))
+                {
+                    await CheckAndExpireActiveRemoteAuthenticationAsync(CancellationToken.None);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Completed or cancelled before expiration
+            }
+        });
+    }
+
+    private void CancelChallengeExpiryWatchdog()
+    {
+        var prev = Interlocked.Exchange(ref _challengeExpiryCts, null);
+        if (prev is not null)
+        {
+            try { prev.Cancel(); } catch { /* ignore */ }
+            prev.Dispose();
+        }
+    }
+
     private async Task HandleIncomingAuthRequestAsync(RemoteAuthRequestEvent evt)
     {
         try
@@ -1287,6 +1778,15 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                     verified: false,
                     status: VerificationStatus.UnauthorizedPurpose.ToString(),
                     message: badPurpose,
+                    evt.CorrelationId);
+                return;
+            }
+
+            if (HasActiveRemoteAuthentication)
+            {
+                await _wsClient.SendAuthCancelAsync(
+                    evt.AuthSessionId,
+                    "Another authentication request is already active on Windows.",
                     evt.CorrelationId);
                 return;
             }
@@ -1330,15 +1830,36 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 purpose,
                 TimeSpan.FromSeconds(lifetimeSeconds));
 
-            _activeRemoteAuthSessions[evt.AuthSessionId] = new ActiveRemoteAuthSession(
+            var session = new ActiveRemoteAuthSession(
                 evt.AuthSessionId,
                 challenge.ChallengeId,
                 trustedDevice.DeviceId,
+                trustedDevice.Name,
+                purpose,
                 evt.CorrelationId,
+                challenge.IssuedAtUtc,
                 challenge.ExpiresAtUtc);
 
+            _activeRemoteAuthSessions[evt.AuthSessionId] = session;
+
             await _wsClient.SendAuthChallengeAsync(evt.AuthSessionId, challenge, evt.CorrelationId);
+            ScheduleChallengeExpiryWatchdog(session);
             UpdateSnapshot(s => s with { LastCommunicationUtc = _clock.UtcNow });
+
+            UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+            {
+                State = AuthenticationState.WaitingForPhoneApproval,
+                AuthSessionId = evt.AuthSessionId,
+                ChallengeId = challenge.ChallengeId,
+                TargetDeviceId = trustedDevice.DeviceId,
+                TargetDeviceName = trustedDevice.Name,
+                Purpose = purpose,
+                IssuedAtUtc = challenge.IssuedAtUtc,
+                ExpiresAtUtc = challenge.ExpiresAtUtc,
+                StatusTitle = "Waiting for Signed Response",
+                StatusDetail = $"Sent challenge {challenge.ChallengeId} to {trustedDevice.Name} in response to smartphone request. Waiting for fingerprint signature...",
+                IsInProgress = true
+            });
         }
         catch (Exception ex)
         {
@@ -1364,11 +1885,13 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                     ActivityCategory.Security,
                     ActivityOutcome.Failure,
                     "Unexpected Auth Response Rejected",
-                    $"Rejected AUTH_RESPONSE for unknown or already completed session '{evt.AuthSessionId}'.",
+                    $"Rejected AUTH_RESPONSE for unknown, expired, or already completed session '{evt.AuthSessionId}'.",
                     evt.Response.SmartphoneDeviceId,
                     CancellationToken.None);
                 return;
             }
+
+            CancelChallengeExpiryWatchdog();
 
             if (!string.Equals(pending.ChallengeId, evt.Response.ChallengeId, StringComparison.Ordinal) ||
                 !string.Equals(pending.AndroidDeviceId, evt.Response.SmartphoneDeviceId, StringComparison.Ordinal))
@@ -1388,9 +1911,38 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                     status: mismatch.Status.ToString(),
                     message: mismatch.Message,
                     evt.CorrelationId);
+
+                UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+                {
+                    State = AuthenticationState.AuthorizationRejected,
+                    AuthSessionId = pending.AuthSessionId,
+                    ChallengeId = pending.ChallengeId,
+                    TargetDeviceId = pending.AndroidDeviceId,
+                    TargetDeviceName = pending.AndroidDisplayName,
+                    Purpose = pending.Purpose,
+                    StatusTitle = "Authentication Rejected",
+                    StatusDetail = mismatch.Message,
+                    LastOutcome = mismatch,
+                    IsInProgress = false
+                });
                 RemoteAuthenticationCompleted?.Invoke(this, mismatch);
                 return;
             }
+
+            UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+            {
+                State = AuthenticationState.VerifyingSignature,
+                AuthSessionId = pending.AuthSessionId,
+                ChallengeId = pending.ChallengeId,
+                TargetDeviceId = pending.AndroidDeviceId,
+                TargetDeviceName = pending.AndroidDisplayName,
+                Purpose = pending.Purpose,
+                IssuedAtUtc = pending.IssuedAtUtc,
+                ExpiresAtUtc = pending.ExpiresAtUtc,
+                StatusTitle = "Verifying Signature",
+                StatusDetail = $"Independently verifying ECDSA P-256 signature from {pending.AndroidDisplayName} against locally pinned public key...",
+                IsInProgress = true
+            });
 
             // Independent local ECDSA P-256 verification against Windows-pinned public key!
             var outcome = await _authEngine.VerifyResponseAsync(evt.Response);
@@ -1403,6 +1955,35 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 evt.CorrelationId);
 
             UpdateSnapshot(s => s with { LastCommunicationUtc = _clock.UtcNow });
+
+            var finalState = outcome.IsAuthorized
+                ? AuthenticationState.AuthorizationVerified
+                : (outcome.Status == VerificationStatus.ExpiredChallenge
+                    ? AuthenticationState.AuthenticationExpired
+                    : AuthenticationState.AuthorizationRejected);
+
+            string finalTitle = outcome.IsAuthorized
+                ? "Authentication Verified"
+                : (outcome.Status == VerificationStatus.ExpiredChallenge
+                    ? "Challenge Expired"
+                    : "Authentication Rejected");
+
+            UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+            {
+                State = finalState,
+                AuthSessionId = pending.AuthSessionId,
+                ChallengeId = pending.ChallengeId,
+                TargetDeviceId = pending.AndroidDeviceId,
+                TargetDeviceName = pending.AndroidDisplayName,
+                Purpose = pending.Purpose,
+                IssuedAtUtc = pending.IssuedAtUtc,
+                ExpiresAtUtc = pending.ExpiresAtUtc,
+                StatusTitle = finalTitle,
+                StatusDetail = outcome.Message,
+                LastOutcome = outcome,
+                IsInProgress = false
+            });
+
             RemoteAuthenticationCompleted?.Invoke(this, outcome);
         }
         catch (Exception ex)
@@ -1413,9 +1994,24 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
 
     private async Task HandleIncomingAuthLifecycleAsync(RemoteAuthLifecycleEvent evt)
     {
-        if (_activeRemoteAuthSessions.TryRemove(evt.AuthSessionId, out _))
+        if (_activeRemoteAuthSessions.TryRemove(evt.AuthSessionId, out var pending))
         {
+            CancelChallengeExpiryWatchdog();
             _authEngine.CancelActiveAuthentication();
+
+            bool isExpired = string.Equals(evt.EventType, WsMessageTypes.AuthExpired, StringComparison.Ordinal);
+            UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
+            {
+                State = isExpired ? AuthenticationState.AuthenticationExpired : AuthenticationState.AuthenticationCancelled,
+                AuthSessionId = pending.AuthSessionId,
+                ChallengeId = pending.ChallengeId,
+                TargetDeviceId = pending.AndroidDeviceId,
+                TargetDeviceName = pending.AndroidDisplayName,
+                Purpose = pending.Purpose,
+                StatusTitle = isExpired ? "Challenge Expired" : "Cancelled",
+                StatusDetail = evt.Message ?? (isExpired ? "Authentication challenge expired." : "Smartphone cancelled fingerprint authentication."),
+                IsInProgress = false
+            });
         }
 
         await RecordActivitySafeAsync(
@@ -1457,6 +2053,16 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         identity.IsRegisteredOnServer &&
         !identity.IsRevoked &&
         string.Equals(identity.RegisteredServerUrl, normalizedServerUrl, StringComparison.OrdinalIgnoreCase);
+
+    private RemoteAuthWorkflowSnapshot UpdateRemoteAuthWorkflow(RemoteAuthWorkflowSnapshot next)
+    {
+        lock (_workflowLock)
+        {
+            _remoteAuthWorkflow = next;
+        }
+        RemoteAuthWorkflowChanged?.Invoke(this, next);
+        return next;
+    }
 
     private InternetConnectionSnapshot UpdateSnapshot(Func<InternetConnectionSnapshot, InternetConnectionSnapshot> updater)
     {
@@ -1520,9 +2126,11 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         _userRequestedDisconnect = true;
         CancelReconnectLoop();
         CancelSessionRenewalLoop();
+        CancelChallengeExpiryWatchdog();
 
         await _wsClient.DisconnectAsync("Disposing connection manager", CancellationToken.None);
         _ownershipCoordinator.ReleaseOwnership();
         _lifecycleGate.Dispose();
+        _remoteAuthGate.Dispose();
     }
 }

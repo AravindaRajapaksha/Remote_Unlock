@@ -20,13 +20,15 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0">
                             <TextBlock Text="Selected Smartphone" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Text="{Binding SelectedPhoneName}" Style="{StaticResource FieldValueStyle}" Margin="0,2,0,10" />
+                            <TextBlock Text="{Binding SelectedPhoneName}" Style="{StaticResource FieldValueStyle}" Margin="0,2,0,4" />
+                            <TextBlock Text="{Binding SelectedPhoneKeyFingerprint}" Style="{StaticResource MonoValueStyle}" Foreground="{StaticResource MutedTextBrush}" Margin="0,0,0,10" TextWrapping="Wrap" />
 
-                            <TextBlock Text="Engine State" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Text="{Binding EngineStatus}" Style="{StaticResource FieldValueStyle}" Foreground="{StaticResource PrimaryAccentBrush}" Margin="0,2,0,10" />
+                            <TextBlock Text="Authentication State" Style="{StaticResource FieldLabelStyle}" />
+                            <TextBlock Text="{Binding EngineStatus}" Style="{StaticResource FieldValueStyle}" Foreground="{StaticResource PrimaryAccentBrush}" FontWeight="SemiBold" Margin="0,2,0,4" />
+                            <TextBlock Text="{Binding WorkflowDetail}" Style="{StaticResource PageSubtitleStyle}" Margin="0,0,0,10" TextWrapping="Wrap" />
 
                             <TextBlock Text="Connection Status" Style="{StaticResource FieldLabelStyle}" />
-                            <TextBlock Text="{Binding ConnectionStatus}" Style="{StaticResource FieldValueStyle}" Foreground="{StaticResource WarningBrush}" Margin="0,2,0,0" />
+                            <TextBlock Text="{Binding ConnectionStatus}" Style="{StaticResource FieldValueStyle}" Foreground="{StaticResource SuccessBrush}" Margin="0,2,0,0" TextWrapping="Wrap" />
                         </StackPanel>
 
                         <StackPanel Grid.Column="2">

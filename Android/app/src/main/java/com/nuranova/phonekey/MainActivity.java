@@ -243,12 +243,25 @@ public class MainActivity extends AppCompatActivity implements BiometricAuthCall
         );
 
         connectionManager.getPendingBiometricSignRequest().observe(this, request -> {
-            if (request == null || biometricAuthManager.isAuthenticating()) {
+            if (request == null) {
+                // If Windows cancelled or the challenge expired while BiometricPrompt was open, dismiss it cleanly
+                if (activeSignRequest != null && biometricAuthManager.isAuthenticating()) {
+                    activeSignRequest = null;
+                    biometricAuthManager.cancelAuthentication();
+                }
+                return;
+            }
+            if (biometricAuthManager.isAuthenticating()) {
                 return;
             }
             if (System.currentTimeMillis() >= request.expiresAtUtcMillis) {
                 connectionManager.onBiometricPromptError(request, "Cryptographic request expired before biometric prompt.");
                 return;
+            }
+
+            if (request.operationType == PhoneKeyConnectionManager.PendingBiometricSignRequest.OperationType.AUTH_CHALLENGE
+                    && !"auth".equals(currentTabKey)) {
+                navigateToTab("auth");
             }
 
             try {
