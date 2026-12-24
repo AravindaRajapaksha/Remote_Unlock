@@ -400,4 +400,79 @@ describe('Phase 08A Self-Hosted Local Wi-Fi Mode', () => {
     const devices = devicesRes.body.devices as Array<{ deviceId: string }>;
     expect(devices.map((d) => d.deviceId)).toContain('win_usb_existing');
   });
+
+  it('cleanly supersedes stale Android WebSocket on rapid Wi-Fi reconnect without duplicate activeWebSocketConnections', async () => {
+    const tlsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phonekey-wifi-reconn-'));
+    tempDirs.push(tlsDir);
+
+    const h = await createTestHarness({
+      DEPLOYMENT_MODE: 'local_wifi',
+      LOCAL_BIND_ADDRESS: '127.0.0.1',
+      LOCAL_TLS_DIR: tlsDir,
+      ENABLE_LAN_DISCOVERY: false,
+    });
+    harnesses.push(h);
+    const certPem = fs.readFileSync(path.join(tlsDir, 'server-cert.pem'), 'utf8');
+
+    const winReg = buildRegisterBody('owner_reconn', 'win_reconn_01', 'WINDOWS');
+    const winRes = await httpsJsonRequest({
+      port: h.port,
+      method: 'POST',
+      urlPath: '/api/v1/devices/register',
+      ca: certPem,
+      body: winReg.body,
+    });
+    expect(winRes.statusCode).toBe(201);
+    const winToken = (winRes.body.session as { sessionToken: string }).sessionToken;
+
+    const andReg = buildRegisterBody('owner_reconn', 'and_reconn_01', 'ANDROID');
+    const andRes = await httpsJsonRequest({
+      port: h.port,
+      method: 'POST',
+      urlPath: '/api/v1/devices/register',
+      ca: certPem,
+      body: andReg.body,
+    });
+    expect(andRes.statusCode).toBe(201);
+    const andToken = (andRes.body.session as { sessionToken: string }).sessionToken;
+
+    // Connect Windows & initial Android WSS
+    const winWs = new WebSocket(`wss://127.0.0.1:${h.port}/ws`, { ca: certPem, rejectUnauthorized: true });
+    await waitForWsMessage(winWs);
+    winWs.send(JSON.stringify({ protocolVersion: 1, correlationId: 'win_1', type: 'DEVICE_AUTH', payload: { sessionToken: winToken } }));
+    await waitForWsMessage(winWs);
+
+    const andWs1 = new WebSocket(`wss://127.0.0.1:${h.port}/ws`, { ca: certPem, rejectUnauthorized: true });
+    await waitForWsMessage(andWs1);
+    andWs1.send(JSON.stringify({ protocolVersion: 1, correlationId: 'and_1', type: 'DEVICE_AUTH', payload: { sessionToken: andToken } }));
+    await waitForWsMessage(andWs1);
+    expect(h.server.wsHub.getConnectionCount()).toBe(2);
+
+    // Simulate rapid Android reconnect while old socket has not yet closed (Wi-Fi toggle half-open)
+    const oldClosed = new Promise<number>((resolve) => andWs1.once('close', (code) => resolve(code)));
+    const andWs2 = new WebSocket(`wss://127.0.0.1:${h.port}/ws`, { ca: certPem, rejectUnauthorized: true });
+    await waitForWsMessage(andWs2);
+    andWs2.send(JSON.stringify({ protocolVersion: 1, correlationId: 'and_2', type: 'DEVICE_AUTH', payload: { sessionToken: andToken } }));
+    const ack2 = await waitForWsMessage(andWs2);
+    expect(ack2.type).toBe('DEVICE_AUTH_ACK');
+
+    // Immediately after supersession, connection count MUST remain exactly 2 (zero stale duplicates!)
+    expect(h.server.wsHub.getConnectionCount()).toBe(2);
+    expect(h.server.wsHub.isDeviceOnline('and_reconn_01')).toBe(true);
+    expect(await oldClosed).toBe(4409);
+
+    // Ensure old socket's close event did NOT mark Android offline or corrupt count
+    expect(h.server.wsHub.isDeviceOnline('and_reconn_01')).toBe(true);
+    expect(h.server.wsHub.getConnectionCount()).toBe(2);
+
+    // Clean disconnect marks Android offline and drops active count to 1 (Windows only)
+    const and2Closed = new Promise<void>((resolve) => andWs2.once('close', () => resolve()));
+    andWs2.close();
+    await and2Closed;
+    await new Promise((r) => setTimeout(r, 50));
+    expect(h.server.wsHub.isDeviceOnline('and_reconn_01')).toBe(false);
+    expect(h.server.wsHub.getConnectionCount()).toBe(1);
+
+    winWs.close();
+  });
 });

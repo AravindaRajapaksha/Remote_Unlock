@@ -7,6 +7,9 @@ package com.nuranova.phonekey.model;
 public enum ConnectionState {
     NOT_CONFIGURED("Not Configured"),
     DISCONNECTED("Disconnected"),
+    MANUALLY_DISCONNECTED("Manually Disconnected"),
+    WAITING_FOR_NETWORK("Waiting for Network"),
+    DISCOVERING_SERVER("Discovering Server"),
     CONNECTING("Connecting"),
     SERVER_UNAVAILABLE("Server Unavailable"),
     SERVER_CONNECTED("Server Connected"),
@@ -17,6 +20,8 @@ public enum ConnectionState {
     CONNECTED_AND_AUTHENTICATED("Connected and Authenticated"),
     RECONNECTING("Reconnecting"),
     SESSION_EXPIRED("Session Expired"),
+    AUTHENTICATION_FAILED("Authentication Failed"),
+    CERTIFICATE_TRUST_FAILED("Certificate Trust Failed"),
     DEVICE_REVOKED("Device Revoked"),
     CONNECTION_ERROR("Connection Error");
 

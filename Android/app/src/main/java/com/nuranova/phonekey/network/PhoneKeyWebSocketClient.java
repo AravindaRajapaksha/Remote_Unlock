@@ -16,6 +16,7 @@ import org.json.JSONObject;
 import java.net.Proxy;
 import java.net.URI;
 import java.security.SecureRandom;
+import java.security.cert.CertPathValidatorException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -25,6 +26,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+
+import javax.net.ssl.SSLException;
 
 import okhttp3.ConnectionPool;
 import okhttp3.ConnectionSpec;
@@ -91,6 +94,8 @@ public final class PhoneKeyWebSocketClient {
         void onAuthExpired(@NonNull String authSessionId, @Nullable String message);
 
         void onServerError(@NonNull String code, @NonNull String message, @Nullable String authSessionId);
+
+        default void onTlsHandshakeFailed(@NonNull String reason) {}
 
         void onDisconnected(boolean intentional, @NonNull String reason);
     }
@@ -200,6 +205,9 @@ public final class PhoneKeyWebSocketClient {
                         builder.sslSocketFactory(pinned.sslSocketFactory, pinned.trustManager)
                                 .hostnameVerifier(pinned.hostnameVerifier)
                                 .proxy(Proxy.NO_PROXY);
+                        if (pinned.tcpSocketFactory != null) {
+                            builder.socketFactory(pinned.tcpSocketFactory);
+                        }
                     }
                 }
             } else {
@@ -302,6 +310,44 @@ public final class PhoneKeyWebSocketClient {
         }
     }
 
+    public boolean sendImmediateHeartbeat() {
+        if (!isAuthenticated()) {
+            return false;
+        }
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("clientTimeUtc", IsoTimestampParser.formatUtcIso(System.currentTimeMillis()));
+            return sendEnvelope(ProtocolConstants.WS_HEARTBEAT, generateCorrelationId("hb"), payload);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Immediately aborts a half-open or stale socket when the underlying network interface drops
+     * or switches, without emitting an asynchronous {@code onDisconnected} callback that could
+     * race with the caller's explicit state transition.
+     */
+    public void abortForNetworkLoss(@NonNull String reason) {
+        WebSocket toCancel;
+        synchronized (stateLock) {
+            intentionalDisconnect = true;
+            authenticated = false;
+            pendingSessionToken = null;
+            stopHeartbeatLocked();
+            toCancel = activeSocket;
+            activeSocket = null;
+            connectingOrOpen.set(false);
+        }
+        if (toCancel != null) {
+            try {
+                toCancel.cancel();
+            } catch (Exception ignored) {
+                // Best-effort abort
+            }
+        }
+    }
+
     public void disconnect(@NonNull String reason) {
         WebSocket toClose;
         synchronized (stateLock) {
@@ -353,14 +399,34 @@ public final class PhoneKeyWebSocketClient {
     private void startHeartbeatLocked() {
         stopHeartbeatLocked();
         long interval = Math.max(10_000L, Math.min(45_000L, heartbeatIntervalMs));
+        long staleThresholdMs = Math.max(45_000L, (long) (interval * 2.5));
         heartbeatTask = heartbeatScheduler.scheduleWithFixedDelay(() -> {
             if (!isAuthenticated()) {
+                return;
+            }
+            long lastAct = lastActivityUtcMillis;
+            if (lastAct > 0L && (System.currentTimeMillis() - lastAct) > staleThresholdMs) {
+                WebSocket stale;
+                synchronized (stateLock) {
+                    stale = activeSocket;
+                }
+                if (stale != null) {
+                    stale.cancel();
+                }
                 return;
             }
             try {
                 JSONObject payload = new JSONObject();
                 payload.put("clientTimeUtc", IsoTimestampParser.formatUtcIso(System.currentTimeMillis()));
-                sendEnvelope(ProtocolConstants.WS_HEARTBEAT, generateCorrelationId("hb"), payload);
+                if (!sendEnvelope(ProtocolConstants.WS_HEARTBEAT, generateCorrelationId("hb"), payload)) {
+                    WebSocket dead;
+                    synchronized (stateLock) {
+                        dead = activeSocket;
+                    }
+                    if (dead != null) {
+                        dead.cancel();
+                    }
+                }
             } catch (Exception ignored) {
                 // Socket close callback handles drop
             }
@@ -419,8 +485,21 @@ public final class PhoneKeyWebSocketClient {
         @Override
         public void onFailure(@NonNull WebSocket webSocket, @NonNull Throwable t, @Nullable Response response) {
             String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
-            handleSocketEnded(webSocket, "WebSocket connection failed: " + msg);
+            if (isTlsError(t)) {
+                handleSocketEnded(webSocket, "TLS handshake / certificate verification failed: " + msg, true);
+            } else {
+                handleSocketEnded(webSocket, "WebSocket connection failed: " + msg, false);
+            }
         }
+    }
+
+    private static boolean isTlsError(@Nullable Throwable error) {
+        for (Throwable cur = error; cur != null; cur = cur.getCause()) {
+            if (cur instanceof SSLException || cur instanceof CertPathValidatorException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void dispatchEnvelope(@NonNull WebSocket webSocket, @NonNull WebSocketEnvelopeCodec.ParsedEnvelope env)
@@ -540,6 +619,10 @@ public final class PhoneKeyWebSocketClient {
     }
 
     private void handleSocketEnded(@NonNull WebSocket socket, @NonNull String reason) {
+        handleSocketEnded(socket, reason, false);
+    }
+
+    private void handleSocketEnded(@NonNull WebSocket socket, @NonNull String reason, boolean tlsFailure) {
         boolean wasIntentional;
         synchronized (stateLock) {
             if (activeSocket != socket) {
@@ -552,7 +635,11 @@ public final class PhoneKeyWebSocketClient {
             stopHeartbeatLocked();
             connectingOrOpen.set(false);
         }
-        listener.onDisconnected(wasIntentional, reason);
+        if (tlsFailure && !wasIntentional) {
+            listener.onTlsHandshakeFailed(reason);
+        } else {
+            listener.onDisconnected(wasIntentional, reason);
+        }
     }
 
     @NonNull

@@ -102,10 +102,19 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="WebSocket State: Disconnected"
+                android:text="Connection Status: Disconnected"
                 android:textColor="@color/electric_blue"
                 android:textSize="13.5sp"
                 android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvConnReconnectStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Reconnection: Idle"
+                android:textColor="@color/text_secondary"
+                android:textSize="12.5sp" />
 
             <TextView
                 android:id="@+id/tvConnSessionExpiry"
@@ -162,6 +171,16 @@
                 android:layout_height="wrap_content"
                 android:text="CONNECTION CONTROLS"
                 style="@style/PhoneKey.Text.SectionLabel" />
+
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/swConnAutoConnect"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:checked="true"
+                android:text="Auto Connect (startup, Wi-Fi recovery &amp; resume)"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp" />
 
             <androidx.appcompat.widget.AppCompatButton
                 android:id="@+id/btnTestServer"

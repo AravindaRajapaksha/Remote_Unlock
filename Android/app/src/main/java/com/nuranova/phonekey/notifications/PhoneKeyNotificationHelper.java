@@ -11,6 +11,7 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
@@ -34,15 +35,34 @@ public final class PhoneKeyNotificationHelper {
     public static final String EXTRA_NAVIGATE_TAB = "extra_navigate_tab";
     public static final int NOTIFICATION_ID_AUTH = 5001;
     public static final int NOTIFICATION_ID_RELAY_SERVICE = 5002;
+    public static final int NOTIFICATION_ID_SESSION_EXPIRED = 5003;
 
-    private final Context appContext;
+    @Nullable private final Context appContext;
+    private volatile int sessionExpiredNotificationsPosted = 0;
+    private volatile int incomingChallengeNotificationsPosted = 0;
 
     public PhoneKeyNotificationHelper(@NonNull Context context) {
         this.appContext = context.getApplicationContext();
         ensureChannels();
     }
 
+    /** Pure-JVM in-memory constructor for unit testing. */
+    public PhoneKeyNotificationHelper() {
+        this.appContext = null;
+    }
+
+    public int getSessionExpiredNotificationsPosted() {
+        return sessionExpiredNotificationsPosted;
+    }
+
+    public int getIncomingChallengeNotificationsPosted() {
+        return incomingChallengeNotificationsPosted;
+    }
+
     public void ensureChannels() {
+        if (appContext == null) {
+            return;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationManager nm = appContext.getSystemService(NotificationManager.class);
             if (nm == null) {
@@ -73,6 +93,9 @@ public final class PhoneKeyNotificationHelper {
     }
 
     public boolean hasNotificationPermission() {
+        if (appContext == null) {
+            return true;
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             return true;
         }
@@ -81,7 +104,8 @@ public final class PhoneKeyNotificationHelper {
     }
 
     public void notifyIncomingChallenge(@NonNull String computerName, @NonNull String purpose) {
-        if (!hasNotificationPermission()) {
+        incomingChallengeNotificationsPosted++;
+        if (appContext == null || !hasNotificationPermission()) {
             return;
         }
 
@@ -138,7 +162,7 @@ public final class PhoneKeyNotificationHelper {
     }
 
     public void updateRelayServiceNotification(@NonNull String title, @NonNull String detail) {
-        if (!hasNotificationPermission()) {
+        if (appContext == null || !hasNotificationPermission()) {
             return;
         }
         try {
@@ -149,7 +173,47 @@ public final class PhoneKeyNotificationHelper {
         }
     }
 
+    public void notifySessionExpired() {
+        sessionExpiredNotificationsPosted++;
+        if (appContext == null || !hasNotificationPermission()) {
+            return;
+        }
+
+        Intent intent = new Intent(appContext, MainActivity.class);
+        intent.putExtra(EXTRA_NAVIGATE_TAB, "connections");
+        intent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT
+                | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+        PendingIntent pendingIntent = PendingIntent.getActivity(appContext, 12, intent, flags);
+
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(appContext, CHANNEL_AUTH_REQUESTS)
+                .setSmallIcon(R.drawable.ic_shield_lock)
+                .setContentTitle("PhoneKey Session Expired")
+                .setContentText("Tap to verify your fingerprint and resume automatic wireless connection.")
+                .setCategory(NotificationCompat.CATEGORY_STATUS)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent);
+
+        try {
+            NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID_SESSION_EXPIRED, builder.build());
+        } catch (SecurityException ignored) {
+            // Permission revoked concurrently
+        }
+    }
+
     public void cancelAuthNotification() {
+        if (appContext == null) {
+            return;
+        }
         NotificationManagerCompat.from(appContext).cancel(NOTIFICATION_ID_AUTH);
+    }
+
+    public void cancelSessionExpiredNotification() {
+        if (appContext == null) {
+            return;
+        }
+        NotificationManagerCompat.from(appContext).cancel(NOTIFICATION_ID_SESSION_EXPIRED);
     }
 }

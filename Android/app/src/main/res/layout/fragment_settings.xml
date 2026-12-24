@@ -183,10 +183,20 @@
                 android:textSize="13.5sp" />
 
             <androidx.appcompat.widget.SwitchCompat
-                android:id="@+id/swAutoReconnect"
+                android:id="@+id/swAutoConnect"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
+                android:checked="true"
+                android:text="Auto Connect on app startup, resume, and Wi-Fi availability"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp" />
+
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/swAutoReconnect"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
                 android:text="Automatic WebSocket reconnection (exponential backoff)"
                 android:textColor="@color/text_primary"
                 android:textSize="13sp" />
@@ -208,6 +218,14 @@
                 android:text="Keep encrypted WSS relay active in background (shows persistent notification)"
                 android:textColor="@color/text_primary"
                 android:textSize="13sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Note: Android Doze, Samsung Sleeping Apps, force-stop, or device reboot may pause background sockets until PhoneKey is opened or battery optimization is set to Unrestricted."
+                android:textColor="@color/text_muted"
+                android:textSize="11sp" />
 
             <!-- Debug-only ADB Reverse Loopback HTTP Option (Hidden in Release Builds) -->
             <LinearLayout

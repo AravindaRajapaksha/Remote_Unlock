@@ -18,6 +18,7 @@ public final class AppSettings {
     private final boolean allowDebugLoopbackHttp;
     private final boolean foregroundRelayServiceEnabled;
     private final ConnectionProfile connectionProfile;
+    private final boolean autoConnectEnabled;
 
     public AppSettings(
             @NonNull String serverBaseUrl,
@@ -37,7 +38,8 @@ public final class AppSettings {
                 notificationsEnabled,
                 allowDebugLoopbackHttp,
                 false,
-                allowDebugLoopbackHttp ? ConnectionProfile.USB_DEVELOPMENT : ConnectionProfile.PUBLIC_INTERNET
+                allowDebugLoopbackHttp ? ConnectionProfile.USB_DEVELOPMENT : ConnectionProfile.PUBLIC_INTERNET,
+                true
         );
     }
 
@@ -60,7 +62,8 @@ public final class AppSettings {
                 notificationsEnabled,
                 allowDebugLoopbackHttp,
                 foregroundRelayServiceEnabled,
-                allowDebugLoopbackHttp ? ConnectionProfile.USB_DEVELOPMENT : ConnectionProfile.PUBLIC_INTERNET
+                allowDebugLoopbackHttp ? ConnectionProfile.USB_DEVELOPMENT : ConnectionProfile.PUBLIC_INTERNET,
+                true
         );
     }
 
@@ -75,6 +78,32 @@ public final class AppSettings {
             boolean foregroundRelayServiceEnabled,
             @NonNull ConnectionProfile connectionProfile
     ) {
+        this(
+                serverBaseUrl,
+                ownerKey,
+                ownerDisplayName,
+                autoReconnectEnabled,
+                connectionTimeoutSeconds,
+                notificationsEnabled,
+                allowDebugLoopbackHttp,
+                foregroundRelayServiceEnabled,
+                connectionProfile,
+                true
+        );
+    }
+
+    public AppSettings(
+            @NonNull String serverBaseUrl,
+            @NonNull String ownerKey,
+            @NonNull String ownerDisplayName,
+            boolean autoReconnectEnabled,
+            int connectionTimeoutSeconds,
+            boolean notificationsEnabled,
+            boolean allowDebugLoopbackHttp,
+            boolean foregroundRelayServiceEnabled,
+            @NonNull ConnectionProfile connectionProfile,
+            boolean autoConnectEnabled
+    ) {
         this.serverBaseUrl = serverBaseUrl.trim().replaceAll("/+$", "");
         this.ownerKey = sanitizeSafeId(ownerKey, "owner_phonekey");
         this.ownerDisplayName = ownerDisplayName.trim().isEmpty() ? "PhoneKey User" : ownerDisplayName.trim();
@@ -85,6 +114,7 @@ public final class AppSettings {
         // Local Wi-Fi and Public Internet modes strictly disallow cleartext HTTP
         this.allowDebugLoopbackHttp = (connectionProfile == ConnectionProfile.USB_DEVELOPMENT) && allowDebugLoopbackHttp;
         this.foregroundRelayServiceEnabled = foregroundRelayServiceEnabled;
+        this.autoConnectEnabled = autoConnectEnabled;
     }
 
     @NonNull public String getServerBaseUrl() { return serverBaseUrl; }
@@ -96,6 +126,25 @@ public final class AppSettings {
     public boolean isAllowDebugLoopbackHttp() { return allowDebugLoopbackHttp; }
     public boolean isForegroundRelayServiceEnabled() { return foregroundRelayServiceEnabled; }
     @NonNull public ConnectionProfile getConnectionProfile() { return connectionProfile; }
+    public boolean isAutoConnectEnabled() { return autoConnectEnabled; }
+
+    @NonNull
+    public AppSettings withAutoConnectEnabled(boolean enabled) {
+        return new AppSettings(
+                serverBaseUrl, ownerKey, ownerDisplayName, autoReconnectEnabled,
+                connectionTimeoutSeconds, notificationsEnabled, allowDebugLoopbackHttp,
+                foregroundRelayServiceEnabled, connectionProfile, enabled
+        );
+    }
+
+    @NonNull
+    public AppSettings withServerBaseUrl(@NonNull String newUrl) {
+        return new AppSettings(
+                newUrl, ownerKey, ownerDisplayName, autoReconnectEnabled,
+                connectionTimeoutSeconds, notificationsEnabled, allowDebugLoopbackHttp,
+                foregroundRelayServiceEnabled, connectionProfile, autoConnectEnabled
+        );
+    }
 
     @NonNull
     public static String sanitizeSafeId(@NonNull String raw, @NonNull String fallback) {

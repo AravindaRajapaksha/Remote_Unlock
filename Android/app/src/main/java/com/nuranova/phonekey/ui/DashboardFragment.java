@@ -15,6 +15,7 @@ import com.nuranova.phonekey.PhoneKeyApplication;
 import com.nuranova.phonekey.R;
 import com.nuranova.phonekey.auth.BiometricAvailability;
 import com.nuranova.phonekey.databinding.FragmentDashboardBinding;
+import com.nuranova.phonekey.model.ConnectionState;
 import com.nuranova.phonekey.network.PhoneKeyConnectionManager;
 import com.nuranova.phonekey.utils.DeviceUtils;
 
@@ -47,12 +48,14 @@ public final class DashboardFragment extends Fragment {
         binding.tvAppVersion.setText(DeviceUtils.getFormattedAppVersion(requireContext()) + " • Nuranova Solutions");
 
         binding.btnQuickConnect.setOnClickListener(v -> {
-            if (mgr.getCurrentConnectionSnapshot().webSocketAuthenticated) {
+            PhoneKeyConnectionManager.ConnectionSnapshot snap = mgr.getCurrentConnectionSnapshot();
+            if (snap.webSocketAuthenticated) {
                 host.navigateToTab("connections");
-            } else if (!mgr.getCurrentConnectionSnapshot().deviceRegistered
-                    && !mgr.getCurrentConnectionSnapshot().serverBaseUrl.isEmpty()) {
+            } else if (snap.state == ConnectionState.SESSION_EXPIRED) {
+                mgr.beginSessionReauthentication();
+            } else if (!snap.deviceRegistered && !snap.serverBaseUrl.isEmpty()) {
                 mgr.beginDeviceRegistration();
-            } else if (mgr.getCurrentConnectionSnapshot().serverBaseUrl.isEmpty()) {
+            } else if (snap.serverBaseUrl.isEmpty()) {
                 host.navigateToTab("settings");
             } else {
                 mgr.connect();
@@ -87,16 +90,29 @@ public final class DashboardFragment extends Fragment {
         ));
 
         binding.tvDashWsStatus.setText(snap.webSocketAuthenticated ? "Connected & Authenticated" : snap.state.getDisplayLabel());
-        binding.tvDashWsStatus.setTextColor(ContextCompat.getColor(
-                requireContext(),
-                snap.webSocketAuthenticated ? R.color.state_success : R.color.state_warning
-        ));
+        int wsColorRes;
+        if (snap.webSocketAuthenticated) {
+            wsColorRes = R.color.state_success;
+        } else if (snap.state == ConnectionState.CERTIFICATE_TRUST_FAILED
+                || snap.state == ConnectionState.AUTHENTICATION_FAILED
+                || snap.state == ConnectionState.DEVICE_REVOKED) {
+            wsColorRes = R.color.state_error;
+        } else {
+            wsColorRes = R.color.state_warning;
+        }
+        binding.tvDashWsStatus.setTextColor(ContextCompat.getColor(requireContext(), wsColorRes));
 
         binding.tvDashComputerCounts.setText(
                 snap.pairedComputerCount + " Paired • " + snap.onlineComputerCount + " Online"
         );
         binding.tvDashConnectionMessage.setText(snap.statusMessage);
-        binding.btnQuickConnect.setText(snap.webSocketAuthenticated ? "Connection Details" : "Connect Server");
+        if (snap.webSocketAuthenticated) {
+            binding.btnQuickConnect.setText("Connection Details");
+        } else if (snap.state == ConnectionState.SESSION_EXPIRED) {
+            binding.btnQuickConnect.setText("Reauthenticate");
+        } else {
+            binding.btnQuickConnect.setText("Connect Server");
+        }
     }
 
     private void renderLocalBiometric(@NonNull AuthUiState uiState) {

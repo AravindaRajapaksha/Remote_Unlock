@@ -25,14 +25,23 @@ public final class ActivityHistoryRepository {
     private static final String KEY_ITEMS_JSON = "items_json";
     private static final int MAX_ENTRIES = 300;
 
-    private final SharedPreferences prefs;
+    @Nullable private final SharedPreferences prefs;
+    private final List<ActivityLogItem> inMemoryItems = new ArrayList<>();
 
     public ActivityHistoryRepository(@NonNull Context context) {
         this.prefs = context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
 
+    /** Pure-JVM in-memory constructor for automated unit testing. */
+    public ActivityHistoryRepository() {
+        this.prefs = null;
+    }
+
     @NonNull
     public synchronized List<ActivityLogItem> getAll() {
+        if (prefs == null) {
+            return new ArrayList<>(inMemoryItems);
+        }
         List<ActivityLogItem> items = new ArrayList<>();
         String raw = prefs.getString(KEY_ITEMS_JSON, null);
         if (raw == null || raw.trim().isEmpty()) {
@@ -85,10 +94,19 @@ public final class ActivityHistoryRepository {
     }
 
     public synchronized void clear() {
+        if (prefs == null) {
+            inMemoryItems.clear();
+            return;
+        }
         prefs.edit().remove(KEY_ITEMS_JSON).apply();
     }
 
     private void persist(@NonNull List<ActivityLogItem> items) {
+        if (prefs == null) {
+            inMemoryItems.clear();
+            inMemoryItems.addAll(items);
+            return;
+        }
         try {
             JSONArray arr = new JSONArray();
             for (ActivityLogItem item : items) {

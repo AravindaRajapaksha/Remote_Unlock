@@ -45,6 +45,14 @@ import java.util.concurrent.TimeUnit;
  */
 public final class LanDiscoveryManager {
 
+    /**
+     * Injectable local network discovery provider for testable PC IP rediscovery.
+     */
+    public interface DiscoveryProvider {
+        @NonNull
+        List<DiscoveredLocalServer> discover(@Nullable TrustedLocalServerIdentity pinnedServer, int timeoutMillis);
+    }
+
     public static final String MDNS_SERVICE_TYPE = "_phonekey._tcp.";
     public static final int DEFAULT_UDP_DISCOVERY_PORT = 45843;
     public static final String MULTICAST_DISCOVERY_ADDR = "239.255.84.43";

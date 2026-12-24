@@ -528,7 +528,25 @@ export class PhoneKeyWebSocketHub {
     const previous = this.authenticatedByDeviceId.get(authContext.device.deviceId);
     if (previous && previous !== client) {
       previous.authContext = null;
+      if (this.clients.delete(previous)) {
+        const prevIpCount = this.connectionsPerIp.get(previous.clientIp) ?? 1;
+        if (prevIpCount <= 1) {
+          this.connectionsPerIp.delete(previous.clientIp);
+        } else {
+          this.connectionsPerIp.set(previous.clientIp, prevIpCount - 1);
+        }
+      }
+      if (previous.authTimeout) {
+        clearTimeout(previous.authTimeout);
+        previous.authTimeout = null;
+      }
       previous.socket.close(4409, 'Superseded by newer authenticated session');
+      const terminateTimer = setTimeout(() => {
+        if (previous.socket.readyState !== WebSocket.CLOSED) {
+          previous.socket.terminate();
+        }
+      }, 1500);
+      terminateTimer.unref();
     }
 
     client.authContext = authContext;

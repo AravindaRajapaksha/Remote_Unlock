@@ -217,6 +217,9 @@ public final class WebSocketEnvelopeCodec {
             int activeWs = json.optInt("activeWebSocketConnections", 0);
             boolean unlockAuth = json.optBoolean("windowsUnlockAuthority", false);
             String timestampUtc = json.optString("timestampUtc", "").trim();
+            String localServerId = json.has("localServerId") && !json.isNull("localServerId")
+                    ? json.optString("localServerId", "").trim()
+                    : null;
 
             if (status.isEmpty() || service.isEmpty() || database.isEmpty()) {
                 throw new IllegalArgumentException("Health response missing required status/service/database fields.");
@@ -234,7 +237,8 @@ public final class WebSocketEnvelopeCodec {
                     databaseProvider,
                     activeWs,
                     unlockAuth,
-                    timestampUtc
+                    timestampUtc,
+                    localServerId
             );
         } catch (JSONException e) {
             throw new IllegalArgumentException("Malformed backend health JSON response.", e);

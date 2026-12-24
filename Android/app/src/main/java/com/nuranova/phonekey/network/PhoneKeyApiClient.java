@@ -527,6 +527,9 @@ public final class PhoneKeyApiClient {
                             .sslSocketFactory(pinned.sslSocketFactory, pinned.trustManager)
                             .hostnameVerifier(pinned.hostnameVerifier)
                             .proxy(Proxy.NO_PROXY);
+                    if (pinned.tcpSocketFactory != null) {
+                        clientBuilder.socketFactory(pinned.tcpSocketFactory);
+                    }
                 }
             }
         } else {

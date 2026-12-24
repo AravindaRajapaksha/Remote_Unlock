@@ -25,14 +25,24 @@ public final class TrustedComputerStore {
     private static final String KEY_COMPUTERS_JSON = "computers_json";
     private static final String KEY_SELECTED_ID = "selected_computer_id";
 
-    private final SharedPreferences prefs;
+    @Nullable private final SharedPreferences prefs;
+    private final List<PairedComputer> inMemoryComputers = new ArrayList<>();
+    @Nullable private String inMemorySelectedId;
 
     public TrustedComputerStore(@NonNull Context context) {
         this.prefs = context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
 
+    /** Pure-JVM in-memory constructor for automated unit testing. */
+    public TrustedComputerStore() {
+        this.prefs = null;
+    }
+
     @NonNull
     public synchronized List<PairedComputer> getAll() {
+        if (prefs == null) {
+            return new ArrayList<>(inMemoryComputers);
+        }
         List<PairedComputer> result = new ArrayList<>();
         String raw = prefs.getString(KEY_COMPUTERS_JSON, null);
         if (raw == null || raw.trim().isEmpty()) {
@@ -126,19 +136,36 @@ public final class TrustedComputerStore {
     }
 
     public synchronized void clearAll() {
+        if (prefs == null) {
+            inMemoryComputers.clear();
+            inMemorySelectedId = null;
+            return;
+        }
         prefs.edit().clear().apply();
     }
 
     @Nullable
     public synchronized String getSelectedComputerId() {
+        if (prefs == null) {
+            return inMemorySelectedId;
+        }
         return prefs.getString(KEY_SELECTED_ID, null);
     }
 
     public synchronized void setSelectedComputerId(@Nullable String deviceId) {
+        if (prefs == null) {
+            inMemorySelectedId = deviceId;
+            return;
+        }
         prefs.edit().putString(KEY_SELECTED_ID, deviceId).apply();
     }
 
     private void persist(@NonNull List<PairedComputer> list) {
+        if (prefs == null) {
+            inMemoryComputers.clear();
+            inMemoryComputers.addAll(list);
+            return;
+        }
         try {
             JSONArray arr = new JSONArray();
             for (PairedComputer pc : list) {

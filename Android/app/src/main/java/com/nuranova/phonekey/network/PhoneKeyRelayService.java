@@ -41,17 +41,19 @@ public final class PhoneKeyRelayService extends Service {
                 if (snapshot == null) {
                     return;
                 }
-                if (snapshot.state == ConnectionState.DISCONNECTED
+                if (snapshot.state == ConnectionState.MANUALLY_DISCONNECTED
                         || snapshot.state == ConnectionState.DEVICE_REVOKED
+                        || snapshot.state == ConnectionState.CERTIFICATE_TRUST_FAILED
+                        || snapshot.state == ConnectionState.AUTHENTICATION_FAILED
                         || snapshot.state == ConnectionState.NOT_CONFIGURED) {
                     stopSelf();
                     return;
                 }
                 String title = snapshot.webSocketAuthenticated
                         ? "PhoneKey Relay Active (Encrypted WSS)"
-                        : "PhoneKey Relay: " + snapshot.state.name();
+                        : "PhoneKey Relay: " + snapshot.state.getDisplayLabel();
                 String detail = snapshot.serverBaseUrl != null && !snapshot.serverBaseUrl.isEmpty()
-                        ? snapshot.serverBaseUrl + " • " + snapshot.statusMessage
+                        ? snapshot.serverBaseUrl + " • " + snapshot.reconnectionStatus
                         : snapshot.statusMessage;
                 notificationHelper.updateRelayServiceNotification(title, detail);
             };
@@ -97,9 +99,9 @@ public final class PhoneKeyRelayService extends Service {
         PhoneKeyConnectionManager.ConnectionSnapshot snap = connectionManager.getCurrentConnectionSnapshot();
         String title = snap.webSocketAuthenticated
                 ? "PhoneKey Relay Active (Encrypted WSS)"
-                : "PhoneKey Relay Connecting...";
+                : "PhoneKey Relay: " + snap.state.getDisplayLabel();
         String detail = snap.serverBaseUrl != null && !snap.serverBaseUrl.isEmpty()
-                ? snap.serverBaseUrl
+                ? snap.serverBaseUrl + " • " + snap.reconnectionStatus
                 : "Encrypted remote authentication relay";
         Notification notification = notificationHelper.buildRelayServiceNotification(title, detail);
 
@@ -113,6 +115,7 @@ public final class PhoneKeyRelayService extends Service {
             startForeground(PhoneKeyNotificationHelper.NOTIFICATION_ID_RELAY_SERVICE, notification);
         }
 
+        connectionManager.ensureAutoConnectIfEligible("Foreground relay service started", false);
         return START_NOT_STICKY;
     }
 

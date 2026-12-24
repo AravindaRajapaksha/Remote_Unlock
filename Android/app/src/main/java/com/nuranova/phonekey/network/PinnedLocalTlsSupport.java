@@ -15,6 +15,7 @@ import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.Locale;
 
+import javax.net.SocketFactory;
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -42,15 +43,26 @@ public final class PinnedLocalTlsSupport {
         public final SSLSocketFactory sslSocketFactory;
         public final X509TrustManager trustManager;
         public final HostnameVerifier hostnameVerifier;
+        @Nullable public final SocketFactory tcpSocketFactory;
 
         public PinnedTlsBundle(
                 @NonNull SSLSocketFactory sslSocketFactory,
                 @NonNull X509TrustManager trustManager,
                 @NonNull HostnameVerifier hostnameVerifier
         ) {
+            this(sslSocketFactory, trustManager, hostnameVerifier, null);
+        }
+
+        public PinnedTlsBundle(
+                @NonNull SSLSocketFactory sslSocketFactory,
+                @NonNull X509TrustManager trustManager,
+                @NonNull HostnameVerifier hostnameVerifier,
+                @Nullable SocketFactory tcpSocketFactory
+        ) {
             this.sslSocketFactory = sslSocketFactory;
             this.trustManager = trustManager;
             this.hostnameVerifier = hostnameVerifier;
+            this.tcpSocketFactory = tcpSocketFactory;
         }
     }
 
@@ -64,6 +76,14 @@ public final class PinnedLocalTlsSupport {
     @NonNull
     public static PinnedTlsBundle createPinnedTlsBundle(@NonNull TrustedLocalServerIdentity trusted)
             throws GeneralSecurityException {
+        return createPinnedTlsBundle(trusted, null);
+    }
+
+    @NonNull
+    public static PinnedTlsBundle createPinnedTlsBundle(
+            @NonNull TrustedLocalServerIdentity trusted,
+            @Nullable SocketFactory tcpSocketFactory
+    ) throws GeneralSecurityException {
         byte[] expectedSpkiHash = parseSha256HexBytes(trusted.getSpkiPinSha256());
         byte[] expectedCertHash = parseSha256HexBytes(trusted.getCertFingerprintSha256());
         if (expectedSpkiHash == null && expectedCertHash == null) {
@@ -93,7 +113,7 @@ public final class PinnedLocalTlsSupport {
         HostnameVerifier hostnameVerifier = (hostname, session) ->
                 verifyPrivateLanHostAndPinnedPeer(hostname, session, expectedSpkiHash, expectedCertHash);
 
-        return new PinnedTlsBundle(sslContext.getSocketFactory(), trustManager, hostnameVerifier);
+        return new PinnedTlsBundle(sslContext.getSocketFactory(), trustManager, hostnameVerifier, tcpSocketFactory);
     }
 
     static void verifyPinnedLeafCertificate(

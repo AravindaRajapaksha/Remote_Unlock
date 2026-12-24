@@ -95,6 +95,7 @@ public final class SettingsFragment extends Fragment {
         binding.etServerUrl.setText(s.getServerBaseUrl());
         binding.etOwnerKey.setText(s.getOwnerKey());
         binding.etTimeoutSec.setText(String.valueOf(s.getConnectionTimeoutSeconds()));
+        binding.swAutoConnect.setChecked(s.isAutoConnectEnabled());
         binding.swAutoReconnect.setChecked(s.isAutoReconnectEnabled());
         binding.swNotifications.setChecked(s.isNotificationsEnabled());
         binding.swForegroundRelay.setChecked(s.isForegroundRelayServiceEnabled());
@@ -152,6 +153,7 @@ public final class SettingsFragment extends Fragment {
     private void attemptSaveSettings() {
         String rawUrl = binding.etServerUrl.getText().toString().trim();
         String ownerKey = binding.etOwnerKey.getText().toString().trim();
+        boolean autoConnect = binding.swAutoConnect.isChecked();
         boolean autoReconnect = binding.swAutoReconnect.isChecked();
         boolean notifications = binding.swNotifications.isChecked();
         boolean foregroundRelay = binding.swForegroundRelay.isChecked();
@@ -182,7 +184,7 @@ public final class SettingsFragment extends Fragment {
         AppSettings current = mgr.getSettingsRepository().load();
         AppSettings next = new AppSettings(
                 rawUrl, ownerKey, current.getOwnerDisplayName(),
-                autoReconnect, timeoutSec, notifications, debugLoopback, foregroundRelay, selectedProfile
+                autoReconnect, timeoutSec, notifications, debugLoopback, foregroundRelay, selectedProfile, autoConnect
         );
 
         // Require explicit confirmation when changing a previously registered server address

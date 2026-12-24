@@ -35,6 +35,7 @@ public final class ConnectionsFragment extends Fragment {
 
     private FragmentConnectionsBinding binding;
     private PhoneKeyConnectionManager mgr;
+    private boolean updatingAutoConnectSwitch = false;
 
     @Nullable
     @Override
@@ -54,6 +55,11 @@ public final class ConnectionsFragment extends Fragment {
         MainActivity host = (MainActivity) requireActivity();
         mgr = ((PhoneKeyApplication) host.getApplication()).getConnectionManager();
 
+        binding.swConnAutoConnect.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (!updatingAutoConnectSwitch) {
+                mgr.setAutoConnectEnabled(isChecked);
+            }
+        });
         binding.btnTestServer.setOnClickListener(v -> mgr.testServerConnection());
         binding.btnRegisterDevice.setOnClickListener(v -> mgr.beginDeviceRegistration());
         binding.btnConnectWs.setOnClickListener(v -> mgr.connect());
@@ -115,11 +121,30 @@ public final class ConnectionsFragment extends Fragment {
         binding.tvConnRegistration.setText(
                 "Device Registration: " + (snap.deviceRegistered ? "Registered" : "Not Registered")
         );
-        binding.tvConnWsState.setText("WebSocket State: " + snap.state.getDisplayLabel());
-        binding.tvConnWsState.setTextColor(ContextCompat.getColor(
-                requireContext(),
-                snap.webSocketAuthenticated ? R.color.state_success : R.color.electric_blue
-        ));
+        binding.tvConnWsState.setText("Connection Status: " + snap.state.getDisplayLabel());
+        int wsColorRes;
+        if (snap.webSocketAuthenticated) {
+            wsColorRes = R.color.state_success;
+        } else if (snap.state == ConnectionState.CERTIFICATE_TRUST_FAILED
+                || snap.state == ConnectionState.AUTHENTICATION_FAILED
+                || snap.state == ConnectionState.DEVICE_REVOKED
+                || snap.state == ConnectionState.CONNECTION_ERROR) {
+            wsColorRes = R.color.state_error;
+        } else if (snap.state == ConnectionState.WAITING_FOR_NETWORK
+                || snap.state == ConnectionState.RECONNECTING
+                || snap.state == ConnectionState.DISCOVERING_SERVER
+                || snap.state == ConnectionState.SESSION_EXPIRED
+                || snap.state == ConnectionState.MANUALLY_DISCONNECTED) {
+            wsColorRes = R.color.state_warning;
+        } else {
+            wsColorRes = R.color.electric_blue;
+        }
+        binding.tvConnWsState.setTextColor(ContextCompat.getColor(requireContext(), wsColorRes));
+        binding.tvConnReconnectStatus.setText("Reconnection: " + snap.reconnectionStatus);
+
+        updatingAutoConnectSwitch = true;
+        binding.swConnAutoConnect.setChecked(snap.autoConnectEnabled);
+        updatingAutoConnectSwitch = false;
 
         binding.tvConnSessionExpiry.setText(
                 "Session Expiry: " + (snap.sessionExpiresAtUtc != null ? snap.sessionExpiresAtUtc : "No active session")
@@ -132,14 +157,21 @@ public final class ConnectionsFragment extends Fragment {
         binding.tvConnStatusBanner.setText(snap.statusMessage);
 
         if (snap.lastError != null && !snap.lastError.trim().isEmpty()) {
-            binding.tvConnErrorBanner.setText(snap.lastError);
+            binding.tvConnErrorBanner.setText("Last Error: " + snap.lastError);
             binding.tvConnErrorBanner.setVisibility(View.VISIBLE);
         } else {
             binding.tvConnErrorBanner.setVisibility(View.GONE);
         }
 
-        binding.btnConnectWs.setEnabled(!snap.webSocketAuthenticated);
-        binding.btnDisconnectWs.setEnabled(snap.webSocketAuthenticated || snap.state == ConnectionState.RECONNECTING);
+        binding.btnConnectWs.setEnabled(!snap.webSocketAuthenticated && snap.state != ConnectionState.NOT_CONFIGURED);
+        binding.btnDisconnectWs.setEnabled(
+                snap.webSocketAuthenticated
+                        || snap.state == ConnectionState.RECONNECTING
+                        || snap.state == ConnectionState.WAITING_FOR_NETWORK
+                        || snap.state == ConnectionState.CONNECTING
+                        || snap.state == ConnectionState.AUTHENTICATING
+                        || snap.state == ConnectionState.DISCOVERING_SERVER
+        );
         binding.btnReauthenticate.setEnabled(snap.deviceRegistered && snap.state != ConnectionState.DEVICE_REVOKED);
     }
 

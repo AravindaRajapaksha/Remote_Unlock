@@ -36,13 +36,23 @@ public final class EncryptedSessionStore {
     private static final String AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding";
     private static final int GCM_TAG_BITS = 128;
 
-    private final SharedPreferences prefs;
+    @Nullable private final SharedPreferences prefs;
+    @Nullable private DeviceSession inMemorySession;
 
     public EncryptedSessionStore(@NonNull Context context) {
         this.prefs = context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
 
+    /** Pure-JVM in-memory constructor for unit testing only (never used in production). */
+    public EncryptedSessionStore() {
+        this.prefs = null;
+    }
+
     public synchronized void save(@NonNull DeviceSession session) {
+        if (prefs == null) {
+            this.inMemorySession = session;
+            return;
+        }
         try {
             JSONObject json = new JSONObject();
             json.put("sessionId", session.getSessionId());
@@ -72,6 +82,9 @@ public final class EncryptedSessionStore {
 
     @Nullable
     public synchronized DeviceSession load() {
+        if (prefs == null) {
+            return inMemorySession;
+        }
         String ivB64 = prefs.getString(KEY_IV, null);
         String ctB64 = prefs.getString(KEY_CIPHERTEXT, null);
         if (ivB64 == null || ctB64 == null) {
@@ -106,6 +119,10 @@ public final class EncryptedSessionStore {
     }
 
     public synchronized void clear() {
+        if (prefs == null) {
+            inMemorySession = null;
+            return;
+        }
         prefs.edit().clear().apply();
     }
 

@@ -1,6 +1,7 @@
 package com.nuranova.phonekey.model;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
 import com.nuranova.phonekey.protocol.ProtocolConstants;
 
@@ -18,6 +19,7 @@ public final class ServerHealthStatus {
     private final int activeWebSocketConnections;
     private final boolean windowsUnlockAuthority;
     private final String timestampUtc;
+    @Nullable private final String localServerId;
 
     public ServerHealthStatus(
             @NonNull String status,
@@ -30,6 +32,22 @@ public final class ServerHealthStatus {
             boolean windowsUnlockAuthority,
             @NonNull String timestampUtc
     ) {
+        this(status, service, version, protocolVersion, database, databaseProvider,
+                activeWebSocketConnections, windowsUnlockAuthority, timestampUtc, null);
+    }
+
+    public ServerHealthStatus(
+            @NonNull String status,
+            @NonNull String service,
+            @NonNull String version,
+            int protocolVersion,
+            @NonNull String database,
+            @NonNull String databaseProvider,
+            int activeWebSocketConnections,
+            boolean windowsUnlockAuthority,
+            @NonNull String timestampUtc,
+            @Nullable String localServerId
+    ) {
         this.status = status;
         this.service = service;
         this.version = version;
@@ -39,6 +57,9 @@ public final class ServerHealthStatus {
         this.activeWebSocketConnections = activeWebSocketConnections;
         this.windowsUnlockAuthority = windowsUnlockAuthority;
         this.timestampUtc = timestampUtc;
+        this.localServerId = localServerId != null && !localServerId.trim().isEmpty()
+                ? localServerId.trim()
+                : null;
     }
 
     @NonNull public String getStatus() { return status; }
@@ -50,6 +71,7 @@ public final class ServerHealthStatus {
     public int getActiveWebSocketConnections() { return activeWebSocketConnections; }
     public boolean isWindowsUnlockAuthority() { return windowsUnlockAuthority; }
     @NonNull public String getTimestampUtc() { return timestampUtc; }
+    @Nullable public String getLocalServerId() { return localServerId; }
 
     public boolean isHealthy() {
         return "ok".equalsIgnoreCase(status)

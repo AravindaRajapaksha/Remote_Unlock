@@ -45,6 +45,8 @@ public final class PhoneKeyApplication extends Application {
                 activityHistory,
                 notificationHelper
         );
+        // Trigger automatic startup / process-recreation connection when eligible
+        this.connectionManager.onApplicationStarted();
     }
 
     @NonNull
