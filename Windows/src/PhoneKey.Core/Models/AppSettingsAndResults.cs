@@ -21,6 +21,7 @@ public sealed record ActivityLogEntry
 public sealed class AppSettings
 {
     // General
+    public int SettingsSchemaVersion { get; set; } = 2;
     public bool LaunchOnWindowsSignIn { get; set; } = false;
     public bool MinimizeToSystemTray { get; set; } = true;
     public bool EnableNotifications { get; set; } = true;
@@ -37,7 +38,7 @@ public sealed class AppSettings
     public int InternetConnectionTimeoutSeconds { get; set; } = 15;
     public bool InternetAutoReconnectEnabled { get; set; } = true;
     public bool AutoConnectOnStartup { get; set; } = false;
-    public bool RemoteAuthorizationEnabled { get; set; } = false;
+    public bool RemoteAuthorizationEnabled { get; set; } = true;
     public bool PreferBackgroundServiceConnection { get; set; } = false;
 
     // Bluetooth (optional secondary transport)
@@ -130,6 +131,12 @@ public sealed record VerificationOutcome
 {
     public const string VerifiedUnlockPendingMessage =
         "AUTHORIZATION VERIFIED — WINDOWS UNLOCK NOT IMPLEMENTED";
+
+    public const string LockedVerifiedMessage =
+        "PhoneKey authorization verified — Windows remains locked.";
+
+    public const string UnlockedVerifiedMessage =
+        "PhoneKey authorization verified — Windows unlock integration is not implemented.";
 
     public const string SimulatedVerifiedMessage =
         "DEVELOPMENT SIMULATION — AUTHORIZATION VERIFIED (NOT REAL PHONE AUTHENTICATION — WINDOWS UNLOCK NOT IMPLEMENTED)";

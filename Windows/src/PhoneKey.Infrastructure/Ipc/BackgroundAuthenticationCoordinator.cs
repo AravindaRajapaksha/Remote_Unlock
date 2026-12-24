@@ -48,6 +48,7 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
     private readonly ISystemInfoProvider _systemInfo;
     private readonly IActivityHistoryStore _activityHistory;
     private readonly IClock _clock;
+    private readonly IWindowsSessionStateMonitor? _sessionStateMonitor;
     private readonly ILogger<BackgroundAuthenticationCoordinator>? _logger;
     private readonly DateTimeOffset _startedAtUtc;
 
@@ -68,7 +69,8 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
         ISystemInfoProvider systemInfo,
         IActivityHistoryStore activityHistory,
         IClock clock,
-        ILogger<BackgroundAuthenticationCoordinator>? logger = null)
+        ILogger<BackgroundAuthenticationCoordinator>? logger = null,
+        IWindowsSessionStateMonitor? sessionStateMonitor = null)
     {
         _authorizer = authorizer ?? throw new ArgumentNullException(nameof(authorizer));
         _internetManager = internetManager ?? throw new ArgumentNullException(nameof(internetManager));
@@ -81,6 +83,7 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
         _activityHistory = activityHistory ?? throw new ArgumentNullException(nameof(activityHistory));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _logger = logger;
+        _sessionStateMonitor = sessionStateMonitor;
         _startedAtUtc = _clock.UtcNow;
 
         _internetManager.RemoteAuthWorkflowChanged += OnRemoteAuthWorkflowChanged;
@@ -193,6 +196,8 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
         var wf = _internetManager.CurrentRemoteAuthWorkflow;
         var lastCompleted = _authEngine.LastCompletedChallenge;
         var lastOutcome = wf.LastOutcome ?? _authEngine.LastOutcome;
+        var winSession = _sessionStateMonitor?.CurrentState;
+        int currentProcessSessionId = Process.GetCurrentProcess().SessionId;
 
         return IpcResponseEnvelope.SuccessStatus(new IpcServiceStatusPayload
         {
@@ -200,7 +205,10 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
             StartedAtUtc = _startedAtUtc,
             StatusCapturedAtUtc = _clock.UtcNow,
             ApplicationVersion = sys.ApplicationVersion,
-            ServiceSessionId = Process.GetCurrentProcess().SessionId,
+            ServiceSessionId = currentProcessSessionId,
+            WindowsSessionState = winSession?.WireState ?? WindowsSessionLockStateWire.Unknown,
+            WindowsSessionStateUpdatedAtUtc = winSession?.ObservedAtUtc,
+            HostingMode = currentProcessSessionId == 0 ? "WindowsService" : "Console",
             InternetState = net.State.ToString(),
             ServerBaseUrl = net.ServerBaseUrl,
             IsServerReachable = net.IsServerReachable,

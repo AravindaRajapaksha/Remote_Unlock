@@ -24,6 +24,7 @@ import com.nuranova.phonekey.model.PairingQrData;
 import com.nuranova.phonekey.model.RemoteAuthState;
 import com.nuranova.phonekey.model.ServerHealthStatus;
 import com.nuranova.phonekey.model.TrustedLocalServerIdentity;
+import com.nuranova.phonekey.model.WindowsSessionState;
 import com.nuranova.phonekey.notifications.PhoneKeyNotificationHelper;
 import com.nuranova.phonekey.protocol.Base64Compat;
 import com.nuranova.phonekey.protocol.ChallengePayloadCodec;
@@ -282,6 +283,8 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
     private final AtomicLong attemptGeneration = new AtomicLong(0L);
     private final AtomicBoolean shutdownRequested = new AtomicBoolean(false);
     private final Map<String, PairingQrData> pendingPairingsById = new HashMap<>();
+    private final Map<String, WindowsSessionState> latestSessionStateByDeviceId = new HashMap<>();
+    private final Map<String, String> latestSessionUpdatedAtByDeviceId = new HashMap<>();
 
     @Nullable private ScheduledFuture<?> reconnectFuture;
     @Nullable private ScheduledFuture<?> sessionRotationFuture;
@@ -986,6 +989,32 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
     @NonNull public SettingsRepository getSettingsRepository() { return settingsRepository; }
     @NonNull public TrustedComputerStore getTrustedComputerStore() { return trustedComputerStore; }
     @NonNull public TrustedLocalServerStore getTrustedLocalServerStore() { return trustedLocalServerStore; }
+
+    /**
+     * Returns a truthful, user-facing description of the active transport encryption and trust model.
+     */
+    @NonNull
+    public String getConnectionSecuritySummary() {
+        ConnectionSnapshot snap = currentSnapshot;
+        AppSettings settings = settingsRepository.load();
+        if (!snap.webSocketAuthenticated) {
+            if (snap.state == ConnectionState.CERTIFICATE_TRUST_FAILED) {
+                return "Blocked (TLS Certificate / SPKI Pin Mismatch)";
+            }
+            return "Disconnected (" + snap.state.getDisplayLabel() + ")";
+        }
+        if (settings.getConnectionProfile() == ConnectionProfile.LOCAL_WIFI) {
+            TrustedLocalServerIdentity pinned = trustedLocalServerStore.load();
+            return pinned != null
+                    ? "Encrypted Local Wi-Fi (HTTPS/WSS · SPKI Pin Verified)"
+                    : "Local Wi-Fi (Unpinned)";
+        }
+        if (settings.getConnectionProfile() == ConnectionProfile.USB_DEVELOPMENT
+                && settings.isAllowDebugLoopbackHttp()) {
+            return "Debug USB Loopback (ADB Reverse · Dev Only)";
+        }
+        return "Encrypted Public Internet (HTTPS/WSS · OS CA Validated)";
+    }
 
     /**
      * Resolves a strict pinned local TLS bundle ONLY when Local Wi-Fi Mode is active, the host
@@ -2587,6 +2616,12 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             boolean revoked,
             @Nullable String lastSeenAtUtc
     ) {
+        if (!online || revoked) {
+            synchronized (latestSessionStateByDeviceId) {
+                latestSessionStateByDeviceId.put(deviceId, WindowsSessionState.UNKNOWN);
+                latestSessionUpdatedAtByDeviceId.remove(deviceId);
+            }
+        }
         List<PairedComputer> current = computersLiveData.getValue();
         List<PairedComputer> updated = new ArrayList<>(current != null ? current : trustedComputerStore.getAll());
         boolean changed = false;
@@ -2602,6 +2637,57 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             computersLiveData.postValue(updated);
             updateConnectionCounts(updated);
             updateBaselineAuthState(updated);
+        }
+    }
+
+    @Override
+    public void onWindowsSessionStateUpdate(
+            @NonNull String deviceId,
+            @NonNull String sessionStateWire,
+            @Nullable String observedAtUtc
+    ) {
+        WindowsSessionState parsedState = WindowsSessionState.fromWire(sessionStateWire);
+        String ts = observedAtUtc != null && !observedAtUtc.trim().isEmpty()
+                ? observedAtUtc.trim()
+                : IsoTimestampParser.formatUtcIso(System.currentTimeMillis());
+
+        WindowsSessionState prev;
+        synchronized (latestSessionStateByDeviceId) {
+            prev = latestSessionStateByDeviceId.put(deviceId, parsedState);
+            latestSessionUpdatedAtByDeviceId.put(deviceId, ts);
+        }
+
+        List<PairedComputer> current = computersLiveData.getValue();
+        List<PairedComputer> updated = new ArrayList<>(current != null ? current : trustedComputerStore.getAll());
+        String matchedName = null;
+        boolean changed = false;
+        for (int i = 0; i < updated.size(); i++) {
+            PairedComputer pc = updated.get(i);
+            if (pc.getDeviceId().equals(deviceId)) {
+                PairedComputer nextPc = pc.withWindowsSessionState(parsedState, ts);
+                if (!nextPc.isOnline() && parsedState != WindowsSessionState.UNKNOWN) {
+                    nextPc = nextPc.withOnline(true, ts).withWindowsSessionState(parsedState, ts);
+                }
+                updated.set(i, nextPc);
+                matchedName = pc.getDisplayName();
+                changed = true;
+                break;
+            }
+        }
+
+        if (changed) {
+            computersLiveData.postValue(updated);
+            updateConnectionCounts(updated);
+            updateBaselineAuthState(updated);
+            if (prev != parsedState && matchedName != null) {
+                recordActivity(
+                        ActivityLogItem.Category.INTERNET,
+                        ActivityLogItem.Outcome.INFO,
+                        "Windows Session " + parsedState.getDisplayLabel(),
+                        matchedName + " reported Windows session state: " + parsedState.getDisplayLabel() + ".",
+                        matchedName
+                );
+            }
         }
     }
 
@@ -2721,15 +2807,17 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
         String pcName = pc != null ? pc.getDisplayName() : "Windows";
 
         if (verified) {
-            lastAuthResultSummary = ProtocolConstants.VERIFIED_STATUS_HEADLINE
-                    + " " + ProtocolConstants.WINDOWS_UNLOCK_NOT_IMPLEMENTED;
+            String authoritativeMessage = (message != null && !message.trim().isEmpty())
+                    ? message.trim()
+                    : ProtocolConstants.VERIFIED_STATUS_HEADLINE;
+            lastAuthResultSummary = authoritativeMessage;
             postAuthState(RemoteAuthState.AUTHORIZATION_VERIFIED, pc, null,
                     ProtocolConstants.VERIFIED_STATUS_HEADLINE,
-                    ProtocolConstants.WINDOWS_UNLOCK_NOT_IMPLEMENTED + "\n(" + pcName + ": " + status + ")",
+                    authoritativeMessage + "\n(" + pcName + ": " + status + ")",
                     true);
             recordActivity(ActivityLogItem.Category.AUTHENTICATION, ActivityLogItem.Outcome.SUCCESS,
                     "Authorization Verified",
-                    pcName + " independently verified ECDSA P-256 signature. " + ProtocolConstants.WINDOWS_UNLOCK_NOT_IMPLEMENTED,
+                    pcName + ": " + authoritativeMessage,
                     pcName);
         } else {
             lastAuthResultSummary = "Rejected (" + status + "): " + message;
@@ -2832,15 +2920,22 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
     private void emitChallengeSignRequest(@NonNull AuthChallenge challenge) {
         PairedComputer trusted = trustedComputerStore.getById(challenge.getLaptopDeviceId());
         String pcName = trusted != null ? trusted.getDisplayName() : challenge.getLaptopDeviceId();
+        WindowsSessionState sessionState;
+        synchronized (latestSessionStateByDeviceId) {
+            sessionState = latestSessionStateByDeviceId.get(challenge.getLaptopDeviceId());
+        }
+        String sessionSuffix = sessionState != null && sessionState != WindowsSessionState.UNKNOWN
+                ? " • Windows: " + sessionState.getDisplayLabel()
+                : "";
         byte[] canonicalBytes = ChallengePayloadCodec.encodeCanonicalSignableBytes(challenge);
 
         biometricRequestLiveData.postValue(new PendingBiometricSignRequest(
                 challenge.getChallengeId(),
                 PendingBiometricSignRequest.OperationType.AUTH_CHALLENGE,
-                "Authorize " + pcName,
-                "Purpose: " + challenge.getPurpose(),
+                "Authenticate " + pcName,
+                "Purpose: " + challenge.getPurpose() + sessionSuffix,
                 "Verify your fingerprint to sign the fresh single-use cryptographic challenge from "
-                        + pcName + ". (Windows unlock integration is not implemented.)",
+                        + pcName + ". Windows remains locked after verification.",
                 canonicalBytes,
                 challenge,
                 null,
@@ -3045,16 +3140,38 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             PhoneKeyApiClient.ServerDeviceRecord r = windowsById.get(local.getDeviceId());
             if (r != null) {
                 boolean keyMatches = local.getPublicKeyFingerprint().equalsIgnoreCase(r.publicKeyFingerprint);
+                boolean isOnline = r.isOnline && keyMatches && !r.isRevoked && serverPairedIds.contains(local.getDeviceId());
+                WindowsSessionState sessionState = WindowsSessionState.UNKNOWN;
+                String sessionUpdatedAt = null;
+                if (isOnline) {
+                    WindowsSessionState fromRest = WindowsSessionState.fromWire(r.windowsSessionState);
+                    synchronized (latestSessionStateByDeviceId) {
+                        WindowsSessionState fromWs = latestSessionStateByDeviceId.get(local.getDeviceId());
+                        if (fromRest != WindowsSessionState.UNKNOWN) {
+                            sessionState = fromRest;
+                            sessionUpdatedAt = r.windowsSessionStateUpdatedAtUtc;
+                            latestSessionStateByDeviceId.put(local.getDeviceId(), fromRest);
+                            if (sessionUpdatedAt != null) {
+                                latestSessionUpdatedAtByDeviceId.put(local.getDeviceId(), sessionUpdatedAt);
+                            }
+                        } else if (fromWs != null) {
+                            sessionState = fromWs;
+                            sessionUpdatedAt = latestSessionUpdatedAtByDeviceId.get(local.getDeviceId());
+                        }
+                    }
+                }
                 merged.add(new PairedComputer(
                         local.getDeviceId(),
                         r.displayName,
                         local.getPublicKeyFingerprint(),
                         r.isEnabled && keyMatches,
                         r.isRevoked || !keyMatches,
-                        r.isOnline && keyMatches && !r.isRevoked && serverPairedIds.contains(local.getDeviceId()),
+                        isOnline,
                         true,
                         r.lastSeenAtUtc,
-                        local.getPairedAtUtc()
+                        local.getPairedAtUtc(),
+                        sessionState,
+                        sessionUpdatedAt
                 ));
             } else {
                 merged.add(local.withOnline(false, local.getLastSeenAtUtc()));

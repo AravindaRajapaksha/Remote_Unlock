@@ -19,6 +19,7 @@ public static class WsMessageTypes
     public const string Heartbeat = "HEARTBEAT";
     public const string HeartbeatAck = "HEARTBEAT_ACK";
     public const string DeviceStatus = "DEVICE_STATUS";
+    public const string WindowsSessionState = "WINDOWS_SESSION_STATE";
     public const string PairingNotification = "PAIRING_NOTIFICATION";
     public const string AuthSessionRequest = "AUTH_SESSION_REQUEST";
     public const string AuthChallenge = "AUTH_CHALLENGE";
@@ -35,6 +36,7 @@ public static class WsMessageTypes
         SessionRefreshAck,
         HeartbeatAck,
         DeviceStatus,
+        WindowsSessionState,
         PairingNotification,
         AuthSessionRequest,
         AuthChallenge,

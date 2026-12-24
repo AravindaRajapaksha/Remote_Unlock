@@ -24,6 +24,13 @@ export const authPurposeSchema = z.enum([
   'DEVELOPMENT_SIMULATION',
 ]);
 
+export const windowsSessionStateSchema = z.enum([
+  'LOCKED',
+  'UNLOCKED',
+  'DISCONNECTED',
+  'UNKNOWN',
+]);
+
 export const registerDeviceSchema = z.object({
   ownerKey: safeIdSchema,
   ownerDisplayName: displayNameSchema.optional(),
@@ -126,6 +133,13 @@ export const wsIncomingMessageSchema = z.discriminatedUnion('type', [
         clientTimeUtc: isoDateSchema.optional(),
       })
       .default({}),
+  }),
+  wsBaseSchema.extend({
+    type: z.literal('WINDOWS_SESSION_STATE'),
+    payload: z.object({
+      sessionState: windowsSessionStateSchema,
+      observedAtUtc: isoDateSchema.optional(),
+    }),
   }),
   wsBaseSchema.extend({
     type: z.literal('AUTH_SESSION_REQUEST'),

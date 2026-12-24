@@ -90,6 +90,8 @@ public final class PhoneKeyApiClient {
         @Nullable public final String lastSeenAtUtc;
         public final String registeredAtUtc;
         public final List<String> pairedWithDeviceIds;
+        @Nullable public final String windowsSessionState;
+        @Nullable public final String windowsSessionStateUpdatedAtUtc;
 
         public ServerDeviceRecord(
                 String deviceId,
@@ -103,6 +105,27 @@ public final class PhoneKeyApiClient {
                 String registeredAtUtc,
                 List<String> pairedWithDeviceIds
         ) {
+            this(
+                    deviceId, displayName, deviceType, publicKeyFingerprint,
+                    isEnabled, isRevoked, isOnline, lastSeenAtUtc, registeredAtUtc,
+                    pairedWithDeviceIds, null, null
+            );
+        }
+
+        public ServerDeviceRecord(
+                String deviceId,
+                String displayName,
+                String deviceType,
+                String publicKeyFingerprint,
+                boolean isEnabled,
+                boolean isRevoked,
+                boolean isOnline,
+                @Nullable String lastSeenAtUtc,
+                String registeredAtUtc,
+                List<String> pairedWithDeviceIds,
+                @Nullable String windowsSessionState,
+                @Nullable String windowsSessionStateUpdatedAtUtc
+        ) {
             this.deviceId = deviceId;
             this.displayName = displayName;
             this.deviceType = deviceType;
@@ -113,6 +136,8 @@ public final class PhoneKeyApiClient {
             this.lastSeenAtUtc = lastSeenAtUtc;
             this.registeredAtUtc = registeredAtUtc;
             this.pairedWithDeviceIds = pairedWithDeviceIds;
+            this.windowsSessionState = windowsSessionState;
+            this.windowsSessionStateUpdatedAtUtc = windowsSessionStateUpdatedAtUtc;
         }
     }
 
@@ -380,7 +405,9 @@ public final class PhoneKeyApiClient {
                         d.optBoolean("isOnline", false),
                         d.has("lastSeenAtUtc") && !d.isNull("lastSeenAtUtc") ? d.optString("lastSeenAtUtc") : null,
                         d.optString("registeredAtUtc", ""),
-                        pairedIds
+                        pairedIds,
+                        d.has("windowsSessionState") && !d.isNull("windowsSessionState") ? d.optString("windowsSessionState") : null,
+                        d.has("windowsSessionStateUpdatedAtUtc") && !d.isNull("windowsSessionStateUpdatedAtUtc") ? d.optString("windowsSessionStateUpdatedAtUtc") : null
                 ));
             }
             return result;

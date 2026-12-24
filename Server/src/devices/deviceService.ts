@@ -1,7 +1,7 @@
 import type { DeviceType, PrismaClient } from '@prisma/client';
 import type { AppConfig } from '../config/env.js';
 import type { AuthenticatedDeviceContext } from '../middleware/authMiddleware.js';
-import { PROTOCOL_CONSTANTS } from '../models/protocol.js';
+import { PROTOCOL_CONSTANTS, type WindowsSessionStateWire } from '../models/protocol.js';
 import { encodeProofOfPossessionPayload } from '../security/challengeCodec.js';
 import {
   validateP256PublicKeySpki,
@@ -25,6 +25,8 @@ export interface DeviceSummaryDto {
   lastSeenAtUtc: string | null;
   registeredAtUtc: string;
   isOnline: boolean;
+  windowsSessionState?: WindowsSessionStateWire;
+  windowsSessionStateUpdatedAtUtc?: string | null;
   pairedWithDeviceIds: string[];
 }
 
@@ -208,6 +210,10 @@ export class DeviceService {
   async listDevices(
     context: AuthenticatedDeviceContext,
     isOnlineFn: (deviceId: string) => boolean,
+    getWindowsSessionStateFn?: (deviceId: string) => {
+      sessionState: WindowsSessionStateWire;
+      updatedAtUtc: string | null;
+    },
   ): Promise<DeviceSummaryDto[]> {
     const devices = await this.prisma.device.findMany({
       where: { ownerId: context.owner.id },
@@ -224,24 +230,36 @@ export class DeviceService {
       },
     });
 
-    return devices.map((d) => ({
-      deviceId: d.deviceId,
-      displayName: d.displayName,
-      deviceType: d.deviceType,
-      publicKeyAlgorithm: d.publicKeyAlgorithm,
-      publicKeyFormat: d.publicKeyFormat,
-      publicKeyFingerprint: d.publicKeyFingerprint,
-      isEnabled: d.isEnabled,
-      isRevoked: d.revokedAt !== null,
-      revokedAtUtc: d.revokedAt?.toISOString() ?? null,
-      lastSeenAtUtc: d.lastSeenAt?.toISOString() ?? null,
-      registeredAtUtc: d.createdAt.toISOString(),
-      isOnline: isOnlineFn(d.deviceId),
-      pairedWithDeviceIds: [
-        ...d.windowsLinks.map((l) => l.androidDevice.deviceId),
-        ...d.androidLinks.map((l) => l.windowsDevice.deviceId),
-      ],
-    }));
+    return devices.map((d) => {
+      const wsSession =
+        d.deviceType === 'WINDOWS' && getWindowsSessionStateFn
+          ? getWindowsSessionStateFn(d.deviceId)
+          : undefined;
+      return {
+        deviceId: d.deviceId,
+        displayName: d.displayName,
+        deviceType: d.deviceType,
+        publicKeyAlgorithm: d.publicKeyAlgorithm,
+        publicKeyFormat: d.publicKeyFormat,
+        publicKeyFingerprint: d.publicKeyFingerprint,
+        isEnabled: d.isEnabled,
+        isRevoked: d.revokedAt !== null,
+        revokedAtUtc: d.revokedAt?.toISOString() ?? null,
+        lastSeenAtUtc: d.lastSeenAt?.toISOString() ?? null,
+        registeredAtUtc: d.createdAt.toISOString(),
+        isOnline: isOnlineFn(d.deviceId),
+        ...(wsSession
+          ? {
+              windowsSessionState: wsSession.sessionState,
+              windowsSessionStateUpdatedAtUtc: wsSession.updatedAtUtc,
+            }
+          : {}),
+        pairedWithDeviceIds: [
+          ...d.windowsLinks.map((l) => l.androidDevice.deviceId),
+          ...d.androidLinks.map((l) => l.windowsDevice.deviceId),
+        ],
+      };
+    });
   }
 
   async updateDevice(

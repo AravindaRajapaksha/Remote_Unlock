@@ -56,6 +56,7 @@ public final class ProtocolConstants {
     public static final String WS_HEARTBEAT = "HEARTBEAT";
     public static final String WS_HEARTBEAT_ACK = "HEARTBEAT_ACK";
     public static final String WS_DEVICE_STATUS = "DEVICE_STATUS";
+    public static final String WS_WINDOWS_SESSION_STATE = "WINDOWS_SESSION_STATE";
     public static final String WS_PAIRING_NOTIFICATION = "PAIRING_NOTIFICATION";
     public static final String WS_AUTH_SESSION_REQUEST = "AUTH_SESSION_REQUEST";
     public static final String WS_AUTH_CHALLENGE = "AUTH_CHALLENGE";
@@ -72,6 +73,7 @@ public final class ProtocolConstants {
                     WS_SESSION_REFRESH_ACK,
                     WS_HEARTBEAT_ACK,
                     WS_DEVICE_STATUS,
+                    WS_WINDOWS_SESSION_STATE,
                     WS_PAIRING_NOTIFICATION,
                     WS_AUTH_SESSION_REQUEST,
                     WS_AUTH_CHALLENGE,
@@ -83,6 +85,6 @@ public final class ProtocolConstants {
             ))
     );
 
-    public static final String VERIFIED_STATUS_HEADLINE = "Fingerprint authorization verified.";
-    public static final String WINDOWS_UNLOCK_NOT_IMPLEMENTED = "Windows unlock integration is not implemented.";
+    public static final String VERIFIED_STATUS_HEADLINE = "PhoneKey authorization verified — Windows remains locked.";
+    public static final String WINDOWS_UNLOCK_NOT_IMPLEMENTED = "Windows unlock integration is not implemented (Windows remains locked).";
 }

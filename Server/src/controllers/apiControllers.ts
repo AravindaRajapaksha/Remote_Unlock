@@ -3,7 +3,7 @@ import type { Request, Response } from 'express';
 import type { AuthRelayService } from '../authentication/authRelayService.js';
 import type { AppConfig } from '../config/env.js';
 import type { DeviceService } from '../devices/deviceService.js';
-import { PROTOCOL_CONSTANTS } from '../models/protocol.js';
+import { PROTOCOL_CONSTANTS, type WindowsSessionStateWire } from '../models/protocol.js';
 import type { LocalWifiRuntimeInfo } from '../network/lanNetworkInfo.js';
 import type { PairingService } from '../pairing/pairingService.js';
 import type { ActivityService } from '../services/activityService.js';
@@ -32,6 +32,10 @@ export interface ApiControllerDeps {
   activityService: ActivityService;
   enrollmentTokenService: EnrollmentTokenService;
   isDeviceOnline: (deviceId: string) => boolean;
+  getWindowsSessionState?: (deviceId: string) => {
+    sessionState: WindowsSessionStateWire;
+    updatedAtUtc: string | null;
+  };
   getWsConnectionCount: () => number;
   getLocalWifiInfo: () => LocalWifiRuntimeInfo | null;
   startedAtMs: number;
@@ -188,7 +192,11 @@ export function createApiControllers(deps: ApiControllerDeps) {
 
     listDevices: async (req: Request, res: Response): Promise<void> => {
       if (!req.authContext) throw unauthorized('UNAUTHENTICATED', 'Authentication required.');
-      const devices = await deps.deviceService.listDevices(req.authContext, deps.isDeviceOnline);
+      const devices = await deps.deviceService.listDevices(
+        req.authContext,
+        deps.isDeviceOnline,
+        deps.getWindowsSessionState,
+      );
       res.status(200).json({ devices });
     },
 

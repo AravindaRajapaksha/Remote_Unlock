@@ -40,6 +40,7 @@ public sealed class PhoneKeyBackgroundWorker : BackgroundService
     private readonly IActivityHistoryStore _activityHistory;
     private readonly IInternetConnectionManager _internetManager;
     private readonly IConnectionOwnershipCoordinator _ownershipCoordinator;
+    private readonly IWindowsSessionStateMonitor? _sessionStateMonitor;
     private readonly ReconnectBackoffPolicy _retryPolicy = new(
         baseDelay: TimeSpan.FromSeconds(2),
         maxDelay: TimeSpan.FromSeconds(30),
@@ -56,7 +57,8 @@ public sealed class PhoneKeyBackgroundWorker : BackgroundService
         ChallengeManager challengeManager,
         IActivityHistoryStore activityHistory,
         IInternetConnectionManager internetManager,
-        IConnectionOwnershipCoordinator ownershipCoordinator)
+        IConnectionOwnershipCoordinator ownershipCoordinator,
+        IWindowsSessionStateMonitor? sessionStateMonitor = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _systemInfo = systemInfo ?? throw new ArgumentNullException(nameof(systemInfo));
@@ -67,6 +69,7 @@ public sealed class PhoneKeyBackgroundWorker : BackgroundService
         _activityHistory = activityHistory ?? throw new ArgumentNullException(nameof(activityHistory));
         _internetManager = internetManager ?? throw new ArgumentNullException(nameof(internetManager));
         _ownershipCoordinator = ownershipCoordinator ?? throw new ArgumentNullException(nameof(ownershipCoordinator));
+        _sessionStateMonitor = sessionStateMonitor;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -86,6 +89,17 @@ public sealed class PhoneKeyBackgroundWorker : BackgroundService
         }
 
         _logger.LogInformation("Windows unlock integration status: NOT IMPLEMENTED (windowsUnlockAuthority=false; credential bypass strictly prohibited).");
+
+        _sessionStateMonitor?.Start();
+        var initialSession = _sessionStateMonitor?.CurrentState;
+        if (initialSession is not null)
+        {
+            _logger.LogInformation(
+                "Windows session monitor active | State={SessionState} | ConsoleSessionId={ConsoleId} | Source={Source}",
+                initialSession.WireState,
+                initialSession.ActiveConsoleSessionId?.ToString() ?? "none",
+                initialSession.Source);
+        }
 
         try
         {
@@ -139,6 +153,14 @@ public sealed class PhoneKeyBackgroundWorker : BackgroundService
         finally
         {
             _logger.LogInformation("PhoneKey Background Service shutting down; disconnecting relay and releasing exclusive ownership...");
+            try
+            {
+                _sessionStateMonitor?.Stop();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Non-fatal error stopping Windows session state monitor on shutdown.");
+            }
             try
             {
                 await _internetManager.DisconnectAsync(CancellationToken.None);
@@ -282,13 +304,16 @@ public sealed class PhoneKeyBackgroundWorker : BackgroundService
         var capability = await _scanner.GetCapabilityStatusAsync(stoppingToken);
         var netSnap = _internetManager.CurrentSnapshot;
 
+        var sessionSnap = _sessionStateMonitor?.RefreshNow();
+
         // Explicitly distinguish HTTP reachability from Authenticated WebSocket connectivity & ownership
         _logger.LogInformation(
-            "Health heartbeat | HttpServerReachable={HttpReachable} | WebSocketAuthenticated={WsAuth} | RelayState={RelayState} | Owner={Owner} | DeviceId={DeviceId} | Paired={Paired} (Online={Online}) | Bluetooth={BtSummary} | ActiveChallenges={ActiveCount}",
+            "Health heartbeat | HttpServerReachable={HttpReachable} | WebSocketAuthenticated={WsAuth} | RelayState={RelayState} | Owner={Owner} | WindowsSession={WinSession} | DeviceId={DeviceId} | Paired={Paired} (Online={Online}) | Bluetooth={BtSummary} | ActiveChallenges={ActiveCount}",
             netSnap.IsServerReachable,
             netSnap.IsWebSocketAuthenticated,
             netSnap.State,
             netSnap.IsConnectionOwner,
+            sessionSnap?.WireState ?? WindowsSessionLockStateWire.Unknown,
             netSnap.WindowsIdentity?.DeviceId ?? "unregistered",
             netSnap.PairedSmartphoneIds.Count,
             netSnap.OnlinePairedSmartphoneIds.Count,

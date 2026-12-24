@@ -39,6 +39,61 @@ public enum IpcClientRole
 }
 
 /// <summary>
+/// Authoritative Windows interactive session lock state detected via documented Win32 WTS APIs
+/// (<c>WTSQuerySessionInformation(WTSSessionInfoEx)</c>), <c>ServiceBase.OnSessionChange</c>,
+/// and <c>SystemEvents.SessionSwitch</c>.
+/// </summary>
+public enum WindowsSessionLockState
+{
+    Unknown = 0,
+    Unlocked = 1,
+    Locked = 2,
+    Disconnected = 3
+}
+
+public static class WindowsSessionLockStateWire
+{
+    public const string Locked = "LOCKED";
+    public const string Unlocked = "UNLOCKED";
+    public const string Disconnected = "DISCONNECTED";
+    public const string Unknown = "UNKNOWN";
+
+    public static string ToWire(WindowsSessionLockState state) => state switch
+    {
+        WindowsSessionLockState.Locked => Locked,
+        WindowsSessionLockState.Unlocked => Unlocked,
+        WindowsSessionLockState.Disconnected => Disconnected,
+        _ => Unknown
+    };
+
+    public static WindowsSessionLockState FromWire(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return WindowsSessionLockState.Unknown;
+        }
+
+        return value.Trim().ToUpperInvariant() switch
+        {
+            Locked => WindowsSessionLockState.Locked,
+            Unlocked => WindowsSessionLockState.Unlocked,
+            Disconnected => WindowsSessionLockState.Disconnected,
+            _ => WindowsSessionLockState.Unknown
+        };
+    }
+}
+
+public sealed record WindowsSessionStateSnapshot
+{
+    public required WindowsSessionLockState State { get; init; }
+    public string WireState => WindowsSessionLockStateWire.ToWire(State);
+    public int? ActiveConsoleSessionId { get; init; }
+    public bool IsServiceRunningInSessionZero { get; init; }
+    public string Source { get; init; } = "WTSSessionInfoEx";
+    public DateTimeOffset ObservedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+}
+
+/// <summary>
 /// Explicit operating mode of the PhoneKey Desktop application so the UI never conflates
 /// local direct relay ownership with Background Service IPC control mode.
 /// </summary>
@@ -179,8 +234,11 @@ public sealed record IpcServiceStatusPayload
     public string? LastVerificationStatus { get; init; }
     public string? LastVerificationMessage { get; init; }
     public DateTimeOffset? LastVerificationAtUtc { get; init; }
+    public string WindowsSessionState { get; init; } = WindowsSessionLockStateWire.Unknown;
+    public DateTimeOffset? WindowsSessionStateUpdatedAtUtc { get; init; }
+    public string HostingMode { get; init; } = "Console";
 
-    // Always false in Phase 07: server and IPC never act as a Windows logon bypass authority.
+    // Always false in Phase 07/08B: server and IPC never act as a Windows logon bypass authority.
     public bool WindowsUnlockImplemented => false;
     public bool WindowsUnlockAuthority => false;
 }

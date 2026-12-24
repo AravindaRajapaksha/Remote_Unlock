@@ -16,8 +16,14 @@ import com.nuranova.phonekey.R;
 import com.nuranova.phonekey.auth.BiometricAvailability;
 import com.nuranova.phonekey.databinding.FragmentDashboardBinding;
 import com.nuranova.phonekey.model.ConnectionState;
+import com.nuranova.phonekey.model.PairedComputer;
+import com.nuranova.phonekey.model.WindowsSessionState;
 import com.nuranova.phonekey.network.PhoneKeyConnectionManager;
+import com.nuranova.phonekey.protocol.IsoTimestampParser;
+import com.nuranova.phonekey.protocol.ProtocolConstants;
 import com.nuranova.phonekey.utils.DeviceUtils;
+
+import java.util.List;
 
 /**
  * PhoneKey Dashboard displaying branding, backend connection status, Android registration,
@@ -26,6 +32,8 @@ import com.nuranova.phonekey.utils.DeviceUtils;
 public final class DashboardFragment extends Fragment {
 
     private FragmentDashboardBinding binding;
+    private PhoneKeyConnectionManager mgr;
+    @Nullable private PairedComputer selectedComputerCache;
 
     @Nullable
     @Override
@@ -43,9 +51,20 @@ public final class DashboardFragment extends Fragment {
         super.onViewCreated(view, savedInstanceState);
 
         MainActivity host = (MainActivity) requireActivity();
-        PhoneKeyConnectionManager mgr = ((PhoneKeyApplication) host.getApplication()).getConnectionManager();
+        mgr = ((PhoneKeyApplication) host.getApplication()).getConnectionManager();
 
         binding.tvAppVersion.setText(DeviceUtils.getFormattedAppVersion(requireContext()) + " • Nuranova Solutions");
+
+        binding.btnDashAuthenticatePc.setOnClickListener(v -> {
+            PairedComputer target = selectedComputerCache;
+            if (target != null && target.isLocallyPinned() && target.isOnline() && target.isEnabled() && !target.isRevoked()) {
+                mgr.selectComputer(target.getDeviceId());
+                host.navigateToTab("auth");
+                mgr.requestAuthenticationForSelectedComputer(ProtocolConstants.PURPOSE_WORKSTATION_UNLOCK);
+            } else {
+                host.navigateToTab("computers");
+            }
+        });
 
         binding.btnQuickConnect.setOnClickListener(v -> {
             PhoneKeyConnectionManager.ConnectionSnapshot snap = mgr.getCurrentConnectionSnapshot();
@@ -66,7 +85,11 @@ public final class DashboardFragment extends Fragment {
         binding.btnQuickComputers.setOnClickListener(v -> host.navigateToTab("computers"));
         binding.btnAuthenticate.setOnClickListener(v -> host.runLocalBiometricSelfTest());
 
-        mgr.getConnectionState().observe(getViewLifecycleOwner(), this::renderConnection);
+        mgr.getConnectionState().observe(getViewLifecycleOwner(), snap -> {
+            renderConnection(snap);
+            renderPairedComputerCard(mgr.getPairedComputers().getValue());
+        });
+        mgr.getPairedComputers().observe(getViewLifecycleOwner(), this::renderPairedComputerCard);
         mgr.getRemoteAuthState().observe(getViewLifecycleOwner(), snap -> {
             if (binding != null) {
                 binding.tvDashLastRemoteResult.setText("Remote Auth: " + snap.lastResultSummary);
@@ -113,6 +136,94 @@ public final class DashboardFragment extends Fragment {
         } else {
             binding.btnQuickConnect.setText("Connect Server");
         }
+    }
+
+    private void renderPairedComputerCard(@Nullable List<PairedComputer> computers) {
+        if (binding == null || mgr == null) return;
+
+        PairedComputer target = null;
+        if (computers != null && !computers.isEmpty()) {
+            String selectedId = mgr.getTrustedComputerStore().getSelectedComputerId();
+            if (selectedId != null) {
+                for (PairedComputer pc : computers) {
+                    if (selectedId.equals(pc.getDeviceId())) {
+                        target = pc;
+                        break;
+                    }
+                }
+            }
+            if (target == null) {
+                target = computers.get(0);
+            }
+        }
+        selectedComputerCache = target;
+
+        PhoneKeyConnectionManager.ConnectionSnapshot conn = mgr.getCurrentConnectionSnapshot();
+        binding.tvDashPcSecurityStatus.setText("Connection Security: " + mgr.getConnectionSecuritySummary());
+
+        if (target == null) {
+            binding.tvDashPcName.setText("No Paired Computer");
+            binding.tvDashPcOnlineBadge.setText("Unpaired");
+            binding.tvDashPcOnlineBadge.setTextColor(ContextCompat.getColor(requireContext(), R.color.text_secondary));
+            binding.tvDashPcSessionState.setText("Windows Session: Unknown");
+            binding.tvDashPcSessionState.setTextColor(ContextCompat.getColor(requireContext(), R.color.text_secondary));
+            binding.tvDashPcLastComm.setText("Last Communication: Never");
+            binding.btnDashAuthenticatePc.setEnabled(false);
+            binding.btnDashAuthenticatePc.setAlpha(0.45f);
+            return;
+        }
+
+        binding.tvDashPcName.setText(target.getDisplayName());
+        String onlineBadge = target.isRevoked() ? "Revoked" : (target.isOnline() ? "Online" : "Offline");
+        binding.tvDashPcOnlineBadge.setText(onlineBadge);
+        binding.tvDashPcOnlineBadge.setTextColor(ContextCompat.getColor(
+                requireContext(),
+                target.isRevoked() ? R.color.state_error : (target.isOnline() ? R.color.state_success : R.color.text_secondary)
+        ));
+
+        WindowsSessionState sessionState = target.isOnline() ? target.getWindowsSessionState() : WindowsSessionState.UNKNOWN;
+        binding.tvDashPcSessionState.setText("Windows Session: " + sessionState.getDisplayLabel());
+        int sessionColorRes;
+        if (sessionState == WindowsSessionState.LOCKED) {
+            sessionColorRes = R.color.state_warning;
+        } else if (sessionState == WindowsSessionState.UNLOCKED) {
+            sessionColorRes = R.color.state_success;
+        } else {
+            sessionColorRes = R.color.text_secondary;
+        }
+        binding.tvDashPcSessionState.setTextColor(ContextCompat.getColor(requireContext(), sessionColorRes));
+
+        String lastComm = formatLastCommunication(target, conn);
+        binding.tvDashPcLastComm.setText("Last Communication: " + lastComm);
+
+        boolean canAuth = conn.webSocketAuthenticated
+                && target.isLocallyPinned()
+                && target.isOnline()
+                && target.isEnabled()
+                && !target.isRevoked();
+        binding.btnDashAuthenticatePc.setEnabled(canAuth);
+        binding.btnDashAuthenticatePc.setAlpha(canAuth ? 1.0f : 0.45f);
+    }
+
+    @NonNull
+    private static String formatLastCommunication(
+            @NonNull PairedComputer pc,
+            @NonNull PhoneKeyConnectionManager.ConnectionSnapshot conn
+    ) {
+        String iso = pc.getSessionStateUpdatedAtUtc() != null
+                ? pc.getSessionStateUpdatedAtUtc()
+                : pc.getLastSeenAtUtc();
+        if (iso != null && !iso.trim().isEmpty()) {
+            try {
+                return IsoTimestampParser.formatLocalShort(IsoTimestampParser.parseToEpochMillis(iso));
+            } catch (Exception ignored) {
+                return iso;
+            }
+        }
+        if (conn.lastSuccessfulConnectionMillis != null) {
+            return IsoTimestampParser.formatLocalShort(conn.lastSuccessfulConnectionMillis);
+        }
+        return "Never";
     }
 
     private void renderLocalBiometric(@NonNull AuthUiState uiState) {

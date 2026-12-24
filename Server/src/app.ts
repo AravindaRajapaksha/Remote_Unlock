@@ -219,6 +219,7 @@ export function createPhoneKeyServer(options?: {
     activityService,
     enrollmentTokenService,
     isDeviceOnline: (deviceId) => wsHub.isDeviceOnline(deviceId),
+    getWindowsSessionState: (deviceId) => wsHub.getWindowsSessionState(deviceId),
     getWsConnectionCount: () => wsHub.getConnectionCount(),
     getLocalWifiInfo: () => localWifiRuntimeInfo,
     startedAtMs,

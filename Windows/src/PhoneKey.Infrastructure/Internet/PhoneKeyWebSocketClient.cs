@@ -287,6 +287,24 @@ public sealed class PhoneKeyWebSocketClient : IPhoneKeyWebSocketClient
         return SendBytesAsync(_socket!, bytes, cancellationToken);
     }
 
+    public Task SendWindowsSessionStateAsync(
+        WindowsSessionLockState sessionState,
+        DateTimeOffset observedAtUtc,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureAuthenticated();
+        byte[] bytes = WebSocketEnvelopeParser.SerializeOutgoing(
+            WsMessageTypes.WindowsSessionState,
+            GenerateCorrelationId("wss"),
+            new
+            {
+                sessionState = WindowsSessionLockStateWire.ToWire(sessionState),
+                observedAtUtc = observedAtUtc.ToUniversalTime().ToString("O")
+            });
+
+        return SendBytesAsync(_socket!, bytes, cancellationToken);
+    }
+
     public async Task DisconnectAsync(string reason = "Client disconnecting", CancellationToken cancellationToken = default)
     {
         if (Volatile.Read(ref _disposed) != 0)

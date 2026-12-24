@@ -6,7 +6,12 @@ import { WebSocket, WebSocketServer } from 'ws';
 import type { AuthRelayService } from '../authentication/authRelayService.js';
 import type { AppConfig } from '../config/env.js';
 import type { AuthenticatedDeviceContext } from '../middleware/authMiddleware.js';
-import { PROTOCOL_CONSTANTS, type WsEnvelope, type WsMessageType } from '../models/protocol.js';
+import {
+  PROTOCOL_CONSTANTS,
+  type WindowsSessionStateWire,
+  type WsEnvelope,
+  type WsMessageType,
+} from '../models/protocol.js';
 import { isPrivateLanOrLoopbackIp } from '../network/lanNetworkInfo.js';
 import type { PairingNotificationEvent } from '../pairing/pairingService.js';
 import { generatePrefixedId } from '../security/crypto.js';
@@ -25,6 +30,8 @@ interface ManagedClient {
   authTimeout: NodeJS.Timeout | null;
   msgWindowStartMs: number;
   msgCountInWindow: number;
+  windowsSessionState: WindowsSessionStateWire | null;
+  windowsSessionStateUpdatedAtUtc: string | null;
 }
 
 interface AuthRateBucket {
@@ -70,6 +77,24 @@ export class PhoneKeyWebSocketHub {
   isDeviceOnline(deviceId: string): boolean {
     const client = this.authenticatedByDeviceId.get(deviceId);
     return client !== undefined && client.socket.readyState === WebSocket.OPEN;
+  }
+
+  getWindowsSessionState(deviceId: string): {
+    sessionState: WindowsSessionStateWire;
+    updatedAtUtc: string | null;
+  } {
+    const client = this.authenticatedByDeviceId.get(deviceId);
+    if (
+      !client ||
+      client.socket.readyState !== WebSocket.OPEN ||
+      client.authContext?.device.deviceType !== 'WINDOWS'
+    ) {
+      return { sessionState: 'UNKNOWN', updatedAtUtc: null };
+    }
+    return {
+      sessionState: client.windowsSessionState ?? 'UNKNOWN',
+      updatedAtUtc: client.windowsSessionStateUpdatedAtUtc,
+    };
   }
 
   getConnectionCount(): number {
@@ -273,6 +298,8 @@ export class PhoneKeyWebSocketHub {
       authTimeout: null,
       msgWindowStartMs: now,
       msgCountInWindow: 0,
+      windowsSessionState: null,
+      windowsSessionStateUpdatedAtUtc: null,
     };
     this.clients.add(managed);
 
@@ -439,6 +466,10 @@ export class PhoneKeyWebSocketHub {
           });
           break;
 
+        case 'WINDOWS_SESSION_STATE':
+          await this.handleWindowsSessionState(client, msg);
+          break;
+
         case 'AUTH_SESSION_REQUEST':
           if (this.config.NODE_ENV === 'production' && msg.payload.isSimulated) {
             this.sendEnvelope(client.socket, 'ERROR', msg.correlationId, {
@@ -582,6 +613,73 @@ export class PhoneKeyWebSocketHub {
         displayName: authContext.device.displayName,
         online: true,
         lastSeenAtUtc: new Date().toISOString(),
+      });
+    }
+
+    // If an Android smartphone just authenticated, immediately push current Windows session states
+    // for any online paired Windows computers so the Android UI displays Locked/Unlocked accurately.
+    if (authContext.device.deviceType === 'ANDROID') {
+      for (const peerId of onlinePeers) {
+        const peerClient = this.authenticatedByDeviceId.get(peerId);
+        if (
+          peerClient &&
+          peerClient.authContext?.device.deviceType === 'WINDOWS' &&
+          peerClient.windowsSessionState
+        ) {
+          this.sendEnvelope(client.socket, 'WINDOWS_SESSION_STATE', generatePrefixedId('wss', 8), {
+            deviceId: peerClient.authContext.device.deviceId,
+            displayName: peerClient.authContext.device.displayName,
+            sessionState: peerClient.windowsSessionState,
+            observedAtUtc: peerClient.windowsSessionStateUpdatedAtUtc ?? new Date().toISOString(),
+          });
+        }
+      }
+    }
+  }
+
+  private async handleWindowsSessionState(
+    client: ManagedClient,
+    msg: Extract<WsIncomingMessage, { type: 'WINDOWS_SESSION_STATE' }>,
+  ): Promise<void> {
+    if (!client.authContext) {
+      return;
+    }
+    if (client.authContext.device.deviceType !== 'WINDOWS') {
+      this.sendEnvelope(client.socket, 'ERROR', msg.correlationId, {
+        code: 'WINDOWS_DEVICE_REQUIRED',
+        message: 'Only authenticated Windows computers may publish Windows session lock states.',
+      });
+      return;
+    }
+
+    const previousState = client.windowsSessionState;
+    const observedAtUtc = msg.payload.observedAtUtc ?? new Date().toISOString();
+    client.windowsSessionState = msg.payload.sessionState;
+    client.windowsSessionStateUpdatedAtUtc = observedAtUtc;
+
+    await this.prisma.device.update({
+      where: { id: client.authContext.device.id },
+      data: { lastSeenAt: new Date() },
+    });
+
+    if (previousState !== msg.payload.sessionState) {
+      await this.activity.record({
+        ownerId: client.authContext.owner.id,
+        deviceId: client.authContext.device.deviceId,
+        category: 'DEVICE',
+        outcome: 'INFO',
+        eventName: 'Windows Session State Updated',
+        description: `Windows computer '${client.authContext.device.displayName}' reported session state ${msg.payload.sessionState}.`,
+      });
+    }
+
+    const pairedPeers = await this.getActivePairedPeerDeviceIds(client.authContext.device.id);
+    for (const peerId of pairedPeers) {
+      this.sendToDevice(peerId, 'WINDOWS_SESSION_STATE', generatePrefixedId('wss', 8), {
+        deviceId: client.authContext.device.deviceId,
+        displayName: client.authContext.device.displayName,
+        sessionState: msg.payload.sessionState,
+        observedAtUtc,
       });
     }
   }
@@ -783,6 +881,7 @@ export class PhoneKeyWebSocketHub {
             deviceType: ctx.device.deviceType,
             displayName: ctx.device.displayName,
             online: false,
+            ...(ctx.device.deviceType === 'WINDOWS' ? { windowsSessionState: 'UNKNOWN' } : {}),
             lastSeenAtUtc: now.toISOString(),
           });
         }

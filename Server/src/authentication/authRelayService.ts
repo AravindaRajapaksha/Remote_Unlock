@@ -104,20 +104,38 @@ export class AuthRelayService {
     }
 
     const authSessionId = generatePrefixedId('auth', 12);
-    const expiresAt = new Date(Date.now() + this.config.AUTH_SESSION_TTL_SECONDS * 1000);
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + this.config.AUTH_SESSION_TTL_SECONDS * 1000);
 
-    await this.prisma.authSession.create({
-      data: {
-        authSessionId,
-        ownerId: androidContext.owner.id,
-        deviceLinkId: link.id,
-        windowsDeviceId: windowsDevice.id,
-        androidDeviceId: androidContext.device.id,
-        protocolVersion: PROTOCOL_CONSTANTS.CURRENT_PROTOCOL_VERSION,
-        purpose,
-        status: 'REQUESTED',
-        expiresAt,
-      },
+    await this.prisma.$transaction(async (tx) => {
+      const conflicting = await tx.authSession.findFirst({
+        where: {
+          windowsDeviceId: windowsDevice.id,
+          androidDeviceId: androidContext.device.id,
+          status: { in: ['REQUESTED', 'CHALLENGE_FORWARDED', 'RESPONSE_FORWARDED'] },
+          expiresAt: { gt: now },
+        },
+      });
+      if (conflicting) {
+        throw conflict(
+          'CONFLICTING_AUTH_SESSION',
+          'Another active authentication request is already in progress for this device pair.',
+        );
+      }
+
+      await tx.authSession.create({
+        data: {
+          authSessionId,
+          ownerId: androidContext.owner.id,
+          deviceLinkId: link.id,
+          windowsDeviceId: windowsDevice.id,
+          androidDeviceId: androidContext.device.id,
+          protocolVersion: PROTOCOL_CONSTANTS.CURRENT_PROTOCOL_VERSION,
+          purpose,
+          status: 'REQUESTED',
+          expiresAt,
+        },
+      });
     });
 
     await this.activity.record({

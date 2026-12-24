@@ -193,6 +193,11 @@ public interface IPhoneKeyWebSocketClient : IAsyncDisposable
         string newSessionToken,
         CancellationToken cancellationToken = default) => Task.CompletedTask;
 
+    Task SendWindowsSessionStateAsync(
+        WindowsSessionLockState sessionState,
+        DateTimeOffset observedAtUtc,
+        CancellationToken cancellationToken = default) => Task.CompletedTask;
+
     Task DisconnectAsync(string reason = "Client disconnecting", CancellationToken cancellationToken = default);
 }
 
@@ -253,6 +258,12 @@ public interface IInternetConnectionManager : IAsyncDisposable
     Task PrepareServerMigrationAsync(
         string newServerBaseUrl,
         string? newOwnerKey = null,
+        CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+    WindowsSessionLockState CurrentWindowsSessionState => WindowsSessionLockState.Unknown;
+
+    Task PublishWindowsSessionStateAsync(
+        WindowsSessionStateSnapshot snapshot,
         CancellationToken cancellationToken = default) => Task.CompletedTask;
 }
 

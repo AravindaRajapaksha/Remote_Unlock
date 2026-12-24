@@ -34,6 +34,7 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
     private readonly IConnectionOwnershipCoordinator _ownershipCoordinator;
     private readonly IClock _clock;
     private readonly ReconnectBackoffPolicy _backoffPolicy;
+    private readonly IWindowsSessionStateMonitor? _sessionStateMonitor;
     private readonly ILogger<InternetConnectionManager>? _logger;
 
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
@@ -60,7 +61,9 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         AuthenticationPurpose Purpose,
         string CorrelationId,
         DateTimeOffset IssuedAtUtc,
-        DateTimeOffset ExpiresAtUtc);
+        DateTimeOffset ExpiresAtUtc,
+        bool IsPhoneInitiated = false,
+        string WindowsDeviceId = "");
 
     public InternetConnectionManager(
         ISettingsStore settingsStore,
@@ -75,7 +78,8 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         IConnectionOwnershipCoordinator ownershipCoordinator,
         IClock clock,
         ILogger<InternetConnectionManager>? logger = null,
-        ReconnectBackoffPolicy? backoffPolicy = null)
+        ReconnectBackoffPolicy? backoffPolicy = null,
+        IWindowsSessionStateMonitor? sessionStateMonitor = null)
     {
         _settingsStore = settingsStore ?? throw new ArgumentNullException(nameof(settingsStore));
         _systemInfoProvider = systemInfoProvider ?? throw new ArgumentNullException(nameof(systemInfoProvider));
@@ -90,6 +94,7 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _logger = logger;
         _backoffPolicy = backoffPolicy ?? new ReconnectBackoffPolicy();
+        _sessionStateMonitor = sessionStateMonitor;
 
         _wsClient.DeviceStatusReceived += OnWsDeviceStatusReceived;
         _wsClient.PairingNotificationReceived += OnWsPairingNotificationReceived;
@@ -99,8 +104,58 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         _wsClient.ServerErrorReceived += OnWsServerErrorReceived;
         _wsClient.Disconnected += OnWsUnexpectedDisconnect;
 
+        if (_sessionStateMonitor is not null)
+        {
+            _sessionStateMonitor.SessionStateChanged += OnWindowsSessionStateChanged;
+        }
+
         NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
         NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+    }
+
+    public WindowsSessionLockState CurrentWindowsSessionState =>
+        _sessionStateMonitor?.CurrentState.State ?? WindowsSessionLockState.Unknown;
+
+    public async Task PublishWindowsSessionStateAsync(
+        WindowsSessionStateSnapshot snapshot,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (!_wsClient.IsAuthenticated || _disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            await _wsClient.SendWindowsSessionStateAsync(snapshot.State, snapshot.ObservedAtUtc, cancellationToken);
+            UpdateSnapshot(s => s with { LastCommunicationUtc = _clock.UtcNow });
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogDebug(ex, "Non-fatal error publishing WINDOWS_SESSION_STATE ({State}) over relay.", snapshot.WireState);
+        }
+    }
+
+    private void OnWindowsSessionStateChanged(object? sender, WindowsSessionStateSnapshot snapshot)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            await RecordActivitySafeAsync(
+                ActivityCategory.System,
+                ActivityOutcome.Info,
+                $"Windows Session {snapshot.State}",
+                $"Detected Windows session state '{snapshot.WireState}' (ConsoleSessionId={snapshot.ActiveConsoleSessionId?.ToString() ?? "none"}, Source={snapshot.Source}).",
+                null,
+                CancellationToken.None);
+
+            await PublishWindowsSessionStateAsync(snapshot, CancellationToken.None);
+        });
     }
 
     public void SetPendingEnrollmentToken(string? enrollmentToken)
@@ -940,6 +995,13 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 cancellationToken);
 
             StartSessionRenewalLoop(endpoints, settings);
+
+            if (_sessionStateMonitor is not null)
+            {
+                var currentWinSession = _sessionStateMonitor.RefreshNow();
+                await PublishWindowsSessionStateAsync(currentWinSession, cancellationToken);
+            }
+
             return connectedSnapshot;
         }
         catch (BackendApiException apiEx) when (apiEx.ErrorCode == "DEVICE_REVOKED")
@@ -2069,6 +2131,27 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 return;
             }
 
+            bool storeIntegrityOk = await _trustedDeviceStore.VerifyStoreIntegrityAsync();
+            if (!storeIntegrityOk)
+            {
+                const string tamperMsg = "Trusted device store HMAC integrity check failed (fail-closed).";
+                await RecordActivitySafeAsync(
+                    ActivityCategory.Security,
+                    ActivityOutcome.Failure,
+                    "Trusted Store Integrity Failure",
+                    tamperMsg,
+                    evt.AndroidDisplayName,
+                    CancellationToken.None);
+
+                await _wsClient.SendAuthVerificationResultAsync(
+                    evt.AuthSessionId,
+                    verified: false,
+                    status: VerificationStatus.IntegrityError.ToString(),
+                    message: tamperMsg,
+                    evt.CorrelationId);
+                return;
+            }
+
             var trustedDevice = await _trustedDeviceStore.GetByIdAsync(evt.AndroidDeviceId);
             if (trustedDevice is null || !trustedDevice.IsEnabled || trustedDevice.IsSimulated)
             {
@@ -2116,13 +2199,24 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 purpose,
                 evt.CorrelationId,
                 challenge.IssuedAtUtc,
-                challenge.ExpiresAtUtc);
+                challenge.ExpiresAtUtc,
+                IsPhoneInitiated: true,
+                WindowsDeviceId: identity.DeviceId);
 
             _activeRemoteAuthSessions[evt.AuthSessionId] = session;
 
             await _wsClient.SendAuthChallengeAsync(evt.AuthSessionId, challenge, evt.CorrelationId);
             ScheduleChallengeExpiryWatchdog(session);
             UpdateSnapshot(s => s with { LastCommunicationUtc = _clock.UtcNow });
+
+            var currentSessionState = _sessionStateMonitor?.RefreshNow().State ?? WindowsSessionLockState.Unknown;
+            await RecordActivitySafeAsync(
+                ActivityCategory.Authentication,
+                ActivityOutcome.Info,
+                "Phone-Initiated Challenge Issued",
+                $"Issued single-use challenge {challenge.ChallengeId} for '{trustedDevice.Name}' (Purpose={purpose}, WindowsSession={WindowsSessionLockStateWire.ToWire(currentSessionState)}).",
+                trustedDevice.Name,
+                CancellationToken.None);
 
             UpdateRemoteAuthWorkflow(new RemoteAuthWorkflowSnapshot
             {
@@ -2135,7 +2229,7 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 IssuedAtUtc = challenge.IssuedAtUtc,
                 ExpiresAtUtc = challenge.ExpiresAtUtc,
                 StatusTitle = "Waiting for Signed Response",
-                StatusDetail = $"Sent challenge {challenge.ChallengeId} to {trustedDevice.Name} in response to smartphone request. Waiting for fingerprint signature...",
+                StatusDetail = $"Sent challenge {challenge.ChallengeId} to {trustedDevice.Name} in response to smartphone request (Windows session: {currentSessionState}). Waiting for fingerprint signature...",
                 IsInProgress = true
             });
         }
@@ -2226,6 +2320,28 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
 
             // Independent local ECDSA P-256 verification against Windows-pinned public key!
             var outcome = await _authEngine.VerifyResponseAsync(evt.Response);
+
+            if (outcome.IsAuthorized && _sessionStateMonitor is not null)
+            {
+                var winSession = _sessionStateMonitor.RefreshNow();
+                string authoritativeMessage = winSession.State == WindowsSessionLockState.Locked
+                    ? VerificationOutcome.LockedVerifiedMessage
+                    : (pending.IsPhoneInitiated
+                        ? VerificationOutcome.LockedVerifiedMessage
+                        : outcome.Message);
+
+                outcome = outcome with { Message = authoritativeMessage };
+
+                await RecordActivitySafeAsync(
+                    ActivityCategory.Authentication,
+                    ActivityOutcome.Success,
+                    winSession.State == WindowsSessionLockState.Locked
+                        ? "PhoneKey Authorization Verified (Windows Locked)"
+                        : "PhoneKey Authorization Verified",
+                    $"{authoritativeMessage} (Challenge={pending.ChallengeId}, Device={pending.AndroidDisplayName}, Purpose={pending.Purpose}, WindowsSession={winSession.WireState}, windowsUnlockAuthority=false).",
+                    pending.AndroidDisplayName,
+                    CancellationToken.None);
+            }
 
             await _wsClient.SendAuthVerificationResultAsync(
                 evt.AuthSessionId,
@@ -2511,6 +2627,10 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
 
         _disposed = true;
         _userRequestedDisconnect = true;
+        if (_sessionStateMonitor is not null)
+        {
+            _sessionStateMonitor.SessionStateChanged -= OnWindowsSessionStateChanged;
+        }
         NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
         NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         CancelReconnectLoop();

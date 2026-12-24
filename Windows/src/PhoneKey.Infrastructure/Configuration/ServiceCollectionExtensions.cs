@@ -28,6 +28,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IClock, SystemClock>();
         services.AddSingleton<ISystemInfoProvider, WindowsSystemInfoProvider>();
         services.AddSingleton<IStartupManager, WindowsStartupManager>();
+        services.AddSingleton<IWindowsSessionStateMonitor, WindowsSessionStateMonitor>();
 
         // Storage & logging
         services.AddSingleton<ITrustedDeviceStore, IntegrityProtectedTrustedDeviceStore>();

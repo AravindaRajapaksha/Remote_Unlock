@@ -123,7 +123,18 @@ if (-not $KeepDesktop) {
     }
 }
 
-# 2. Stop Background Service instances cleanly
+# 2. Stop Background Service instances cleanly (Windows Service if active, else console processes)
+$installedWinSvc = Get-Service -Name "PhoneKeyBackgroundService" -ErrorAction SilentlyContinue
+if ($null -ne $installedWinSvc -and $installedWinSvc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+    try {
+        Stop-Service -Name "PhoneKeyBackgroundService" -Force -ErrorAction Stop
+        $installedWinSvc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, (New-TimeSpan -Seconds 15))
+        Write-Host "[Service] Stopped Windows Service 'PhoneKeyBackgroundService'." -ForegroundColor Green
+    } catch {
+        Write-Warning "[Service] Windows Service 'PhoneKeyBackgroundService' requires Administrator rights to stop: run .\scripts\stop-phonekey-service.ps1 elevated."
+    }
+}
+
 $serviceProcs = @(Get-Process -Name "PhoneKey.Service" -ErrorAction SilentlyContinue)
 if ($serviceProcs.Count -eq 0) {
     Write-Host "[Service] Not running." -ForegroundColor Gray

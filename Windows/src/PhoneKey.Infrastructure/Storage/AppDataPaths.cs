@@ -19,12 +19,15 @@ public sealed class AppDataPaths
 
     public AppDataPaths(string? customRootDirectory = null)
     {
-        RootDirectory = string.IsNullOrWhiteSpace(customRootDirectory)
-            ? Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "NuranovaSolutions",
-                "PhoneKey")
-            : customRootDirectory;
+        string? envOverride = Environment.GetEnvironmentVariable("PHONEKEY_DATA_DIR");
+        RootDirectory = !string.IsNullOrWhiteSpace(customRootDirectory)
+            ? customRootDirectory.Trim()
+            : (!string.IsNullOrWhiteSpace(envOverride)
+                ? envOverride.Trim()
+                : Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "NuranovaSolutions",
+                    "PhoneKey"));
 
         TrustedDevicesFilePath = Path.Combine(RootDirectory, "trusted-devices.json");
         StoreIntegrityKeyFilePath = Path.Combine(RootDirectory, "store-integrity.key.dpapi");

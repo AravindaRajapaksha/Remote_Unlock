@@ -56,9 +56,18 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="Status: Offline"
+                android:text="Status: Offline • Windows Session: Unknown"
                 android:textColor="@color/text_secondary"
                 android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/tvAuthPurposeLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Purpose: WORKSTATION_UNLOCK (Remote Cryptographic Verification)"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
 
             <TextView
                 android:id="@+id/tvAuthBiometricAvailability"
@@ -131,7 +140,7 @@
                     android:layout_marginEnd="6dp"
                     android:layout_weight="1.4"
                     android:background="@drawable/bg_button_primary"
-                    android:text="Request Authentication"
+                    android:text="Authenticate PC"
                     android:textAllCaps="false"
                     android:textColor="@color/text_on_primary"
                     android:textStyle="bold" />

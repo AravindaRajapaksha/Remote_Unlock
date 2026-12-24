@@ -37,7 +37,16 @@ public sealed class JsonSettingsStore : ISettingsStore
             }
 
             string json = await File.ReadAllTextAsync(_paths.SettingsFilePath, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+            bool hasSchemaVersion = json.Contains("\"settingsSchemaVersion\"", StringComparison.OrdinalIgnoreCase);
             var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
+            if (!hasSchemaVersion || settings.SettingsSchemaVersion < 2)
+            {
+                // Phase 08B one-time schema upgrade: enable paired phone-initiated authorization
+                // (old v1 settings files defaulted RemoteAuthorizationEnabled=false).
+                // Explicit opt-out saved in schema v2+ is strictly honored.
+                settings.SettingsSchemaVersion = 2;
+                settings.RemoteAuthorizationEnabled = true;
+            }
             settings.Normalize();
             return settings;
         }

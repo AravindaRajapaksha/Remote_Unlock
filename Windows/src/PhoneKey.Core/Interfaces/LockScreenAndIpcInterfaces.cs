@@ -88,3 +88,26 @@ public interface IWindowsIntegrationDiagnosticsService
 {
     Task<WindowsIntegrationStatusSnapshot> GetIntegrationStatusAsync(CancellationToken cancellationToken = default);
 }
+
+/// <summary>
+/// Monitors the Windows interactive console session lock/unlock/disconnect state using
+/// documented Windows Terminal Services APIs (<c>WTSQuerySessionInformation(WTSSessionInfoEx)</c>)
+/// and Windows Service <c>OnSessionChange</c> events.
+/// </summary>
+public interface IWindowsSessionStateMonitor : IDisposable
+{
+    event EventHandler<WindowsSessionStateSnapshot>? SessionStateChanged;
+
+    WindowsSessionStateSnapshot CurrentState { get; }
+    bool IsRunningInWindowsServiceSession { get; }
+
+    WindowsSessionStateSnapshot RefreshNow();
+
+    void NotifySessionEvent(
+        WindowsSessionLockState reportedState,
+        int? sessionId = null,
+        string source = "SessionChangeEvent");
+
+    void Start();
+    void Stop();
+}

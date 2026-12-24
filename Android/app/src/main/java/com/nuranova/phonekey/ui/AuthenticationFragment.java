@@ -16,6 +16,7 @@ import com.nuranova.phonekey.R;
 import com.nuranova.phonekey.databinding.FragmentAuthenticationBinding;
 import com.nuranova.phonekey.model.PairedComputer;
 import com.nuranova.phonekey.model.RemoteAuthState;
+import com.nuranova.phonekey.model.WindowsSessionState;
 import com.nuranova.phonekey.network.PhoneKeyConnectionManager;
 import com.nuranova.phonekey.protocol.ProtocolConstants;
 
@@ -69,11 +70,19 @@ public final class AuthenticationFragment extends Fragment {
         PairedComputer pc = snap.selectedComputer;
         if (pc != null) {
             binding.tvAuthSelectedComputer.setText(pc.getDisplayName() + " (" + pc.getDeviceId() + ")");
-            binding.tvAuthComputerStatus.setText("Status: " + (pc.isOnline() ? "Online & Paired" : "Offline"));
+            WindowsSessionState ws = pc.isOnline() ? pc.getWindowsSessionState() : WindowsSessionState.UNKNOWN;
+            binding.tvAuthComputerStatus.setText(
+                    "Status: " + (pc.isOnline() ? "Online & Paired" : "Offline")
+                            + " • Windows Session: " + ws.getDisplayLabel()
+            );
         } else {
             binding.tvAuthSelectedComputer.setText("No Paired Computer Selected");
             binding.tvAuthComputerStatus.setText("Status: Pair a Windows computer via QR code first");
         }
+        String activePurpose = snap.activeChallenge != null
+                ? snap.activeChallenge.getPurpose()
+                : ProtocolConstants.PURPOSE_WORKSTATION_UNLOCK;
+        binding.tvAuthPurposeLabel.setText("Purpose: " + activePurpose + " (Remote Cryptographic Verification)");
 
         binding.tvRemoteAuthStateBadge.setText(snap.state.getDisplayLabel().toUpperCase(java.util.Locale.US));
         binding.tvRemoteAuthHeadline.setText(snap.headline);

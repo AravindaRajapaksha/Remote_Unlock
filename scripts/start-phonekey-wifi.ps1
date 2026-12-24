@@ -406,8 +406,11 @@ if (Test-Path $InfoFile) {
 }
 
 # 3. Start exactly ONE PhoneKey.Service instance (exclusive WebSocket owner)
+$installedWinSvc = Get-Service -Name "PhoneKeyBackgroundService" -ErrorAction SilentlyContinue
 $existingServices = @(Get-Process -Name "PhoneKey.Service" -ErrorAction SilentlyContinue)
-if ($existingServices.Count -gt 0) {
+if ($null -ne $installedWinSvc -and $installedWinSvc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running) {
+    Write-Host "[Service] Native Windows Service 'PhoneKeyBackgroundService' is already RUNNING. Skipping duplicate console start." -ForegroundColor Green
+} elseif ($existingServices.Count -gt 0) {
     $svcPids = ($existingServices | ForEach-Object { $_.Id }) -join ", "
     Write-Host "[Service] PhoneKey.Service is already running (PID $svcPids). Skipping duplicate start." -ForegroundColor Green
 } else {

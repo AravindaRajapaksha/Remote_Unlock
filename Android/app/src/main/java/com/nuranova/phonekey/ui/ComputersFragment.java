@@ -20,7 +20,9 @@ import com.nuranova.phonekey.R;
 import com.nuranova.phonekey.databinding.FragmentComputersBinding;
 import com.nuranova.phonekey.databinding.ItemComputerCardBinding;
 import com.nuranova.phonekey.model.PairedComputer;
+import com.nuranova.phonekey.model.WindowsSessionState;
 import com.nuranova.phonekey.network.PhoneKeyConnectionManager;
+import com.nuranova.phonekey.protocol.IsoTimestampParser;
 import com.nuranova.phonekey.protocol.ProtocolConstants;
 
 import java.util.ArrayList;
@@ -65,6 +67,11 @@ public final class ComputersFragment extends Fragment {
             if (binding == null) return;
             adapter.submitList(list);
             binding.tvEmptyComputers.setVisibility(list.isEmpty() ? View.VISIBLE : View.GONE);
+        });
+
+        mgr.getConnectionState().observe(getViewLifecycleOwner(), snap -> {
+            if (binding == null) return;
+            adapter.notifyDataSetChanged();
         });
 
         mgr.getPairingFeedback().observe(getViewLifecycleOwner(), msg -> {
@@ -141,16 +148,27 @@ public final class ComputersFragment extends Fragment {
                     pc.isRevoked() ? R.color.state_error : (pc.isOnline() ? R.color.state_success : R.color.text_secondary)
             ));
 
-            String trustText = pc.isLocallyPinned() ? "Pinned Locally" : "Server Only (Re-pair via QR to Pin)";
-            String lastSeen = pc.getLastSeenAtUtc() != null ? pc.getLastSeenAtUtc() : "Unknown";
+            WindowsSessionState winSession = pc.isOnline() ? pc.getWindowsSessionState() : WindowsSessionState.UNKNOWN;
+            holder.b.tvComputerSessionBadge.setText("Session: " + winSession.getDisplayLabel());
+            int sessionColorRes = winSession == WindowsSessionState.LOCKED
+                    ? R.color.state_warning
+                    : (winSession == WindowsSessionState.UNLOCKED ? R.color.state_success : R.color.text_secondary);
+            holder.b.tvComputerSessionBadge.setTextColor(ContextCompat.getColor(requireContext(), sessionColorRes));
+
+            holder.b.tvComputerSecurityStatus.setText("Security: " + mgr.getConnectionSecuritySummary());
+
+            String trustText = pc.isLocallyPinned() ? "Pinned Locally (Trusted)" : "Server Only (Re-pair via QR to Pin)";
+            String lastComm = formatLastComm(pc);
             holder.b.tvComputerMeta.setText(
                     "ID: " + pc.getDeviceId() + "\n"
                             + "Pairing: " + trustText + "\n"
-                            + "Last Seen: " + lastSeen
+                            + "Last Communication: " + lastComm
             );
             holder.b.tvComputerFingerprint.setText("SHA-256: " + pc.getPublicKeyFingerprint());
 
-            boolean canAuth = pc.isLocallyPinned() && pc.isOnline() && pc.isEnabled() && !pc.isRevoked();
+            boolean canAuth = mgr.getCurrentConnectionSnapshot().webSocketAuthenticated
+                    && pc.isLocallyPinned() && pc.isOnline() && pc.isEnabled() && !pc.isRevoked();
+            holder.b.btnAuthorizeComputer.setText("Authenticate PC");
             holder.b.btnAuthorizeComputer.setEnabled(canAuth);
             holder.b.btnAuthorizeComputer.setAlpha(canAuth ? 1.0f : 0.45f);
             holder.b.btnAuthorizeComputer.setOnClickListener(v -> {
@@ -167,6 +185,21 @@ public final class ComputersFragment extends Fragment {
         @Override
         public int getItemCount() {
             return items.size();
+        }
+
+        @NonNull
+        private String formatLastComm(@NonNull PairedComputer pc) {
+            String iso = pc.getSessionStateUpdatedAtUtc() != null
+                    ? pc.getSessionStateUpdatedAtUtc()
+                    : pc.getLastSeenAtUtc();
+            if (iso == null || iso.trim().isEmpty()) {
+                return "Never";
+            }
+            try {
+                return IsoTimestampParser.formatLocalShort(IsoTimestampParser.parseToEpochMillis(iso));
+            } catch (Exception ignored) {
+                return iso;
+            }
         }
 
         final class Holder extends RecyclerView.ViewHolder {

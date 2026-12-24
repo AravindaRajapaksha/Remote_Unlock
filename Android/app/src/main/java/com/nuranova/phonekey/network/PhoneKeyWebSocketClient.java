@@ -72,6 +72,12 @@ public final class PhoneKeyWebSocketClient {
                 @Nullable String lastSeenAtUtc
         );
 
+        default void onWindowsSessionStateUpdate(
+                @NonNull String deviceId,
+                @NonNull String sessionState,
+                @Nullable String observedAtUtc
+        ) {}
+
         void onPairingNotification(
                 @NonNull String event,
                 @NonNull String pairingId,
@@ -548,14 +554,33 @@ public final class PhoneKeyWebSocketClient {
                 break;
 
             case ProtocolConstants.WS_DEVICE_STATUS: {
+                String devId = p.getString("deviceId");
+                String lastSeen = p.has("lastSeenAtUtc") && !p.isNull("lastSeenAtUtc") ? p.optString("lastSeenAtUtc") : null;
                 listener.onDeviceStatusUpdate(
-                        p.getString("deviceId"),
+                        devId,
                         p.has("deviceType") ? p.optString("deviceType", null) : null,
                         p.has("displayName") ? p.optString("displayName", null) : null,
                         p.optBoolean("online", false),
                         p.optBoolean("revoked", false),
-                        p.has("lastSeenAtUtc") && !p.isNull("lastSeenAtUtc") ? p.optString("lastSeenAtUtc") : null
+                        lastSeen
                 );
+                if (p.has("windowsSessionState") && !p.isNull("windowsSessionState")) {
+                    listener.onWindowsSessionStateUpdate(
+                            devId,
+                            p.optString("windowsSessionState", "UNKNOWN"),
+                            lastSeen
+                    );
+                }
+                break;
+            }
+
+            case ProtocolConstants.WS_WINDOWS_SESSION_STATE: {
+                String devId = p.getString("deviceId");
+                String sessionState = p.optString("sessionState", "UNKNOWN");
+                String observedAt = p.has("observedAtUtc") && !p.isNull("observedAtUtc")
+                        ? p.optString("observedAtUtc")
+                        : null;
+                listener.onWindowsSessionStateUpdate(devId, sessionState, observedAt);
                 break;
             }
 

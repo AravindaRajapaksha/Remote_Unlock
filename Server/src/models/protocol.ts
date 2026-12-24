@@ -18,6 +18,8 @@ export const PROTOCOL_CONSTANTS = {
 
 export type DeviceTypeWire = 'ANDROID' | 'WINDOWS';
 
+export type WindowsSessionStateWire = 'LOCKED' | 'UNLOCKED' | 'DISCONNECTED' | 'UNKNOWN';
+
 export type AuthPurposeWire =
   | 'WORKSTATION_UNLOCK'
   | 'SESSION_VERIFICATION'
@@ -53,6 +55,7 @@ export type WsMessageType =
   | 'HEARTBEAT'
   | 'HEARTBEAT_ACK'
   | 'DEVICE_STATUS'
+  | 'WINDOWS_SESSION_STATE'
   | 'PAIRING_NOTIFICATION'
   | 'AUTH_SESSION_REQUEST'
   | 'AUTH_CHALLENGE'
