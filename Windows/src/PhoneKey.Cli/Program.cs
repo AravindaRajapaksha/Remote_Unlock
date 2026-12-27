@@ -7,6 +7,7 @@ using PhoneKey.Core.Models;
 using PhoneKey.Core.Protocol;
 using PhoneKey.Infrastructure.Configuration;
 using PhoneKey.Infrastructure.Logging;
+using PhoneKey.Infrastructure.Storage;
 
 namespace PhoneKey.Cli;
 
@@ -52,6 +53,9 @@ public static class Program
                 "generate-challenge" => RunGenerateChallenge(provider, subArgs),
                 "test-auth" => await RunTestAuthAsync(provider),
                 "diagnostics" => await RunDiagnosticsAsync(provider, subArgs),
+                "migrate-service" => await RunMigrateServiceAsync(provider, subArgs),
+                "verify-rollback" => await RunVerifyRollbackAsync(provider, subArgs),
+                "service-status" => await RunServiceStatusAsync(provider),
                 _ => PrintUnknownCommand(command)
             };
         }
@@ -393,6 +397,116 @@ public static class Program
         return statusCode;
     }
 
+    private static string? GetArgValue(string[] args, string flag)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase))
+            {
+                return args[i + 1];
+            }
+        }
+        return null;
+    }
+
+    private static async Task<int> RunMigrateServiceAsync(IServiceProvider provider, string[] args)
+    {
+        string sourceDir = GetArgValue(args, "--source") ?? AppDataPaths.DefaultUserDataDirectory;
+        string targetDir = GetArgValue(args, "--target") ?? AppDataPaths.DefaultServiceProgramDataDirectory;
+        string? ownerSid = GetArgValue(args, "--owner-sid");
+        string? ownerAccount = GetArgValue(args, "--owner-account");
+        string? nodeExe = GetArgValue(args, "--node-exe");
+        string? serverDir = GetArgValue(args, "--server-dir");
+        bool enableBackendSup = args.Any(a => string.Equals(a, "--enable-backend-supervision", StringComparison.OrdinalIgnoreCase));
+        int port = 8443;
+        if (int.TryParse(GetArgValue(args, "--port"), out int parsedPort) && parsedPort >= 1024 && parsedPort <= 65535)
+        {
+            port = parsedPort;
+        }
+
+        if (string.IsNullOrWhiteSpace(ownerSid))
+        {
+            Console.Error.WriteLine("Error: --owner-sid <S-1-...> is required.");
+            return 2;
+        }
+
+        var backendCfg = new LocalBackendSupervisorConfig
+        {
+            Enabled = enableBackendSup,
+            NodeExecutablePath = nodeExe ?? string.Empty,
+            ServerDirectory = serverDir ?? string.Empty,
+            Port = port
+        };
+        backendCfg.Normalize();
+
+        var coordinator = provider.GetRequiredService<ServiceMigrationCoordinator>();
+        var result = await coordinator.MigrateUserDataToServiceDirectoryAsync(
+            sourceUserDataDirectory: sourceDir,
+            targetServiceDataDirectory: targetDir,
+            targetStorageScope: StorageSecurityScope.ServiceMachineScoped,
+            authorizedOwnerSid: ownerSid,
+            authorizedOwnerAccount: ownerAccount,
+            localBackendConfig: backendCfg);
+
+        Console.WriteLine($"Migration Succeeded    : {result.Succeeded}");
+        Console.WriteLine($"Message                : {result.Message}");
+        Console.WriteLine($"Migrated Trusted Phones: {result.MigratedTrustedDeviceCount}");
+        Console.WriteLine($"Explicit Pairing Needed: {result.RequiresExplicitServiceIdentityPairing}");
+        if (result.Manifest is not null)
+        {
+            Console.WriteLine($"Preserved User Device  : {result.Manifest.PreservedUserDeviceId ?? "None"}");
+            Console.WriteLine($"Rollback Supported     : {result.Manifest.RollbackSupported}");
+        }
+        return result.Succeeded ? 0 : 1;
+    }
+
+    private static async Task<int> RunVerifyRollbackAsync(IServiceProvider provider, string[] args)
+    {
+        string sourceDir = GetArgValue(args, "--source") ?? AppDataPaths.DefaultUserDataDirectory;
+        var coordinator = provider.GetRequiredService<ServiceMigrationCoordinator>();
+        var report = await coordinator.VerifyRollbackReadinessAsync(sourceDir);
+
+        Console.WriteLine("=== PhoneKey Rollback Readiness Check ===");
+        Console.WriteLine($"Source Directory       : {report.SourceUserDataDirectory}");
+        Console.WriteLine($"Ready For Rollback     : {report.ReadyForRollback}");
+        Console.WriteLine($"Settings Intact        : {report.SettingsPresent}");
+        Console.WriteLine($"Trusted Store HMAC OK  : {report.TrustedStoreIntegrityVerified}");
+        Console.WriteLine($"Pinned Smartphones     : {report.PreservedTrustedDeviceCount}");
+        Console.WriteLine($"Preserved User Device  : {report.PreservedUserDeviceId ?? "None"}");
+        Console.WriteLine($"User CNG Key Accessible: {report.PreservedUserPrivateKeyAccessible}");
+        Console.WriteLine($"Summary                : {report.Summary}");
+        return report.ReadyForRollback ? 0 : 1;
+    }
+
+    private static async Task<int> RunServiceStatusAsync(IServiceProvider provider)
+    {
+        var ipcClient = provider.GetRequiredService<ISecureIpcClient>();
+        var st = await ipcClient.TryGetServiceStatusAsync(timeoutMs: 2000);
+        if (st is null)
+        {
+            Console.WriteLine("PhoneKey Background Service IPC: UNREACHABLE");
+            Console.WriteLine("Error: NO_PIPE - Background service not listening on \\\\.\\pipe\\PhoneKey.AuthService.v1.");
+            return 1;
+        }
+        Console.WriteLine("=== PhoneKey Background Service IPC Status ===");
+        Console.WriteLine($"Hosting Mode           : {st.HostingMode} (Session {st.ServiceSessionId})");
+        Console.WriteLine($"Storage Scope          : {st.StorageScope}");
+        Console.WriteLine($"Owner SID Configured   : {st.AuthorizedOwnerSidConfigured}");
+        Console.WriteLine($"Relay Owner            : {st.IsConnectionOwner}");
+        Console.WriteLine($"WebSocket Authenticated: {st.IsWebSocketAuthenticated}");
+        Console.WriteLine($"Windows Session State  : {st.WindowsSessionState}");
+        Console.WriteLine($"Windows Device ID      : {st.WindowsDeviceId ?? "Uninitialized"}");
+        Console.WriteLine($"Paired / Online Phones : {st.PairedSmartphoneCount} / {st.OnlinePairedSmartphoneCount} (Primary={st.PrimarySmartphoneDeviceId ?? "None"})");
+        Console.WriteLine($"Backend Supervision    : {st.LocalBackendSupervisionState} (PID={st.LocalBackendManagedPid?.ToString() ?? "none"}, Restarts={st.LocalBackendRestartCount})");
+        if (!string.IsNullOrWhiteSpace(st.LocalBackendStatusMessage))
+        {
+            Console.WriteLine($"Backend Detail         : {st.LocalBackendStatusMessage}");
+        }
+        Console.WriteLine($"WindowsUnlockImplemented: {st.WindowsUnlockImplemented}");
+        Console.WriteLine($"WindowsUnlockAuthority  : {st.WindowsUnlockAuthority}");
+        return 0;
+    }
+
     private static bool IsHelpArg(string arg) =>
         arg is "-h" or "--help" or "help" or "/?";
 
@@ -420,5 +534,8 @@ public static class Program
         Console.WriteLine("  generate-challenge [--device D] Generate a cryptographic single-use challenge and canonical digest");
         Console.WriteLine("  test-auth                       Run the 12-scenario DEVELOPMENT SIMULATION authentication suite");
         Console.WriteLine("  diagnostics [--export]          Print diagnostics and optionally export a non-sensitive JSON snapshot");
+        Console.WriteLine("  migrate-service [options]       Non-destructively migrate user settings & HMAC pins to Session 0 ProgramData");
+        Console.WriteLine("  verify-rollback [--source DIR]  Verify %LOCALAPPDATA% identity, CNG key, and HMAC store remain intact");
+        Console.WriteLine("  service-status                  Query live PhoneKey.Service status over ACL-hardened Named Pipe IPC");
     }
 }

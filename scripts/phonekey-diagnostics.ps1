@@ -77,7 +77,8 @@ try {
     $pipe.Dispose()
     $ipcObj = $ipcJson | ConvertFrom-Json
     $st = $ipcObj.status
-    Write-Output ("IPC Status   : Ok=$($ipcObj.ok) Mode=$($st.hostingMode) Owner=$($st.isConnectionOwner) WSAuth=$($st.isWebSocketAuthenticated) WinSession=$($st.windowsSessionState)")
+    Write-Output ("IPC Status   : Ok=$($ipcObj.ok) Mode=$($st.hostingMode) Scope=$($st.storageScope) Owner=$($st.isConnectionOwner) WSAuth=$($st.isWebSocketAuthenticated) WinSession=$($st.windowsSessionState)")
+    Write-Output ("IPC Backend  : Supervision=$($st.localBackendSupervisionState) ManagedPid=$($st.localBackendManagedPid) Restarts=$($st.localBackendRestartCount)")
     Write-Output ("IPC Pairing  : Paired=$($st.pairedSmartphoneCount) Online=$($st.onlinePairedSmartphoneCount) Primary=$($st.primarySmartphoneDeviceId) ReadyAuth=$($st.readyForLiveAuthentication)")
     Write-Output ("IPC Unlock   : WindowsUnlockImplemented=$($st.windowsUnlockImplemented) WindowsUnlockAuthority=$($st.windowsUnlockAuthority)")
     if (-not [string]::IsNullOrWhiteSpace($st.blockingReason)) {
@@ -87,10 +88,11 @@ try {
     Write-Output ("IPC Status   : Unavailable (" + $_.Exception.Message + ")")
 }
 
-# 4. Credential Provider Safety Invariants
+# 4. Credential Provider Safety Invariants (exact C++ prototype CLSID)
 Write-Host "`n[4] Security Invariants" -ForegroundColor Yellow
-$cpReg = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{A7D43C91-5F2B-4E9D-8B6E-31C8F0A2D901}'
-$clsidReg = Test-Path 'HKLM:\SOFTWARE\Classes\CLSID\{A7D43C91-5F2B-4E9D-8B6E-31C8F0A2D901}'
+$protoClsid = "{7E6C5F8B-4B73-4F5A-8B72-5C21D9A8E307}"
+$cpReg = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$protoClsid"
+$clsidReg = Test-Path "HKLM:\SOFTWARE\Classes\CLSID\$protoClsid"
 $sysDll = Test-Path "$env:WINDIR\System32\PhoneKey.CredentialProvider.dll"
 Write-Output ("CredentialProvider: CP_Registered=$cpReg CLSID_Registered=$clsidReg System32_Dll=$sysDll")
 

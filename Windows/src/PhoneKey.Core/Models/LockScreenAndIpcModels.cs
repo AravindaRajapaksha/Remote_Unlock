@@ -250,6 +250,12 @@ public sealed record IpcServiceStatusPayload
     public string WindowsSessionState { get; init; } = WindowsSessionLockStateWire.Unknown;
     public DateTimeOffset? WindowsSessionStateUpdatedAtUtc { get; init; }
     public string HostingMode { get; init; } = "Console";
+    public string StorageScope { get; init; } = nameof(StorageSecurityScope.CurrentUser);
+    public bool AuthorizedOwnerSidConfigured { get; init; }
+    public string LocalBackendSupervisionState { get; init; } = nameof(Models.LocalBackendSupervisionState.Disabled);
+    public int? LocalBackendManagedPid { get; init; }
+    public int LocalBackendRestartCount { get; init; }
+    public string? LocalBackendStatusMessage { get; init; }
 
     // Authoritative Background Service pairing coordination summary (for instant Desktop recovery)
     public bool HasActivePairingSession { get; init; }

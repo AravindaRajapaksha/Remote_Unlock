@@ -58,4 +58,10 @@ All scripts are strictly 7-bit ASCII, compatible with Windows PowerShell 5.1 and
 - `scripts/phonekey-diagnostics.ps1` — Full-stack read-only health check (LAN IP, pinned HTTPS health, Windows processes/service, Named Pipe IPC `GET_STATUS`, Credential Provider safety check, ADB state).
 - `scripts/phonekey-test.ps1` — Cross-stack test orchestrator (`-Suite All|Windows|Backend|Android|Cpp|Scripts`).
 - `scripts/phonekey-dev.ps1` — Unified stack controller delegating to `start-phonekey-wifi.ps1`, `stop-phonekey.ps1`, `phonekey-diagnostics.ps1`, and `android-run.ps1`.
-- Existing retained scripts: `start-phonekey-wifi.ps1`, `stop-phonekey.ps1`, `install-phonekey-service.ps1`, `start-phonekey-service.ps1`, `stop-phonekey-service.ps1`, `uninstall-phonekey-service.ps1`.
+- **Phase 09A Hardened Session 0 Service Lifecycle Scripts:**
+  - `scripts/install-phonekey-service.ps1` — Installs `PhoneKeyBackgroundService` under passwordless Virtual Service Account `NT SERVICE\PhoneKeyBackgroundService` (`Automatic`, `depend= Tcpip/Dnscache`, `sc failure` + `failureflag 1`, strict NTFS ACLs on `%ProgramData%`, pre-logon Local Wi-Fi backend supervision, non-destructive HMAC-verified migration, `-DryRun` supported).
+  - `scripts/status-phonekey-service.ps1` — Read-only SCM, `service-config.json`, `migration-manifest.json`, Named Pipe IPC `service-status`, `%LOCALAPPDATA%` rollback readiness, and Credential Provider invariant audit.
+  - `scripts/rollback-phonekey-service.ps1` — Verifies `%LOCALAPPDATA%` identity/CNG key/HMAC integrity first, removes Windows Service cleanly, preserves user data, and optionally restarts Console Mode (`-DryRun`, `-RestartConsoleMode`).
+  - `scripts/start-phonekey-service.ps1` / `scripts/stop-phonekey-service.ps1` / `scripts/uninstall-phonekey-service.ps1` — Safe SCM start, stop, and uninstall preserving keys, pairings, and SQLite DB.
+  - `PhoneKey.Cli` Phase 09A subcommands: `migrate-service`, `verify-rollback`, and `service-status`.
+- Retained Local Wi-Fi Console Mode scripts: `start-phonekey-wifi.ps1`, `stop-phonekey.ps1`.

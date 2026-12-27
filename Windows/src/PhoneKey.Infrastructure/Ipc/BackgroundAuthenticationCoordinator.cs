@@ -8,6 +8,7 @@ using PhoneKey.Core.Authentication;
 using PhoneKey.Core.Interfaces;
 using PhoneKey.Core.Models;
 using PhoneKey.Core.Protocol;
+using PhoneKey.Infrastructure.Storage;
 
 namespace PhoneKey.Infrastructure.Ipc;
 
@@ -50,6 +51,8 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
     private readonly IClock _clock;
     private readonly IWindowsSessionStateMonitor? _sessionStateMonitor;
     private readonly IInternetPairingService? _pairingService;
+    private readonly AppDataPaths? _paths;
+    private readonly ILocalBackendSupervisorStatusProvider? _backendSupervisor;
     private readonly ILogger<BackgroundAuthenticationCoordinator>? _logger;
     private readonly DateTimeOffset _startedAtUtc;
 
@@ -72,7 +75,9 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
         IClock clock,
         ILogger<BackgroundAuthenticationCoordinator>? logger = null,
         IWindowsSessionStateMonitor? sessionStateMonitor = null,
-        IInternetPairingService? pairingService = null)
+        IInternetPairingService? pairingService = null,
+        AppDataPaths? paths = null,
+        ILocalBackendSupervisorStatusProvider? backendSupervisor = null)
     {
         _authorizer = authorizer ?? throw new ArgumentNullException(nameof(authorizer));
         _internetManager = internetManager ?? throw new ArgumentNullException(nameof(internetManager));
@@ -87,6 +92,8 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
         _logger = logger;
         _sessionStateMonitor = sessionStateMonitor;
         _pairingService = pairingService;
+        _paths = paths;
+        _backendSupervisor = backendSupervisor;
         _startedAtUtc = _clock.UtcNow;
 
         _internetManager.RemoteAuthWorkflowChanged += OnRemoteAuthWorkflowChanged;
@@ -264,7 +271,13 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
             LastCompletedChallengeIssuedAtUtc = lastCompleted?.IssuedAtUtc,
             LastVerificationStatus = lastOutcome?.Status.ToString(),
             LastVerificationMessage = lastOutcome?.Message,
-            LastVerificationAtUtc = lastOutcome?.EvaluatedAtUtc
+            LastVerificationAtUtc = lastOutcome?.EvaluatedAtUtc,
+            StorageScope = (_paths?.StorageScope ?? StorageSecurityScope.CurrentUser).ToString(),
+            AuthorizedOwnerSidConfigured = !string.IsNullOrWhiteSpace(_paths?.TryLoadServiceConfig()?.AuthorizedOwnerSid),
+            LocalBackendSupervisionState = (_backendSupervisor?.CurrentSnapshot.State ?? LocalBackendSupervisionState.Disabled).ToString(),
+            LocalBackendManagedPid = _backendSupervisor?.CurrentSnapshot.ManagedProcessId,
+            LocalBackendRestartCount = _backendSupervisor?.CurrentSnapshot.RestartCount ?? 0,
+            LocalBackendStatusMessage = _backendSupervisor?.CurrentSnapshot.StatusMessage
         });
     }
 

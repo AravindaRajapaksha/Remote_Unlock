@@ -7,6 +7,7 @@ using PhoneKey.Core.Interfaces;
 using PhoneKey.Core.Models;
 using PhoneKey.Core.Protocol;
 using PhoneKey.Infrastructure.Storage;
+using PhoneKey.Infrastructure.System;
 
 namespace PhoneKey.Infrastructure.Internet;
 
@@ -26,10 +27,18 @@ namespace PhoneKey.Infrastructure.Internet;
 public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
 {
     private const string StorageModeCng = "WindowsCng";
+    private const string StorageModeCngMachine = "WindowsCngMachine";
     private const string StorageModeDpapi = "WindowsDpapi";
+    private const string StorageModeDpapiMachine = "WindowsDpapiMachine";
+
+    // Win32 DACL_SECURITY_INFORMATION flag (0x00000004) for NCRYPT_SECURITY_DESCR_PROPERTY
+    private const CngPropertyOptions CngDaclSecurityDescriptorOptions =
+        CngPropertyOptions.Persist | (CngPropertyOptions)0x00000004;
 
     private static readonly byte[] DpapiKeyEntropy =
         Encoding.UTF8.GetBytes("PhoneKey.WindowsDeviceIdentity.PrivateKey.v1");
+    private static readonly byte[] ServiceMachineDpapiKeyEntropy =
+        Encoding.UTF8.GetBytes("PhoneKey.WindowsDeviceIdentity.PrivateKey.ServiceMachine.v1");
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -109,31 +118,44 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
         try
         {
             var existing = await LoadMetadataLockedAsync(cancellationToken);
-            if (existing is not null && VerifyPrivateKeyExistsLocked(existing))
+            if (existing is not null)
             {
-                bool changed = false;
-                if (!string.Equals(existing.OwnerKey, ownerKey.Trim(), StringComparison.Ordinal))
+                if (VerifyPrivateKeyExistsLocked(existing))
                 {
-                    // Allow updating OwnerKey whenever unregistered or migrating to a new server
-                    if (!existing.IsRegisteredOnServer)
+                    bool changed = false;
+                    if (!string.Equals(existing.OwnerKey, ownerKey.Trim(), StringComparison.Ordinal))
                     {
-                        existing.OwnerKey = ownerKey.Trim();
+                        // Allow updating OwnerKey whenever unregistered or migrating to a new server
+                        if (!existing.IsRegisteredOnServer)
+                        {
+                            existing.OwnerKey = ownerKey.Trim();
+                            changed = true;
+                        }
+                    }
+
+                    if (!string.Equals(existing.DisplayName, safeDisplayName, StringComparison.Ordinal))
+                    {
+                        existing.DisplayName = safeDisplayName;
                         changed = true;
                     }
+
+                    if (changed)
+                    {
+                        await SaveMetadataLockedAsync(existing, cancellationToken);
+                    }
+
+                    return ToPublicInfo(existing);
                 }
 
-                if (!string.Equals(existing.DisplayName, safeDisplayName, StringComparison.Ordinal))
+                // Security boundary: NEVER silently replace a registered cryptographic identity
+                // whose private key handle is inaccessible in the current security principal.
+                if (existing.IsRegisteredOnServer)
                 {
-                    existing.DisplayName = safeDisplayName;
-                    changed = true;
+                    throw new InvalidOperationException(
+                        $"Existing registered Windows cryptographic identity '{existing.DeviceId}' ({existing.StorageMode}) " +
+                        "cannot be accessed by the current Windows security context. Refusing to silently replace the private key " +
+                        "or invalidate existing pairings. Run the reversible service migration workflow or restore the owning context.");
                 }
-
-                if (changed)
-                {
-                    await SaveMetadataLockedAsync(existing, cancellationToken);
-                }
-
-                return ToPublicInfo(existing);
             }
 
             string deviceId = ResolveOrCreateDeviceIdLocked();
@@ -168,27 +190,38 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
             var meta = await LoadMetadataLockedAsync(cancellationToken)
                 ?? throw new InvalidOperationException("Windows device identity has not been initialized yet.");
 
-            if (string.Equals(meta.StorageMode, StorageModeCng, StringComparison.Ordinal))
+            if (string.Equals(meta.StorageMode, StorageModeCng, StringComparison.Ordinal) ||
+                string.Equals(meta.StorageMode, StorageModeCngMachine, StringComparison.Ordinal))
             {
-                if (string.IsNullOrWhiteSpace(meta.CngKeyName) || !CngKey.Exists(meta.CngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider))
+                CngKeyOpenOptions openOptions = string.Equals(meta.StorageMode, StorageModeCngMachine, StringComparison.Ordinal)
+                    ? CngKeyOpenOptions.MachineKey
+                    : CngKeyOpenOptions.None;
+
+                if (string.IsNullOrWhiteSpace(meta.CngKeyName) ||
+                    !CngKey.Exists(meta.CngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider, openOptions))
                 {
                     throw new CryptographicException("Protected Windows CNG device key is unavailable.");
                 }
 
-                using var cngKey = CngKey.Open(meta.CngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider);
+                using var cngKey = CngKey.Open(meta.CngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider, openOptions);
                 using var ecdsa = new ECDsaCng(cngKey);
                 return ecdsa.SignData(canonicalData, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
             }
 
-            if (string.Equals(meta.StorageMode, StorageModeDpapi, StringComparison.Ordinal))
+            if (string.Equals(meta.StorageMode, StorageModeDpapi, StringComparison.Ordinal) ||
+                string.Equals(meta.StorageMode, StorageModeDpapiMachine, StringComparison.Ordinal))
             {
                 if (!File.Exists(_paths.WindowsIdentityKeyFallbackPath))
                 {
                     throw new CryptographicException("DPAPI-protected Windows device key file is missing.");
                 }
 
+                bool isMachine = string.Equals(meta.StorageMode, StorageModeDpapiMachine, StringComparison.Ordinal);
                 byte[] encrypted = await File.ReadAllBytesAsync(_paths.WindowsIdentityKeyFallbackPath, cancellationToken);
-                byte[] pkcs8 = ProtectedData.Unprotect(encrypted, DpapiKeyEntropy, DataProtectionScope.CurrentUser);
+                byte[] pkcs8 = ProtectedData.Unprotect(
+                    encrypted,
+                    isMachine ? ServiceMachineDpapiKeyEntropy : DpapiKeyEntropy,
+                    isMachine ? DataProtectionScope.LocalMachine : DataProtectionScope.CurrentUser);
                 try
                 {
                     using var ecdsa = ECDsa.Create();
@@ -286,12 +319,18 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
         {
             var meta = await LoadMetadataLockedAsync(cancellationToken);
             if (meta is not null &&
-                string.Equals(meta.StorageMode, StorageModeCng, StringComparison.Ordinal) &&
-                !string.IsNullOrWhiteSpace(meta.CngKeyName) &&
-                CngKey.Exists(meta.CngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider))
+                (string.Equals(meta.StorageMode, StorageModeCng, StringComparison.Ordinal) ||
+                 string.Equals(meta.StorageMode, StorageModeCngMachine, StringComparison.Ordinal)) &&
+                !string.IsNullOrWhiteSpace(meta.CngKeyName))
             {
-                using var cngKey = CngKey.Open(meta.CngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider);
-                cngKey.Delete();
+                CngKeyOpenOptions openOptions = string.Equals(meta.StorageMode, StorageModeCngMachine, StringComparison.Ordinal)
+                    ? CngKeyOpenOptions.MachineKey
+                    : CngKeyOpenOptions.None;
+                if (CngKey.Exists(meta.CngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider, openOptions))
+                {
+                    using var cngKey = CngKey.Open(meta.CngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider, openOptions);
+                    cngKey.Delete();
+                }
             }
         }
         catch
@@ -306,14 +345,18 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
 
     private StoredIdentityMetadata CreateProtectedKeyPairLocked(string deviceId, string ownerKey, string displayName)
     {
+        bool isMachineScoped = _paths.StorageScope == StorageSecurityScope.ServiceMachineScoped;
         string dirHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(_paths.RootDirectory.ToLowerInvariant())))[..12];
-        string cngKeyName = $"PhoneKey.WinIdentity.v1.{dirHash}.{deviceId}";
+        string cngKeyName = isMachineScoped
+            ? $"PhoneKey.WinSvcIdentity.v1.{dirHash}.{deviceId}"
+            : $"PhoneKey.WinIdentity.v1.{dirHash}.{deviceId}";
+        CngKeyOpenOptions openOptions = isMachineScoped ? CngKeyOpenOptions.MachineKey : CngKeyOpenOptions.None;
 
         try
         {
-            if (CngKey.Exists(cngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider))
+            if (CngKey.Exists(cngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider, openOptions))
             {
-                using var oldKey = CngKey.Open(cngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider);
+                using var oldKey = CngKey.Open(cngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider, openOptions);
                 oldKey.Delete();
             }
 
@@ -322,8 +365,16 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
                 Provider = CngProvider.MicrosoftSoftwareKeyStorageProvider,
                 ExportPolicy = CngExportPolicies.None,
                 KeyUsage = CngKeyUsages.Signing,
-                KeyCreationOptions = CngKeyCreationOptions.OverwriteExistingKey
+                KeyCreationOptions = isMachineScoped
+                    ? (CngKeyCreationOptions.MachineKey | CngKeyCreationOptions.OverwriteExistingKey)
+                    : CngKeyCreationOptions.OverwriteExistingKey
             };
+
+            if (isMachineScoped)
+            {
+                byte[] sddlBinary = ServiceDirectorySecurity.BuildMachineCngKeySecurityDescriptorBinary();
+                creationParams.Parameters.Add(new CngProperty("Security Descr", sddlBinary, CngDaclSecurityDescriptorOptions));
+            }
 
             using var cngKey = CngKey.Create(CngAlgorithm.ECDsaP256, cngKeyName, creationParams);
             using var ecdsa = new ECDsaCng(cngKey);
@@ -336,7 +387,7 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
                 DeviceId = deviceId,
                 OwnerKey = ownerKey,
                 DisplayName = displayName,
-                StorageMode = StorageModeCng,
+                StorageMode = isMachineScoped ? StorageModeCngMachine : StorageModeCng,
                 CngKeyName = cngKeyName,
                 PublicKeySpkiBase64 = validated.SubjectPublicKeyInfoBase64,
                 PublicKeyFingerprint = validated.FingerprintSha256,
@@ -348,7 +399,8 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
         {
             _logger?.LogWarning(
                 ex,
-                "Windows CNG persisted key creation unavailable in current context; falling back to DPAPI CurrentUser-encrypted PKCS#8 storage.");
+                "Windows CNG persisted key creation ({Scope}) unavailable in current context; falling back to DPAPI-encrypted PKCS#8 storage.",
+                _paths.StorageScope);
 
             using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             byte[] spkiBytes = ecdsa.ExportSubjectPublicKeyInfo();
@@ -358,7 +410,10 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
             byte[] pkcs8 = ecdsa.ExportPkcs8PrivateKey();
             try
             {
-                byte[] protectedBlob = ProtectedData.Protect(pkcs8, DpapiKeyEntropy, DataProtectionScope.CurrentUser);
+                byte[] protectedBlob = ProtectedData.Protect(
+                    pkcs8,
+                    isMachineScoped ? ServiceMachineDpapiKeyEntropy : DpapiKeyEntropy,
+                    isMachineScoped ? DataProtectionScope.LocalMachine : DataProtectionScope.CurrentUser);
                 string tmpKey = _paths.WindowsIdentityKeyFallbackPath + ".tmp";
                 File.WriteAllBytes(tmpKey, protectedBlob);
                 File.Move(tmpKey, _paths.WindowsIdentityKeyFallbackPath, overwrite: true);
@@ -373,7 +428,7 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
                 DeviceId = deviceId,
                 OwnerKey = ownerKey,
                 DisplayName = displayName,
-                StorageMode = StorageModeDpapi,
+                StorageMode = isMachineScoped ? StorageModeDpapiMachine : StorageModeDpapi,
                 CngKeyName = null,
                 PublicKeySpkiBase64 = validated.SubjectPublicKeyInfoBase64,
                 PublicKeyFingerprint = validated.FingerprintSha256,
@@ -388,10 +443,17 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
         if (string.Equals(meta.StorageMode, StorageModeCng, StringComparison.Ordinal))
         {
             return !string.IsNullOrWhiteSpace(meta.CngKeyName) &&
-                   CngKey.Exists(meta.CngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider);
+                   CngKey.Exists(meta.CngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider, CngKeyOpenOptions.None);
         }
 
-        if (string.Equals(meta.StorageMode, StorageModeDpapi, StringComparison.Ordinal))
+        if (string.Equals(meta.StorageMode, StorageModeCngMachine, StringComparison.Ordinal))
+        {
+            return !string.IsNullOrWhiteSpace(meta.CngKeyName) &&
+                   CngKey.Exists(meta.CngKeyName, CngProvider.MicrosoftSoftwareKeyStorageProvider, CngKeyOpenOptions.MachineKey);
+        }
+
+        if (string.Equals(meta.StorageMode, StorageModeDpapi, StringComparison.Ordinal) ||
+            string.Equals(meta.StorageMode, StorageModeDpapiMachine, StringComparison.Ordinal))
         {
             return File.Exists(_paths.WindowsIdentityKeyFallbackPath);
         }
@@ -467,9 +529,13 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
         PublicKeyFormat = PhoneKeyProtocolConstants.SupportedPublicKeyFormat,
         PublicKeySpkiBase64 = meta.PublicKeySpkiBase64,
         PublicKeyFingerprint = meta.PublicKeyFingerprint,
-        KeyStorageProvider = string.Equals(meta.StorageMode, StorageModeCng, StringComparison.Ordinal)
-            ? "Windows CNG (Microsoft Software Key Storage Provider — Non-Exportable)"
-            : "Windows DPAPI (CurrentUser Encrypted PKCS#8)",
+        KeyStorageProvider = meta.StorageMode switch
+        {
+            StorageModeCng => "Windows CNG (Microsoft Software Key Storage Provider — Non-Exportable User Key)",
+            StorageModeCngMachine => "Windows CNG (Microsoft Software Key Storage Provider — Non-Exportable Service-ACL Machine Key)",
+            StorageModeDpapiMachine => "Windows DPAPI (ACL-Hardened Service Machine Encrypted PKCS#8)",
+            _ => "Windows DPAPI (CurrentUser Encrypted PKCS#8)"
+        },
         IsRegisteredOnServer = meta.IsRegisteredOnServer,
         RegisteredServerUrl = meta.RegisteredServerUrl,
         RegisteredAtUtc = meta.RegisteredAtUtc,

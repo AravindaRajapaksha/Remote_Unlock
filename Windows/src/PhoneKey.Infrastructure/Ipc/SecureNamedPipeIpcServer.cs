@@ -48,6 +48,7 @@ public sealed class SecureNamedPipeIpcServer
     }
 
     public string PipeName => _pipeName;
+    public SecurityIdentifier? AuthorizedOwnerSid => _authorizedOwnerSid;
 
     public PipeSecurity BuildHardenedPipeSecurity()
     {
@@ -64,19 +65,36 @@ public sealed class SecureNamedPipeIpcServer
             PipeAccessRights.FullControl,
             AccessControlType.Deny));
 
-        // Explicit ALLOW rules ONLY for LocalSystem (LogonUI / Service), Administrators, and authorized owner
+        // Explicit ALLOW rules ONLY for LocalSystem (LogonUI / Service), Administrators,
+        // the running service principal SID, and the explicitly configured authorized owner SID.
+        var localSystemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+        var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+
         security.AddAccessRule(new PipeAccessRule(
-            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            localSystemSid,
             PipeAccessRights.FullControl,
             AccessControlType.Allow));
 
         security.AddAccessRule(new PipeAccessRule(
-            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            adminsSid,
             PipeAccessRights.ReadWrite,
             AccessControlType.Allow));
 
+        var currentProcessSid = WindowsIdentity.GetCurrent().User;
+        if (currentProcessSid is not null &&
+            !currentProcessSid.Equals(localSystemSid) &&
+            !currentProcessSid.Equals(adminsSid))
+        {
+            security.AddAccessRule(new PipeAccessRule(
+                currentProcessSid,
+                PipeAccessRights.FullControl,
+                AccessControlType.Allow));
+        }
+
         if (_authorizedOwnerSid is not null &&
-            !_authorizedOwnerSid.IsWellKnown(WellKnownSidType.LocalSystemSid))
+            !_authorizedOwnerSid.Equals(localSystemSid) &&
+            !_authorizedOwnerSid.Equals(adminsSid) &&
+            (currentProcessSid is null || !_authorizedOwnerSid.Equals(currentProcessSid)))
         {
             security.AddAccessRule(new PipeAccessRule(
                 _authorizedOwnerSid,

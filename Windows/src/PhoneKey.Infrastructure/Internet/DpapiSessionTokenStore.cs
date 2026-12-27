@@ -16,6 +16,8 @@ public sealed class DpapiSessionTokenStore : IInternetSessionStore
 {
     private static readonly byte[] DpapiEntropy =
         Encoding.UTF8.GetBytes("PhoneKey.InternetSessionToken.v1");
+    private static readonly byte[] ServiceMachineDpapiEntropy =
+        Encoding.UTF8.GetBytes("PhoneKey.InternetSessionToken.ServiceMachine.v1");
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -44,7 +46,11 @@ public sealed class DpapiSessionTokenStore : IInternetSessionStore
             byte[]? plaintext = null;
             try
             {
-                plaintext = ProtectedData.Unprotect(encrypted, DpapiEntropy, DataProtectionScope.CurrentUser);
+                bool isMachineScoped = _paths.StorageScope == StorageSecurityScope.ServiceMachineScoped;
+                plaintext = ProtectedData.Unprotect(
+                    encrypted,
+                    isMachineScoped ? ServiceMachineDpapiEntropy : DpapiEntropy,
+                    isMachineScoped ? DataProtectionScope.LocalMachine : DataProtectionScope.CurrentUser);
                 var session = JsonSerializer.Deserialize<IssuedDeviceSession>(plaintext, JsonOptions);
                 if (session is null ||
                     string.IsNullOrWhiteSpace(session.SessionId) ||
@@ -83,7 +89,11 @@ public sealed class DpapiSessionTokenStore : IInternetSessionStore
             byte[] plaintext = JsonSerializer.SerializeToUtf8Bytes(session, JsonOptions);
             try
             {
-                byte[] encrypted = ProtectedData.Protect(plaintext, DpapiEntropy, DataProtectionScope.CurrentUser);
+                bool isMachineScoped = _paths.StorageScope == StorageSecurityScope.ServiceMachineScoped;
+                byte[] encrypted = ProtectedData.Protect(
+                    plaintext,
+                    isMachineScoped ? ServiceMachineDpapiEntropy : DpapiEntropy,
+                    isMachineScoped ? DataProtectionScope.LocalMachine : DataProtectionScope.CurrentUser);
                 string tmp = _paths.InternetSessionFilePath + ".tmp";
                 await File.WriteAllBytesAsync(tmp, encrypted, cancellationToken);
                 File.Move(tmp, _paths.InternetSessionFilePath, overwrite: true);

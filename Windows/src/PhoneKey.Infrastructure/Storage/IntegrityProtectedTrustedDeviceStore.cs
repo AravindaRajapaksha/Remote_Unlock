@@ -25,6 +25,8 @@ public sealed class IntegrityProtectedTrustedDeviceStore : ITrustedDeviceStore
 {
     private static readonly byte[] DpapiEntropy =
         Encoding.UTF8.GetBytes("PhoneKey.TrustedDeviceStore.IntegrityKey.v1");
+    private static readonly byte[] ServiceMachineDpapiEntropy =
+        Encoding.UTF8.GetBytes("PhoneKey.TrustedDeviceStore.IntegrityKey.ServiceMachine.v1");
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -254,12 +256,18 @@ public sealed class IntegrityProtectedTrustedDeviceStore : ITrustedDeviceStore
 
     private byte[] GetOrCreateIntegrityKey()
     {
+        bool isMachineScoped = _paths.StorageScope == StorageSecurityScope.ServiceMachineScoped;
+        DataProtectionScope scope = isMachineScoped
+            ? DataProtectionScope.LocalMachine
+            : DataProtectionScope.CurrentUser;
+        byte[] entropy = isMachineScoped ? ServiceMachineDpapiEntropy : DpapiEntropy;
+
         if (File.Exists(_paths.StoreIntegrityKeyFilePath))
         {
             try
             {
                 byte[] protectedKey = File.ReadAllBytes(_paths.StoreIntegrityKeyFilePath);
-                byte[] unprotected = ProtectedData.Unprotect(protectedKey, DpapiEntropy, DataProtectionScope.CurrentUser);
+                byte[] unprotected = ProtectedData.Unprotect(protectedKey, entropy, scope);
                 if (unprotected.Length != 32)
                 {
                     throw new TrustedStoreIntegrityException("DPAPI-protected store integrity key has unexpected length.");
@@ -278,7 +286,7 @@ public sealed class IntegrityProtectedTrustedDeviceStore : ITrustedDeviceStore
         }
 
         byte[] newKey = RandomNumberGenerator.GetBytes(32);
-        byte[] encrypted = ProtectedData.Protect(newKey, DpapiEntropy, DataProtectionScope.CurrentUser);
+        byte[] encrypted = ProtectedData.Protect(newKey, entropy, scope);
         File.WriteAllBytes(_paths.StoreIntegrityKeyFilePath, encrypted);
         return newKey;
     }

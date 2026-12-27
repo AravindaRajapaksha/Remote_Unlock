@@ -88,13 +88,37 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IInternetConnectionManager, InternetConnectionManager>();
         services.AddSingleton<IInternetPairingService, InternetPairingService>();
 
-        // Phase 07/07C Secure Background Service IPC, Operating Mode Bridge & Read-Only Host Diagnostics
-        services.AddSingleton<IIpcCallerAuthorizer>(_ => new IpcCallerAuthorizer());
-        services.AddSingleton<IBackgroundAuthenticationCoordinator, BackgroundAuthenticationCoordinator>();
+        // Phase 07/07C/09A Secure Background Service IPC, Operating Mode Bridge & Read-Only Host Diagnostics
+        var loadedSvcConfig = paths.TryLoadServiceConfig();
+        IReadOnlyList<string>? ipcExecutableAllowlist =
+            loadedSvcConfig is not null &&
+            string.Equals(loadedSvcConfig.HostingMode, "WindowsService", StringComparison.OrdinalIgnoreCase) &&
+            loadedSvcConfig.AllowedIpcExecutables.Count > 0
+                ? loadedSvcConfig.AllowedIpcExecutables
+                : null;
+
+        services.AddSingleton<IIpcCallerAuthorizer>(_ => new IpcCallerAuthorizer(ipcExecutableAllowlist));
+        services.AddSingleton<IBackgroundAuthenticationCoordinator>(sp => new BackgroundAuthenticationCoordinator(
+            sp.GetRequiredService<IIpcCallerAuthorizer>(),
+            sp.GetRequiredService<IInternetConnectionManager>(),
+            sp.GetRequiredService<ITrustedDeviceStore>(),
+            sp.GetRequiredService<ISettingsStore>(),
+            sp.GetRequiredService<IBluetoothScanner>(),
+            sp.GetRequiredService<ChallengeManager>(),
+            sp.GetRequiredService<IAuthenticationEngine>(),
+            sp.GetRequiredService<ISystemInfoProvider>(),
+            sp.GetRequiredService<IActivityHistoryStore>(),
+            sp.GetRequiredService<IClock>(),
+            sp.GetService<ILogger<BackgroundAuthenticationCoordinator>>(),
+            sp.GetService<IWindowsSessionStateMonitor>(),
+            sp.GetService<IInternetPairingService>(),
+            sp.GetRequiredService<AppDataPaths>(),
+            sp.GetService<ILocalBackendSupervisorStatusProvider>()));
         services.AddSingleton(_ => new SecureNamedPipeIpcClient(PhoneKeyIpcConstants.AuthServicePipeName));
         services.AddSingleton<ISecureIpcClient>(sp => sp.GetRequiredService<SecureNamedPipeIpcClient>());
         services.AddSingleton<IDesktopServiceBridge, DesktopServiceBridge>();
         services.AddSingleton<IWindowsIntegrationDiagnosticsService, WindowsIntegrationDiagnosticsService>();
+        services.AddSingleton<ServiceMigrationCoordinator>();
 
         return services;
     }
