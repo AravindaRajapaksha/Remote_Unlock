@@ -28,6 +28,16 @@ public sealed class AppDataPaths
         "NuranovaSolutions",
         "PhoneKey");
 
+    public static string DefaultPublicTlsInfoDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        "NuranovaSolutions",
+        "PhoneKeyPublic");
+
+    public static string DefaultServiceInstallRoot => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+        "NuranovaSolutions",
+        "PhoneKey");
+
     public string RootDirectory { get; }
     public StorageSecurityScope StorageScope { get; }
     public string? GlobalCoordinationScope { get; }

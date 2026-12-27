@@ -56,6 +56,7 @@ public static class Program
                 "migrate-service" => await RunMigrateServiceAsync(provider, subArgs),
                 "verify-rollback" => await RunVerifyRollbackAsync(provider, subArgs),
                 "service-status" => await RunServiceStatusAsync(provider),
+                "verify-acl" => RunVerifyAcl(subArgs),
                 _ => PrintUnknownCommand(command)
             };
         }
@@ -417,6 +418,10 @@ public static class Program
         string? ownerAccount = GetArgValue(args, "--owner-account");
         string? nodeExe = GetArgValue(args, "--node-exe");
         string? serverDir = GetArgValue(args, "--server-dir");
+        string? databaseUrl = GetArgValue(args, "--database-url");
+        string? localTlsDir = GetArgValue(args, "--local-tls-dir");
+        string? publicTlsDir = GetArgValue(args, "--public-tls-dir");
+        string? logDir = GetArgValue(args, "--log-dir");
         bool enableBackendSup = args.Any(a => string.Equals(a, "--enable-backend-supervision", StringComparison.OrdinalIgnoreCase));
         int port = 8443;
         if (int.TryParse(GetArgValue(args, "--port"), out int parsedPort) && parsedPort >= 1024 && parsedPort <= 65535)
@@ -435,6 +440,10 @@ public static class Program
             Enabled = enableBackendSup,
             NodeExecutablePath = nodeExe ?? string.Empty,
             ServerDirectory = serverDir ?? string.Empty,
+            DatabaseUrl = databaseUrl,
+            LocalTlsDirectory = localTlsDir,
+            PublicTlsInfoDirectory = publicTlsDir,
+            LogDirectory = logDir,
             Port = port
         };
         backendCfg.Normalize();
@@ -496,6 +505,14 @@ public static class Program
         Console.WriteLine($"WebSocket Authenticated: {st.IsWebSocketAuthenticated}");
         Console.WriteLine($"Windows Session State  : {st.WindowsSessionState}");
         Console.WriteLine($"Windows Device ID      : {st.WindowsDeviceId ?? "Uninitialized"}");
+        if (!string.IsNullOrWhiteSpace(st.WindowsKeyStorageProvider))
+        {
+            Console.WriteLine($"Key Protection         : {st.WindowsKeyStorageProvider}");
+        }
+        if (!string.IsNullOrWhiteSpace(st.WindowsPublicKeyFingerprint))
+        {
+            Console.WriteLine($"Key Fingerprint        : {st.WindowsPublicKeyFingerprint}");
+        }
         Console.WriteLine($"Paired / Online Phones : {st.PairedSmartphoneCount} / {st.OnlinePairedSmartphoneCount} (Primary={st.PrimarySmartphoneDeviceId ?? "None"})");
         Console.WriteLine($"Backend Supervision    : {st.LocalBackendSupervisionState} (PID={st.LocalBackendManagedPid?.ToString() ?? "none"}, Restarts={st.LocalBackendRestartCount})");
         if (!string.IsNullOrWhiteSpace(st.LocalBackendStatusMessage))
@@ -505,6 +522,32 @@ public static class Program
         Console.WriteLine($"WindowsUnlockImplemented: {st.WindowsUnlockImplemented}");
         Console.WriteLine($"WindowsUnlockAuthority  : {st.WindowsUnlockAuthority}");
         return 0;
+    }
+
+    private static int RunVerifyAcl(string[] args)
+    {
+        string? targetPath = GetArgValue(args, "--path");
+        string mode = (GetArgValue(args, "--mode") ?? "readonly").Trim().ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(targetPath))
+        {
+            Console.Error.WriteLine("Error: --path <file-or-dir> is required.");
+            return 2;
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            Console.Error.WriteLine("ACL verification is supported on Windows only.");
+            return 1;
+        }
+
+        bool ok = mode == "strict"
+            ? PhoneKey.Infrastructure.System.ServiceDirectorySecurity.VerifyHardenedServiceDirectoryAcl(targetPath, out string summary)
+            : PhoneKey.Infrastructure.System.ServiceDirectorySecurity.VerifyNoUnauthorizedWriteAccess(targetPath, out summary);
+
+        Console.WriteLine($"Path   : {targetPath}");
+        Console.WriteLine($"Mode   : {mode}");
+        Console.WriteLine($"Result : {(ok ? "PASS" : "FAIL")} - {summary}");
+        return ok ? 0 : 1;
     }
 
     private static bool IsHelpArg(string arg) =>
@@ -537,5 +580,6 @@ public static class Program
         Console.WriteLine("  migrate-service [options]       Non-destructively migrate user settings & HMAC pins to Session 0 ProgramData");
         Console.WriteLine("  verify-rollback [--source DIR]  Verify %LOCALAPPDATA% identity, CNG key, and HMAC store remain intact");
         Console.WriteLine("  service-status                  Query live PhoneKey.Service status over ACL-hardened Named Pipe IPC");
+        Console.WriteLine("  verify-acl --path P [--mode M]  Verify NTFS DACL hardening (readonly tamper-protection or strict ProgramData)");
     }
 }

@@ -991,7 +991,9 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
             : null;
 
         WindowsDeviceIdentityInfo? effectiveIdentity = localIdentity;
-        if (effectiveIdentity is null && !string.IsNullOrWhiteSpace(ipc.WindowsDeviceId))
+        if (!string.IsNullOrWhiteSpace(ipc.WindowsDeviceId) &&
+            (effectiveIdentity is null ||
+             !string.Equals(effectiveIdentity.DeviceId, ipc.WindowsDeviceId, StringComparison.Ordinal)))
         {
             effectiveIdentity = new WindowsDeviceIdentityInfo
             {
@@ -1001,8 +1003,10 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
                 PublicKeyAlgorithm = PhoneKeyProtocolConstants.SupportedPublicKeyAlgorithm,
                 PublicKeyFormat = PhoneKeyProtocolConstants.SupportedPublicKeyFormat,
                 PublicKeySpkiBase64 = string.Empty,
-                PublicKeyFingerprint = string.Empty,
-                KeyStorageProvider = "Background Service Managed",
+                PublicKeyFingerprint = ipc.WindowsPublicKeyFingerprint ?? string.Empty,
+                KeyStorageProvider = string.IsNullOrWhiteSpace(ipc.WindowsKeyStorageProvider)
+                    ? "Background Service Managed"
+                    : ipc.WindowsKeyStorageProvider,
                 IsRegisteredOnServer = ipc.IsDeviceRegistered,
                 RegisteredServerUrl = ipc.ServerBaseUrl,
                 IsRevoked = parsedState == InternetConnectionState.DeviceRevoked

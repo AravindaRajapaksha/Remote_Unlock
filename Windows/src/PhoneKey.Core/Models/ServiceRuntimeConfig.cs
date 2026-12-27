@@ -59,6 +59,10 @@ public sealed class LocalBackendSupervisorConfig
     public string NodeExecutablePath { get; set; } = string.Empty;
     public string ServerDirectory { get; set; } = string.Empty;
     public string EntryScriptRelativePath { get; set; } = "scripts/start-local-wifi.mjs";
+    public string? DatabaseUrl { get; set; }
+    public string? LocalTlsDirectory { get; set; }
+    public string? PublicTlsInfoDirectory { get; set; }
+    public string? LogDirectory { get; set; }
     public int Port { get; set; } = 8443;
     public string BindAddress { get; set; } = "0.0.0.0";
     public int HealthCheckIntervalSeconds { get; set; } = 15;
@@ -69,6 +73,10 @@ public sealed class LocalBackendSupervisorConfig
         if (Port < 1024 || Port > 65535) Port = 8443;
         if (string.IsNullOrWhiteSpace(BindAddress)) BindAddress = "0.0.0.0";
         if (string.IsNullOrWhiteSpace(EntryScriptRelativePath)) EntryScriptRelativePath = "scripts/start-local-wifi.mjs";
+        DatabaseUrl = string.IsNullOrWhiteSpace(DatabaseUrl) ? null : DatabaseUrl.Trim();
+        LocalTlsDirectory = string.IsNullOrWhiteSpace(LocalTlsDirectory) ? null : LocalTlsDirectory.Trim();
+        PublicTlsInfoDirectory = string.IsNullOrWhiteSpace(PublicTlsInfoDirectory) ? null : PublicTlsInfoDirectory.Trim();
+        LogDirectory = string.IsNullOrWhiteSpace(LogDirectory) ? null : LogDirectory.Trim();
         HealthCheckIntervalSeconds = Math.Clamp(HealthCheckIntervalSeconds, 5, 120);
         MaxRestartBackoffSeconds = Math.Clamp(MaxRestartBackoffSeconds, 10, 300);
     }
@@ -109,7 +117,7 @@ public sealed class PhoneKeyServiceConfig
     public string? AuthorizedOwnerSid { get; set; }
 
     /// <summary>
-    /// Human-readable audit label of the authorized owner account (e.g., <c>RUSALA_SM02\rusal</c>).
+    /// Human-readable audit label of the authorized owner account (e.g., <c>WORKSTATION\username</c>).
     /// </summary>
     public string? AuthorizedOwnerAccount { get; set; }
 

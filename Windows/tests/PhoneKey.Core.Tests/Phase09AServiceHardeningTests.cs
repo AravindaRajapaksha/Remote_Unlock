@@ -110,9 +110,14 @@ public sealed class Phase09AServiceHardeningTests
 
             var targetSettings = await new JsonSettingsStore(targetPaths).LoadAsync();
             Assert.Equal(AppSettings.CurrentSettingsSchemaVersion, targetSettings.SettingsSchemaVersion);
+            Assert.Equal("https://127.0.0.1:8443", targetSettings.ServerBaseUrl);
             Assert.True(targetSettings.IsRemoteAuthorizationAuthorized);
             Assert.Equal(consentTs, targetSettings.RemoteAuthorizationConsentAtUtc);
             Assert.Equal("and_0be7f02b9ca2f68f", targetSettings.SelectedRegisteredDeviceId);
+
+            // Source settings URL must remain 100% untouched for Console Mode rollback
+            var preservedSourceSettings = await sourceSettingsStore.LoadAsync();
+            Assert.Equal("https://192.168.10.82:8443", preservedSourceSettings.ServerBaseUrl);
 
             var targetTrustedStore = new IntegrityProtectedTrustedDeviceStore(targetPaths);
             Assert.True(await targetTrustedStore.VerifyStoreIntegrityAsync());
@@ -456,10 +461,65 @@ public sealed class Phase09AServiceHardeningTests
             var parsed = new CommonSecurityDescriptor(isContainer: false, isDS: false, sdBinary, 0);
             Assert.NotNull(parsed.DiscretionaryAcl);
             Assert.True(parsed.DiscretionaryAcl!.Count >= 2);
+            Assert.Null(parsed.Owner);
+
+            // Tamper-protection verifier must pass on hardened directory and fail when Users gets Modify access
+            Assert.True(
+                ServiceDirectorySecurity.VerifyNoUnauthorizedWriteAccess(dir, out string roSummary),
+                roSummary);
+            Assert.Contains("StandardUserWriteRules=0", roSummary, StringComparison.Ordinal);
+
+            var dirInfo = new DirectoryInfo(dir);
+            var sec = dirInfo.GetAccessControl();
+            sec.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+                FileSystemRights.Modify,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+            dirInfo.SetAccessControl(sec);
+            Assert.False(ServiceDirectorySecurity.VerifyNoUnauthorizedWriteAccess(dir, out string tamperSummary));
+            Assert.Contains("Unauthorized standard-user write ACE", tamperSummary, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {
             if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LocalWifiBackendSupervisor_PublicTlsMirror_CopiesOnlyPublicFiles_NeverPrivateKey()
+    {
+        string tlsDir = CreateTempDir("TlsSrc");
+        string publicDir = CreateTempDir("TlsPub");
+        try
+        {
+            File.WriteAllText(Path.Combine(tlsDir, "server-key.pem"), "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----");
+            File.WriteAllText(Path.Combine(tlsDir, "server-cert.pem"), "-----BEGIN CERTIFICATE-----\nPUBLIC\n-----END CERTIFICATE-----");
+            File.WriteAllText(Path.Combine(tlsDir, "local-server-info.json"), "{\"httpsBaseUrl\":\"https://10.0.0.5:8443\"}");
+            File.WriteAllText(Path.Combine(tlsDir, "local-server.pid"), "4242");
+            File.WriteAllText(Path.Combine(tlsDir, "server-identity.json"), "{\"serverId\":\"srv_test\"}");
+
+            var cfg = new LocalBackendSupervisorConfig
+            {
+                Enabled = true,
+                LocalTlsDirectory = tlsDir,
+                PublicTlsInfoDirectory = publicDir
+            };
+
+            LocalWifiBackendSupervisor.MirrorPublicLocalTlsInfoIfConfigured(cfg);
+
+            Assert.True(File.Exists(Path.Combine(publicDir, "server-cert.pem")));
+            Assert.True(File.Exists(Path.Combine(publicDir, "local-server-info.json")));
+            Assert.True(File.Exists(Path.Combine(publicDir, "local-server.pid")));
+            // Private key and internal metadata MUST NEVER be mirrored to the public directory
+            Assert.False(File.Exists(Path.Combine(publicDir, "server-key.pem")));
+            Assert.False(File.Exists(Path.Combine(publicDir, "server-identity.json")));
+        }
+        finally
+        {
+            if (Directory.Exists(tlsDir)) Directory.Delete(tlsDir, recursive: true);
+            if (Directory.Exists(publicDir)) Directory.Delete(publicDir, recursive: true);
         }
     }
 

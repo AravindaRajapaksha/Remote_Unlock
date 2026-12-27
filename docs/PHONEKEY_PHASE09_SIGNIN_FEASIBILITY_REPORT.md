@@ -245,3 +245,44 @@ Because native Windows 11 Home passwordless unlock is **NO-GO**, the recommended
 - **Native Windows 11 Home 25H2 Passwordless Unlock (`RUSALA_SM02`, Microsoft Account, `RunAsPPL=2`):** **`NO-GO`** — Honestly and conclusively unsupported by Microsoft without violating PhoneKey's security boundaries.
 - **Windows 11 Pro/Enterprise + Microsoft Entra ID Native FIDO2/Web Sign-In Pivot:** **`CONDITIONAL GO`** — Requires OS edition upgrade, Entra ID join, standards-based FIDO2/Web Sign-in adoption, and an isolated test VM/device.
 - **Hardened Session 0 `NT SERVICE\PhoneKeyBackgroundService` Architecture (`windowsUnlockAuthority=false`):** **`GO`** — Fully supported on `RUSALA_SM02`, directly strengthens PhoneKey's pre-logon background reliability, and requires zero security compromises.
+
+---
+
+## 12. Windows 11 Pro (`SHEHAN`) Lock-Screen Unlock Feasibility Reassessment (2026-12-28)
+
+Following workspace synchronization to the personal Lenovo V14 laptop (`SHEHAN`), which runs **Microsoft Windows 11 Pro**, actual Windows lock-screen unlock feasibility was reassessed specifically for Windows 11 Pro under our strict requirements: **unlocking Windows using fingerprint authentication through our own PhoneKey Android application without paid subscriptions, organizational cloud dependencies, stored/replayed Windows passwords, or weakening OS security**.
+
+### A. Verified Live Read-Only Host Profile (`SHEHAN`)
+
+| Property | Confirmed Live Value on `SHEHAN` | Delta vs. Office PC (`RUSALA_SM02`) |
+| :--- | :--- | :--- |
+| **OS Edition / Build** | `Microsoft Windows 11 Pro` (`EditionID=Professional`, `24H2`, Build `26100.9168`, x64) | Upgraded from Windows 11 Home (`Core`) to **Pro** (`Professional`) |
+| **Active Account** | `SHEHAN\wwwar`, `PrincipalSource=MicrosoftAccount`, `AzureAdJoined=NO`, `DomainJoined=NO`, `WorkplaceJoined=NO` | Same standalone consumer Microsoft Account (`CloudAP`) model |
+| **LSA & Kernel Security** | **`RunAsPPL=2`, `RunAsPPLBoot=2`**, **`VBS=2`**, **`KMCI/HVCI=2`**, **`UMCI=2`** | **Stricter:** VBS + HVCI Memory Integrity + Smart App Control (`VerifiedAndReputablePolicyState=1`) are all active |
+| **Virtualization & Pro Controls** | `HypervisorPresent=True`, Hyper-V registry present, `ConfigCI` / `App Control for Business` (`SmartAppControl.xml`) available | **New on Pro:** Supports **Hyper-V isolated test VMs** and **App Control for Business (WDAC)** policies |
+| **Bluetooth Hardware** | `ActiveDevices=31` (Bluetooth radio present) | **New on `SHEHAN`:** Optional BLE available (unavailable on `RUSALA_SM02`) |
+| **Credential Providers** | `21` standard Microsoft providers; Companion Device provider (`{48B4E58D-...}`) not present; PhoneKey prototype **`CP_Registered=False`, `CLSID_Registered=False`, `System32_Dll=False`** | Identical security invariants preserved |
+
+### B. Reassessment Matrix — Windows 11 Pro Without Paid Subscriptions, Org Cloud, or Password Storage
+
+| Candidate Unlock Mechanism on Windows 11 Pro (`SHEHAN`) | Free & No Org Cloud? | Accepts Custom PhoneKey Android ECDSA? | Unlocks Win 11 Pro Lock Screen? | Official Microsoft Learn Technical Verdict |
+| :--- | :---: | :---: | :---: | :--- |
+| **Custom Credential Provider V2 + Custom LSA Auth Package / `MSV1_0` Subauth** (even if switching to a Local SAM account on Pro) | Yes (Local SAM) | Only with Microsoft-signed LSA DLL | **NO** | `RunAsPPL=2` + `VBS=2` + `HVCI=2` remain enforced on Windows 11 Pro. Microsoft Learn (*Configuring Additional LSA Protection*) confirms `LSASS.exe` refuses any custom LSA DLL not signed by Microsoft (Microsoft LSA File Signing Service + SDL). Disabling `RunAsPPL` is strictly prohibited. |
+| **Smart Card / Virtual Smart Card (`Smartcard*` Providers)** | **NO** (Requires AD DS + AD CS PKI or Entra ID CBA) | **NO** (Requires X.509 PKI + WHQL minidriver) | **NO** on Workgroup/Local/MSA | Microsoft Learn (*Windows Smart Card Technical Reference*) explicitly states: *"Smart cards can only be used to sign in to domain accounts or Microsoft Entra ID accounts. Smart cards can't be used with local accounts."* |
+| **Native Windows FIDO2 / CTAP2 Security Key Sign-In** | **NO** (Requires Microsoft Entra ID Join / Hybrid Join) | **NO** (Requires CTAP2/FIDO2 authenticator, not custom ECDSA) | **NO** on Workgroup/MSA | Microsoft Learn (*Passwordless security key sign-in to Windows devices*) requires Microsoft Entra ID (Cloud or Hybrid joined) — not standalone workgroup or consumer MSA accounts. |
+| **Microsoft Entra Web Sign-In** | **NO** (Requires Microsoft Entra ID Join + cloud/MDM) | **NO** (Uses Microsoft Entra / Authenticator, not custom PhoneKey ECDSA) | **NO** on Workgroup/MSA | Microsoft Learn (*Web sign-in for Windows*) requires Microsoft Entra ID join (`WsiAccount` cloud broker) and internet connectivity. |
+| **Windows 11 Third-Party Passkey Plugin (`IPluginAuthenticator`)** | Yes | Could bridge web/app passkeys only | **NO** (Web/Apps ONLY) | Serves WebAuthn in browsers/apps only; does **not** participate in Windows OS lock-screen logon/unlock even on Windows 11 Pro. |
+| **Windows Biometric Framework (`WBDI` Virtual Sensor Driver)** | **NO** (Requires paid EV Hardware Dev Center WHQL/Attestation signing) | **NO** (WBDI biometric pipeline, not remote ECDSA) | **NO** without disabling Secure Boot / Test Signing | `HVCI=2` + Secure Boot block unsigned/test-signed drivers; EV WHQL signing requires commercial organization vetting and is intended strictly for local physical sensors. |
+| **Consumer MSA Cross-Device Hybrid Passkey (`caBLE` via BLE)** | Yes (BLE present on `SHEHAN`) | **NO** | **NO** (Web/Apps ONLY) | Even with Bluetooth present on `SHEHAN`, consumer hybrid passkeys target browser/app sign-in, not standalone desktop lock-screen unlock. |
+| **Password/PIN Vault or Credential Replay Provider** | N/A | N/A | **PROHIBITED** | Violates non-negotiable security policy (`AGENTS.md` §5). |
+| **Phase 09A Hardened Session 0 Service (`NT SERVICE\PhoneKeyBackgroundService`)** | **Yes** | **Yes** (Real Keystore ECDSA P-256) | **NO** (`windowsUnlockAuthority=false`) | Fully supported on Windows 11 Pro once Smart App Control execution policy is resolved cleanly (e.g., App Control for Business policy or official toggle). |
+
+### C. Windows 11 Pro Reassessment Verdict (`SHEHAN`)
+
+- **Actual Native Windows 11 Pro Lock-Screen Unlock via Custom PhoneKey Android App (Free, Zero Org Cloud, Zero Password Storage, `RunAsPPL=2` Preserved):** **`NO-GO`** — Upgrading from Windows 11 Home to Windows 11 Pro does **not** remove Microsoft's core `LSASS` / `RunAsPPL=2` / `CloudAP` / directory-trust boundaries. No supported Microsoft mechanism allows a standalone consumer/workgroup Windows 11 Pro machine to accept a custom third-party Android ECDSA P-256 signature to mint a Windows logon/unlock token.
+- **Concrete Advantages Gained on Windows 11 Pro (`SHEHAN`):**
+  1. **Zero-Cost OS Eligibility for Future Standards Pivot:** If you later choose to test Microsoft-managed **Entra Web Sign-In** or **FIDO2** against an Entra ID tenant, `SHEHAN` already holds a Windows 11 Pro license.
+  2. **Built-In App Control for Business (WDAC):** Allows keeping enforced User-Mode Code Integrity (`UMCI=2`) while explicitly authorizing signed local PhoneKey developer builds (resolving Smart App Control friction cleanly).
+  3. **Built-In Hyper-V Virtualization (`HypervisorPresent=True`, `VBS=2`):** Enables safe, snapshot-reversible **isolated Windows 11 Pro VM testing** for any future native C++ Credential Provider V2 UI prototyping without ever touching the physical laptop's `LogonUI.exe` or registry.
+  4. **Bluetooth Hardware Available:** Enables optional local BLE diagnostics/proximity experiments on `SHEHAN` while keeping Local Wi-Fi HTTPS/WSS as the universal primary transport across both computers.
+- **Preserved Invariants:** All `RUSALA_SM02` findings remain valid; on both computers `windowsUnlockAuthority=false`, `WindowsUnlockImplemented=false`, `CP_Registered=False`, `CLSID_Registered=False`, `System32_Dll=False`.

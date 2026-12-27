@@ -7,11 +7,23 @@ All future development agents working in this repository **must** follow these r
 
 ---
 
-## 1. Session Startup & Context Discipline
+## 1. Session Startup & Multi-Computer Context Discipline
 
-1. **Read the current checkpoint first:** Before editing any code or making architectural assumptions, read `docs/PHONEKEY_CURRENT_CHECKPOINT_REPORT.md` (and the latest phase validation report under `docs/`).
-2. **Inspect Git state before modifying files:** Run `git status --short` and `git diff --stat`. Never revert, overwrite, or discard uncommitted valid work from prior sessions.
-3. **Verify live runtime state before acting:** Never assume cached IP addresses, running processes, or device registrations. Inspect live backend health, SQLite metadata (read-only), Windows `PhoneKey.Service` Named Pipe IPC (`GET_STATUS`), and connected ADB devices first.
+PhoneKey is actively developed and tested across **multiple legitimate computers** (including the office workstation `RUSALA_SM02` and the personal Lenovo V14 laptop `SHEHAN`, as well as any future workstation) synchronized through GitHub (`origin/main`). **Never assume the current machine is `RUSALA_SM02`**, and never hardcode usernames, drive letters, workspace locations, IP addresses, or computer names.
+
+At the beginning of **every** development session:
+
+1. **Run dynamic environment & restriction detection first:** Execute `.\scripts\phonekey-env-check.ps1` (or `-Fetch` when online) to dynamically detect:
+   - Current computer name, hardware model, Windows edition/version/build, and active user SID/source.
+   - Dynamic workspace root.
+   - Git status, current branch, local vs. remote commit history, and any uncommitted changes **before** ever pulling (preserve all uncommitted changes; never force-push or discard local work).
+   - Installed development tools (`dotnet`, `node`, `npm`, `java`, `adb`, MSVC, build artifacts).
+   - Local host-specific PhoneKey configuration (`%LOCALAPPDATA%`, `%ProgramData%`, `%ProgramFiles%`, `Server\prisma\phonekey.db`, `Server\data\local-tls`, SCM service state).
+   - Machine-specific security restrictions (**Smart App Control** `VerifiedAndReputablePolicyState`, Device Guard `VBS`/`UMCI`/`KMCI`, `LSA RunAsPPL`, Developer Mode, Bluetooth, Hyper-V).
+   - Which development, build, and physical tests are **AVAILABLE** vs. **BLOCKED** on this workstation.
+2. **Read the current checkpoint:** Read `docs/PHONEKEY_CURRENT_CHECKPOINT_REPORT.md` (and the latest phase report under `docs/`), keeping **Global Implementation Status** strictly separate from **Host-Specific Deployment/Validation Status** (`RUSALA_SM02` vs. `SHEHAN`).
+3. **Verify live runtime state before acting:** Never assume cached IP addresses, running processes, or device registrations. Inspect live backend health, Windows `PhoneKey.Service` Named Pipe IPC (`GET_STATUS`), and connected ADB devices first.
+4. **GitHub synchronization hygiene:** GitHub is the shared source of truth for source code, tests, scripts, and docs. **Never commit** private cryptographic keys, TLS private keys, session tokens, local SQLite databases, personal settings, trusted device secrets, or machine-specific authentication data (all excluded via `.gitignore` and `Server/.gitignore`). Never copy or recreate one computer's private cryptographic identity onto another computer.
 
 ---
 

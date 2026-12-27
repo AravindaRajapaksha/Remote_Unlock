@@ -209,6 +209,7 @@ public sealed class LocalWifiBackendSupervisor : BackgroundService, ILocalBacken
                 if (healthy)
                 {
                     _consecutiveFailures = 0;
+                    MirrorPublicLocalTlsInfoIfConfigured(_config);
                     UpdateSnapshot(
                         LocalBackendSupervisionState.RunningManaged,
                         managedPid: _managedProcess.Id,
@@ -295,6 +296,7 @@ public sealed class LocalWifiBackendSupervisor : BackgroundService, ILocalBacken
                 if (await SafeProbeHealthAsync(ct))
                 {
                     _consecutiveFailures = 0;
+                    MirrorPublicLocalTlsInfoIfConfigured(_config);
                     UpdateSnapshot(
                         LocalBackendSupervisionState.RunningManaged,
                         managedPid: proc.Id,
@@ -331,6 +333,76 @@ public sealed class LocalWifiBackendSupervisor : BackgroundService, ILocalBacken
 
         _logger?.LogInformation("Stopping managed Local Wi-Fi backend (PID={Pid}, Reason={Reason}).", _managedProcess.Id, reason);
         DisposeManagedProcessOnly();
+        CleanupMirroredPidFileIfConfigured(_config);
+    }
+
+    /// <summary>
+    /// Mirrors ONLY strictly public non-secret TLS metadata (<c>server-cert.pem</c>,
+    /// <c>local-server-info.json</c>, and <c>local-server.pid</c>) to the read-only public mirror
+    /// directory so the non-elevated desktop UI and diagnostics can display the Local Wi-Fi QR code
+    /// and verify pinned TLS health without ever accessing <c>server-key.pem</c> or <c>phonekey.db</c>.
+    /// </summary>
+    internal static void MirrorPublicLocalTlsInfoIfConfigured(LocalBackendSupervisorConfig cfg)
+    {
+        if (string.IsNullOrWhiteSpace(cfg.PublicTlsInfoDirectory))
+        {
+            return;
+        }
+
+        string sourceTlsDir = !string.IsNullOrWhiteSpace(cfg.LocalTlsDirectory)
+            ? cfg.LocalTlsDirectory
+            : (!string.IsNullOrWhiteSpace(cfg.ServerDirectory)
+                ? Path.Combine(cfg.ServerDirectory, "data", "local-tls")
+                : string.Empty);
+
+        if (string.IsNullOrWhiteSpace(sourceTlsDir) || !Directory.Exists(sourceTlsDir))
+        {
+            return;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(cfg.PublicTlsInfoDirectory);
+            // Strictly allowlist ONLY non-secret public files (NEVER server-key.pem!)
+            string[] allowedPublicFiles = { "server-cert.pem", "local-server-info.json", "local-server.pid" };
+            foreach (string fileName in allowedPublicFiles)
+            {
+                string src = Path.Combine(sourceTlsDir, fileName);
+                if (!File.Exists(src))
+                {
+                    continue;
+                }
+                string dst = Path.Combine(cfg.PublicTlsInfoDirectory, fileName);
+                string tmp = dst + ".tmp";
+                File.Copy(src, tmp, overwrite: true);
+                File.Move(tmp, dst, overwrite: true);
+            }
+        }
+        catch
+        {
+            // Best-effort public metadata mirror; never interrupt backend supervision.
+        }
+    }
+
+    private static void CleanupMirroredPidFileIfConfigured(LocalBackendSupervisorConfig cfg)
+    {
+        if (string.IsNullOrWhiteSpace(cfg.PublicTlsInfoDirectory))
+        {
+            return;
+        }
+
+        try
+        {
+            string pidFile = Path.Combine(cfg.PublicTlsInfoDirectory, "local-server.pid");
+            if (File.Exists(pidFile))
+            {
+                File.Delete(pidFile);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup
+        }
     }
 
     private void DisposeManagedProcessOnly()
@@ -419,14 +491,29 @@ public sealed class LocalWifiBackendSupervisor : BackgroundService, ILocalBacken
             throw new FileNotFoundException($"PhoneKey Local Wi-Fi entry script not found: '{scriptPath}'.");
         }
 
+        bool captureLogs = !string.IsNullOrWhiteSpace(cfg.LogDirectory);
+        string? logFilePath = null;
+        if (captureLogs)
+        {
+            try
+            {
+                Directory.CreateDirectory(cfg.LogDirectory!);
+                logFilePath = Path.Combine(cfg.LogDirectory!, "backend-supervisor.log");
+            }
+            catch
+            {
+                captureLogs = false;
+            }
+        }
+
         var psi = new ProcessStartInfo
         {
             FileName = cfg.NodeExecutablePath,
             WorkingDirectory = cfg.ServerDirectory,
             UseShellExecute = false,
             CreateNoWindow = true,
-            RedirectStandardOutput = false,
-            RedirectStandardError = false
+            RedirectStandardOutput = captureLogs,
+            RedirectStandardError = captureLogs
         };
         psi.ArgumentList.Add(scriptPath);
 
@@ -435,9 +522,56 @@ public sealed class LocalWifiBackendSupervisor : BackgroundService, ILocalBacken
         psi.Environment["LOCAL_BIND_ADDRESS"] = cfg.BindAddress;
         psi.Environment["REQUIRE_HTTPS"] = "true";
         psi.Environment["ALLOW_INSECURE_LOOPBACK_HTTP"] = "false";
+        if (!string.IsNullOrWhiteSpace(cfg.DatabaseUrl))
+        {
+            psi.Environment["DATABASE_URL"] = cfg.DatabaseUrl;
+        }
+        if (!string.IsNullOrWhiteSpace(cfg.LocalTlsDirectory))
+        {
+            Directory.CreateDirectory(cfg.LocalTlsDirectory);
+            psi.Environment["LOCAL_TLS_DIR"] = cfg.LocalTlsDirectory;
+        }
 
-        var process = Process.Start(psi)
-            ?? throw new InvalidOperationException("OS returned null handle when spawning managed Node.js Local Wi-Fi backend.");
+        var process = new Process { StartInfo = psi };
+        if (captureLogs && !string.IsNullOrWhiteSpace(logFilePath))
+        {
+            var logGate = new object();
+            void AppendLine(string streamLabel, string? line)
+            {
+                if (string.IsNullOrEmpty(line)) return;
+                try
+                {
+                    lock (logGate)
+                    {
+                        var fi = new FileInfo(logFilePath);
+                        if (fi.Exists && fi.Length > 2 * 1024 * 1024)
+                        {
+                            File.WriteAllText(logFilePath, string.Empty);
+                        }
+                        File.AppendAllText(logFilePath, $"[{DateTimeOffset.UtcNow:O}] [{streamLabel}] {line}{Environment.NewLine}");
+                    }
+                }
+                catch
+                {
+                    // Never fail child I/O callback on log write error
+                }
+            }
+
+            process.OutputDataReceived += (_, e) => AppendLine("OUT", e.Data);
+            process.ErrorDataReceived += (_, e) => AppendLine("ERR", e.Data);
+        }
+
+        if (!process.Start())
+        {
+            process.Dispose();
+            throw new InvalidOperationException("OS failed to start managed Node.js Local Wi-Fi backend.");
+        }
+
+        if (captureLogs)
+        {
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+        }
 
         Win32JobObject? job = null;
         if (OperatingSystem.IsWindows())

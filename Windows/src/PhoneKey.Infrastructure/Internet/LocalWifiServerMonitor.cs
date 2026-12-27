@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using PhoneKey.Core.Interfaces;
 using PhoneKey.Core.Models;
 using PhoneKey.Core.Protocol;
+using PhoneKey.Infrastructure.Storage;
 
 namespace PhoneKey.Infrastructure.Internet;
 
@@ -215,6 +216,14 @@ public sealed class LocalWifiServerMonitor : ILocalWifiServerMonitor
             return envOverride;
         }
 
+        // Prefer active Session 0 Service public non-secret metadata mirror when present and live.
+        string servicePublicInfo = Path.Combine(AppDataPaths.DefaultPublicTlsInfoDirectory, "local-server-info.json");
+        string servicePublicPid = Path.Combine(AppDataPaths.DefaultPublicTlsInfoDirectory, "local-server.pid");
+        if (File.Exists(servicePublicInfo) && IsPidAliveNodeProcess(null, servicePublicPid))
+        {
+            return servicePublicInfo;
+        }
+
         string[] startDirs = { AppContext.BaseDirectory, Environment.CurrentDirectory };
         foreach (string start in startDirs)
         {
@@ -229,6 +238,11 @@ public sealed class LocalWifiServerMonitor : ILocalWifiServerMonitor
                 }
                 dir = dir.Parent;
             }
+        }
+
+        if (File.Exists(servicePublicInfo))
+        {
+            return servicePublicInfo;
         }
 
         return null;
@@ -257,9 +271,26 @@ public sealed class LocalWifiServerMonitor : ILocalWifiServerMonitor
 
         try
         {
-            using var proc = Process.GetProcessById(pid.Value);
-            return !proc.HasExited &&
-                   proc.ProcessName.Contains("node", StringComparison.OrdinalIgnoreCase);
+            // Process.GetProcessesByName uses NtQuerySystemInformation without opening a
+            // privileged handle, so non-elevated Session 1 clients can safely detect a live
+            // Session 0 node.exe process owned by NT SERVICE\PhoneKeyBackgroundService.
+            var nodeProcs = Process.GetProcessesByName("node");
+            bool found = false;
+            foreach (var p in nodeProcs)
+            {
+                try
+                {
+                    if (p.Id == pid.Value)
+                    {
+                        found = true;
+                    }
+                }
+                finally
+                {
+                    p.Dispose();
+                }
+            }
+            return found;
         }
         catch
         {

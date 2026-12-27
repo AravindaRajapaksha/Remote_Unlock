@@ -39,17 +39,22 @@ foreach ($ip in $lanIps) {
     Write-Output ("Adapter      : " + $ip.InterfaceAlias + " -> " + $ip.IPAddress)
 }
 
-$infoFile = Join-Path $repoRoot "Server\data\local-tls\local-server-info.json"
+$publicMirrorDir = Join-Path $env:ProgramData "NuranovaSolutions\PhoneKeyPublic"
+$publicInfoFile = Join-Path $publicMirrorDir "local-server-info.json"
+$workspaceInfoFile = Join-Path $repoRoot "Server\data\local-tls\local-server-info.json"
+$infoFile = if (Test-Path $publicInfoFile) { $publicInfoFile } else { $workspaceInfoFile }
 $targetHost = "127.0.0.1"
 if (Test-Path $infoFile) {
     $info = Get-Content -Path $infoFile -Raw | ConvertFrom-Json
     if ($info.lanIp) { $targetHost = [string]$info.lanIp }
-    Write-Output ("InfoFile URL : " + $info.httpsBaseUrl + " (serverId=" + $info.serverId + ", pid=" + $info.pid + ")")
+    Write-Output ("InfoFile URL : " + $info.httpsBaseUrl + " (serverId=" + $info.serverId + ", pid=" + $info.pid + ", source=" + $infoFile + ")")
 }
 
 # 2. Backend Pinned HTTPS Health
 Write-Host "`n[2] Backend HTTPS Health (Pinned Certificate)" -ForegroundColor Yellow
-$certFile = Join-Path $repoRoot "Server\data\local-tls\server-cert.pem"
+$publicCertFile = Join-Path $publicMirrorDir "server-cert.pem"
+$workspaceCertFile = Join-Path $repoRoot "Server\data\local-tls\server-cert.pem"
+$certFile = if (Test-Path $publicCertFile) { $publicCertFile } else { $workspaceCertFile }
 if (Test-Path $certFile) {
     $probeJs = "const fs=require('fs'),https=require('https');const ca=fs.readFileSync(process.argv[1]);https.get({hostname:process.argv[2],port:Number(process.argv[3]),path:'/api/v1/health',ca,rejectUnauthorized:true,timeout:4000},r=>{let d='';r.on('data',c=>d+=c);r.on('end',()=>console.log('HTTP '+r.statusCode+' '+d));}).on('error',e=>{console.log('UNREACHABLE: '+e.code+' '+e.message);process.exit(1);});"
     & node -e $probeJs $certFile $targetHost $Port

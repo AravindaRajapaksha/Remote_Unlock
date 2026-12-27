@@ -19,17 +19,37 @@ Android/app/build/
 Windows/publish/
 Windows/TestResults/
 
-# Security-sensitive local files (never commit keys, DPAPI files, or credentials)
+# Security-sensitive local files (NEVER commit keys, tokens, DBs, or machine-specific auth data)
 *.dpapi
 *.key
 *.pem
+*.crt
+*.cer
 *.pfx
 *.p12
 *.jks
 *.keystore
 *.secret
+.env
+.env.local
+.env.production
+.env.*.local
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 trusted-devices.json
+windows-identity.json
+service-config.json
+migration-manifest.json
+settings.json
 activity-history.json
+laptop-id.txt
+local-server-info.json
+local-server.pid
+server-identity.json
 diagnostics-*.json
 
 # Local developer automation scratch outputs (screenshots, UI dumps, log captures)

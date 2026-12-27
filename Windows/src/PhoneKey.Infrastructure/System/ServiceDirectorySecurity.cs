@@ -126,6 +126,83 @@ public static class ServiceDirectorySecurity
     }
 
     /// <summary>
+    /// Audits the NTFS DACL on a file or directory (service binary, Node.js runtime, backend scripts,
+    /// or dependencies) to verify that unauthorized standard users (<c>BUILTIN\Users</c>,
+    /// <c>Everyone</c>, <c>Authenticated Users</c>, <c>Anonymous</c>) hold ZERO write, modify,
+    /// delete, append, change-permissions, or take-ownership allow rights.
+    /// </summary>
+    public static bool VerifyNoUnauthorizedWriteAccess(string targetPath, out string diagnosticSummary)
+    {
+        if (string.IsNullOrWhiteSpace(targetPath))
+        {
+            diagnosticSummary = "Target path is empty.";
+            return false;
+        }
+
+        FileSystemSecurity security;
+        if (Directory.Exists(targetPath))
+        {
+            security = new DirectoryInfo(targetPath).GetAccessControl(AccessControlSections.Access);
+        }
+        else if (File.Exists(targetPath))
+        {
+            security = new FileInfo(targetPath).GetAccessControl(AccessControlSections.Access);
+        }
+        else
+        {
+            diagnosticSummary = $"Path does not exist: '{targetPath}'.";
+            return false;
+        }
+
+        var rules = security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
+        var nonPrivilegedSids = new[]
+        {
+            new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+            new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+            new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+            new SecurityIdentifier(WellKnownSidType.AnonymousSid, null)
+        };
+
+        const FileSystemRights forbiddenWriteMask =
+            FileSystemRights.Write |
+            FileSystemRights.Modify |
+            FileSystemRights.Delete |
+            FileSystemRights.DeleteSubdirectoriesAndFiles |
+            FileSystemRights.WriteData |
+            FileSystemRights.AppendData |
+            FileSystemRights.WriteAttributes |
+            FileSystemRights.WriteExtendedAttributes |
+            FileSystemRights.ChangePermissions |
+            FileSystemRights.TakeOwnership |
+            FileSystemRights.FullControl;
+
+        var violations = new List<string>();
+        foreach (FileSystemAccessRule rule in rules)
+        {
+            if (rule.AccessControlType != AccessControlType.Allow)
+            {
+                continue;
+            }
+
+            if (rule.IdentityReference is SecurityIdentifier sid &&
+                nonPrivilegedSids.Any(f => f.Equals(sid)) &&
+                (rule.FileSystemRights & forbiddenWriteMask) != 0)
+            {
+                violations.Add($"{sid.Value} ({rule.FileSystemRights})");
+            }
+        }
+
+        if (violations.Count > 0)
+        {
+            diagnosticSummary = "Unauthorized standard-user write ACE(s) detected: " + string.Join(", ", violations);
+            return false;
+        }
+
+        diagnosticSummary = $"Tamper-protection DACL verified (StandardUserWriteRules=0, Protected={security.AreAccessRulesProtected}).";
+        return true;
+    }
+
+    /// <summary>
     /// Builds a binary Win32 <c>SECURITY_DESCRIPTOR</c> containing a DACL restricted solely to
     /// SYSTEM, BUILTIN\Administrators, and <paramref name="serviceSid"/> for Machine-scoped CNG keys.
     /// </summary>
@@ -146,11 +223,13 @@ public static class ServiceDirectorySecurity
             dacl.AddAccess(AccessControlType.Allow, effectiveSid, GenericAllAccessMask, InheritanceFlags.None, PropagationFlags.None);
         }
 
+        // Leave owner null because NCryptSetProperty receives DACL_SECURITY_INFORMATION (0x4) only;
+        // passing a non-self owner can fail when a least-privilege Virtual Service Account creates the key.
         var descriptor = new CommonSecurityDescriptor(
             isContainer: false,
             isDS: false,
             ControlFlags.DiscretionaryAclPresent | ControlFlags.DiscretionaryAclProtected,
-            owner: adminsSid,
+            owner: null,
             group: null,
             systemAcl: null,
             discretionaryAcl: dacl);

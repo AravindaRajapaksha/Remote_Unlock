@@ -2,13 +2,15 @@
 
 **Product:** PhoneKey — *Your Phone. Your Key.*  
 **Developer:** Nuranova Solutions  
-**Report Date:** 2026-12-27 19:55 +05:30 (`2026-12-27T14:25Z`)  
-**Phase:** **Phase 09A — Hardened Permanent Windows Background Service & Parallel Auth Feasibility**  
-**Target Workstation:** Lenovo V14 (`RUSALA_SM02`), Windows 11 Home 25H2 x64 (Build `26200.9974`, `PrincipalSource=MicrosoftAccount`, `AuthType=CloudAP`, `RunAsPPL=2`, `Bluetooth unavailable`)  
+**Report Date:** 2026-12-28 00:58 +05:30 (`2026-12-27T19:28Z`)  
+**Phase:** **Phase 09A — Hardened Permanent Windows Background Service & Multi-Computer Validation**  
+**Workstations (Both Active & Synced via GitHub `origin/main`):**
+- **Office Computer (`RUSALA_SM02`):** Lenovo V14, Windows 11 Home 25H2 x64 (Build `26200.9974`, `PrincipalSource=MicrosoftAccount`, `RunAsPPL=2`, `Bluetooth unavailable`)
+- **Personal Laptop (`SHEHAN`):** Lenovo V14 (`82C4`), Windows 11 Pro 24H2 x64 (Build `26100.9168`, `PrincipalSource=MicrosoftAccount`, `RunAsPPL=2`, `VBS=2`, `UMCI=2`, `KMCI=2`, `Smart App Control=On`, Bluetooth present)
 **Target Smartphone:** Samsung Galaxy S21 FE (`SM-G990B2`, Android User 0, `com.nuranova.phonekey`)  
-**Git Base Commit:** `df06db4` (`origin/main`, Phase 08B formally closed)
+**Git Base Commit:** `b68fa69` (`origin/main`) + pre-installation security hardening & multi-computer automation upgrades in working tree.
 
-> **Evidence Integrity Policy:** Every test and runtime claim below distinguishes explicitly between **`VERIFIED PASSED`**, **`AWAITING ADMIN APPROVAL`**, **`NOT TESTED`**, and **`NOT IMPLEMENTED`**. No permanent Windows Service has been installed on the physical laptop yet — awaiting explicit administrator approval.
+> **Evidence Integrity Policy:** Every test and runtime claim below distinguishes explicitly between **Global Implementation Status**, **Office Computer (`RUSALA_SM02`) Validation Status**, and **Personal Laptop (`SHEHAN`) Validation Status**, using truthful labels (`VERIFIED PASSED`, `BLOCKED`, `AWAITING ADMIN APPROVAL`, `NOT TESTED`, `NOT IMPLEMENTED`). No permanent Windows Service has been installed on either physical computer yet.
 
 ---
 
@@ -145,29 +147,67 @@ There is **no officially supported, free, consumer-viable Windows 11 Home mechan
 | **Native C++ Prototype** | **VERIFIED PASSED (`37 / 37`)** | Isolated assertions only; remains unregistered (`CP_Registered=False`). |
 | **PowerShell 5.1 AST + ASCII** | **VERIFIED PASSED (`18 / 18`)** | All `18` scripts (`ParseErrors=0`, `NonAsciiBytes=0`). |
 
-### Live Host Verification Status (Explicitly Distinguished)
+### Live Host Verification Status (Explicitly Separated by Computer)
 
-| Validation Item | Status | Evidence / Next Action |
+#### A. Office Computer (`RUSALA_SM02` — Windows 11 Home 25H2, Verified on Commit `b68fa69`)
+
+| Validation Item | Status (`RUSALA_SM02`) | Evidence / Next Action |
 | :--- | :---: | :--- |
-| Live Console Mode rebuilt stack (`PhoneKey.Service` `PID 24216` + `PhoneKey.exe` `PID 4148` + Backend `PID 2304`) | **VERIFIED PASSED** | `Owner=True`, `WSAuth=True`, `WinSession=UNLOCKED`, `Paired=3`, `Primary=and_0be7f02b9ca2f68f`, `CP_Registered=False/False/False`. |
-| `scripts/status-phonekey-service.ps1` | **VERIFIED PASSED** | Confirmed live IPC `Scope=CurrentUser`, `Supervision=Disabled`, `Ready For Rollback=True`, `Trusted Store HMAC OK=True`, `User CNG Key Accessible=True`. |
-| `scripts/install-phonekey-service.ps1 -DryRun` | **VERIFIED PASSED** | Resolved `NT SERVICE\PhoneKeyBackgroundService`, `RUSALA_SM02\rusal` SID `S-1-5-21-...`, `node.exe`, `Server\`, and verified rollback readiness with zero OS mutations. |
-| `scripts/rollback-phonekey-service.ps1 -DryRun` | **VERIFIED PASSED** | Confirmed `Ready For Rollback=True` (`win_a0df4bf20cb4d14a` + 3 pins intact) with zero OS mutations. |
-| Live SCM installation (`NT SERVICE\PhoneKeyBackgroundService`), service restart recovery, pre-logon boot/reboot test, desktop independence, live Session 0 pairing & rollback execution on physical laptop | **AWAITING ADMIN APPROVAL** | Intentionally held per security policy until you approve running the elevated installer. |
+| Automated Cross-Stack Regression Suites (`b68fa69`) | **VERIFIED PASSED (`265/265`)** | Windows xUnit `119/119`, Backend Vitest `28/28`, Android JUnit `63/63` active (`2` opt-in skipped), Native C++ `37/37`, PowerShell AST/ASCII `18/18`. |
+| Live Console Mode rebuilt stack (`PhoneKey.Service` + `PhoneKey.exe` + Backend) | **VERIFIED PASSED** | `Owner=True`, `WSAuth=True`, `WinSession=UNLOCKED`, `Paired=3`, `Primary=and_0be7f02b9ca2f68f`, `CP_Registered=False/False/False`. |
+| `scripts/status-phonekey-service.ps1`, `install-phonekey-service.ps1 -DryRun`, `rollback-phonekey-service.ps1 -DryRun` | **VERIFIED PASSED** | `Ready For Rollback=True` (`win_a0df4bf20cb4d14a` CNG key accessible, HMAC verified for all 3 pairings, zero OS mutations). |
+| Live SCM installation & 19-point validation on `RUSALA_SM02` | **AWAITING ADMIN APPROVAL** | Ready to pull hardened installer upgrades and run elevated when back at `RUSALA_SM02`. |
+
+#### B. Personal Laptop (`SHEHAN` — Lenovo V14, Windows 11 Pro 24H2 Build `26100.9168`, Fresh Clone)
+
+| Validation Item | Status (`SHEHAN`) | Evidence / Blocker |
+| :--- | :---: | :--- |
+| Pre-Install Script, Code & ACL Security Audit + Hardening Fixes | **VERIFIED PASSED** | Fixed standard-user tamper vulnerability (`%ProgramFiles%\NuranovaSolutions\PhoneKey` immutable deployment + `%ProgramData%\...\backend\` isolation + `verify-acl`), Win32 `RunAsClient` least-privilege Session 0 IPC inspection, `sc.exe`/`icacls.exe` argument & exit-code handling, EventLog registration, DACL-only CNG SD (`owner: null`), `DesktopServiceBridge` Session 0 identity surfacing, and `phonekey-env-check.ps1`. |
+| Windows Release Build (`PhoneKey.Windows.sln`) | **VERIFIED PASSED** | `6/6` projects built with `0` warnings, `0` errors (`dotnet 10.0.400`). |
+| Backend (`Server`: `npm ci`, `prisma generate`, `tsc`, `typecheck`, `lint`, Vitest) | **VERIFIED PASSED (`28/28`)** | `8/8` Vitest suites passed (`0` npm audit vulnerabilities). |
+| Android JUnit (`testDebugUnitTest`, Gradle) | **VERIFIED PASSED (`63/63` active)** | `12` suites passed (`0` failed, `2` opt-in `LiveBackendIntegrationTest` skipped); SDK Build-Tools 36 & Platform 37.0 provisioned on `SHEHAN`. |
+| PowerShell 5.1 AST + 7-bit ASCII Validation | **VERIFIED PASSED (`19/19`)** | All `19` scripts including new `phonekey-env-check.ps1` (`ParseErrors=0`, `NonAsciiBytes=0`). |
+| `node.exe` Tamper-Protection ACL (`C:\Program Files\nodejs\node.exe`) | **VERIFIED PASSED** | `SYSTEM:F`, `Administrators:F`, `Users:RX`, `Authenticated Users:RX` (zero standard-user write rights). |
+| Windows xUnit Execution (`dotnet test`), `PhoneKey.Cli.exe`, Console Mode Init & Live SCM Install | **BLOCKED (Smart App Control)** | Windows **Smart App Control** (`VerifiedAndReputablePolicyState=1`, `UMCI=2`, Event ID `3077`/`3118`) blocks executing locally compiled unsigned `.NET` DLLs with `0x800711C7`. Awaiting user decision on supported Microsoft options below before initializing `SHEHAN` Console Mode baseline and continuing live Phase 09A SCM testing. |
+| Security Invariants on `SHEHAN` | **VERIFIED PASSED** | `windowsUnlockAuthority=false`, `WindowsUnlockImplemented=false`, `CP_Registered=False`, `CLSID_Registered=False`, `System32_Dll=False`, `RunAsPPL=2`, `WinService=Not Installed`. |
+
+---
+
+## 5A. Pre-Installation Security Audit Upgrades (Added After `b68fa69`)
+
+During the pre-installation audit on `SHEHAN`, five critical hardening improvements were implemented and added to the regression suite:
+1. **Immutable Runtime Deployment (`%ProgramFiles%\NuranovaSolutions\PhoneKey`):** Live `icacls` proved workspace folders on data volumes inherit `NT AUTHORITY\Authenticated Users:(M)`. `install-phonekey-service.ps1` now deploys immutable `service\`, `cli\`, `server\` (`dist`, `scripts\start-local-wifi.mjs`, `node_modules`, `prisma\schema.prisma`), and `scripts\` under `%ProgramFiles%\NuranovaSolutions\PhoneKey` with non-inherited ACL (`SYSTEM:F`, `Administrators:F`, `NT SERVICE\PhoneKeyBackgroundService:RX`, `Users:RX` — zero standard-user write/modify/delete) and verifies `node.exe` and every deployed path fail-closed via `ServiceDirectorySecurity.VerifyNoUnauthorizedWriteAccess` (`PhoneKey.Cli verify-acl`).
+2. **Isolated Backend State in `%ProgramData%`:** Mutable `server-key.pem` and `phonekey.db` live strictly inside `%ProgramData%\NuranovaSolutions\PhoneKey\backend\` (`SYSTEM`, `Administrators`, `NT SERVICE\PhoneKeyBackgroundService` only). `LocalWifiBackendSupervisor` passes `DATABASE_URL` and `LOCAL_TLS_DIR` to `node.exe`, captures bounded logs to `logs\backend-supervisor.log`, and mirrors **only** public non-secret files (`server-cert.pem`, `local-server-info.json`, `local-server.pid`) into `%ProgramData%\NuranovaSolutions\PhoneKeyPublic` (`Owner:R`, `Service:M`).
+3. **Least-Privilege Session 0 Named Pipe IPC Inspection (`SecureNamedPipeIpcServer.cs`):** Replaced `Process.GetProcessById().SessionId` / `.MainModule` (which throw `Access Denied` under `NT SERVICE\PhoneKeyBackgroundService` without `SeDebugPrivilege`) with Win32 `ProcessIdToSessionId` + `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW` inside `server.RunAsClient(...)`.
+4. **Hardened `sc.exe`, `icacls.exe`, EventLog, CNG SD, Loopback Resilience & UI Identity:** Fixed `sc.exe` argument splitting via `ProcessStartInfo.Arguments` with post-create `Win32_Service.PathName` verification; fixed `icacls /grant:r` per-principal syntax and pre-migration ACL application; pre-registered `Application` EventLog source; set `owner: null` on DACL-only Machine CNG SD; normalized Session 0 Local Wi-Fi `ServerBaseUrl` to `https://127.0.0.1:<Port>` (preserving SPKI pin and source `%LOCALAPPDATA%` URL untouched); fixed cross-session `node` PID detection in `LocalWifiServerMonitor.cs`; surfaced distinct Session 0 service identity & key protection metadata in IPC `GET_STATUS` and `DesktopServiceBridge.cs`; prevented `rollback-phonekey-service.ps1 -RestartConsoleMode` from launching `PhoneKey.exe` elevated.
+5. **Multi-Computer Session Automation (`scripts/phonekey-env-check.ps1`):** Added dynamic detection of host, OS edition/build, workspace root, Git sync state, toolchains, local PhoneKey state, Windows security restrictions (`Smart App Control`, `UMCI`/`HVCI`, `RunAsPPL`), and available vs. blocked tests.
+
+---
+
+## 5B. Smart App Control Investigation on Personal Laptop (`SHEHAN`, Windows 11 Pro 24H2)
+
+Official Microsoft Learn and Microsoft Support documentation confirms the exact behavior and supported free/secure options for `VerifiedAndReputablePolicyState=1` (`UMCI=2`):
+
+| Option | Free? | Keeps Strong OS Security? | Enables Local `.NET` Dev & Service? | Official Microsoft Behavior & Trade-Offs |
+| :--- | :---: | :---: | :---: | :--- |
+| **Option 1 (Recommended for Maximum Security on Win 11 Pro): App Control for Business (WDAC) Policy** | **Yes** (Included in Win 11 Pro; `ConfigCI` + `SmartAppControl.xml` verified present on `SHEHAN`) | **Yes** (`UMCI=2` stays enforced!) | **Yes** | Microsoft Learn explicitly recommends **App Control for Business** for developers/custom apps on Windows 11 Pro. Deploy an inbox `SmartAppControl.xml` / `DefaultWindows` + ISG base policy paired with a **supplemental policy** trusting a local self-signed PhoneKey developer code-signing certificate (signing PhoneKey build outputs) or explicit admin-only paths. Supersedes consumer SAC while keeping full enforced UMCI. Requires Audit-mode testing first and Admin UAC approval. |
+| **Option 2 (Simplest Free Official Dev Workflow): Toggle Smart App Control Off in Windows Security** | **Yes** | Defender Antivirus + SmartScreen + `VBS=2` + `HVCI=2` + `RunAsPPL=2` all stay **ON** | **Yes** (Immediate; zero per-build signing friction) | Per updated Microsoft Support docs (*What is Smart App Control*), Windows 11 24H2+ allows toggling Smart App Control **Off/On** directly in **Windows Security → App & browser control → Smart App Control settings** without resetting or reinstalling Windows (note: enabling Windows Developer Mode also turns SAC off). |
+| **Option 3 (Not Sufficient): Self-Signed Cert Alone / Dev Drive (ReFS)** | Yes | Yes | **NO** | Microsoft Learn confirms **Smart App Control rejects self-signed / local-root certificates** (trusts only Microsoft cloud reputation or Microsoft Trusted Root Program CAs) and **Dev Drive does NOT bypass Smart App Control**. |
+| **Option 4 (Paid / Geo-Restricted): Public-Trust Code Signing (Microsoft Artifact Signing / Commercial OV/EV CA)** | **No** ($9.99/mo+ or $100–$400/yr) | Yes | Yes (must sign every build) | Microsoft Artifact Signing starts at \$9.99/mo and restricts individual developer public-trust validation to US/Canada residents; commercial OV/EV certs are paid annually. |
+| **Option 5 (Isolated Testing Only): Hyper-V Windows 11 Test VM** | Yes (Pro Hyper-V) | Host untouched | Inside VM only | Useful for isolated VM testing / Credential Provider prototyping, but does not install `PhoneKeyBackgroundService` on host `SHEHAN`. |
 
 ---
 
 ## 6. Explicit Administrator Approval Required for Physical Host Service Installation
 
-Installing `PhoneKeyBackgroundService` into Windows SCM requires an **elevated Administrator PowerShell prompt** (UAC prompt). Because `%LOCALAPPDATA%\NuranovaSolutions\PhoneKey` is preserved untouched, you can roll back to Console Mode at any moment with one command.
+Installing `PhoneKeyBackgroundService` into Windows SCM requires an **elevated Administrator PowerShell prompt** (UAC prompt) and a verified Console Mode baseline in `%LOCALAPPDATA%\NuranovaSolutions\PhoneKey`. Because `%LOCALAPPDATA%\NuranovaSolutions\PhoneKey` and workspace `Server\` data are preserved untouched, you can roll back to Console Mode at any moment.
 
-**Exact Elevated Install Command (Run Only When You Approve):**
+**Exact Elevated Install Command (Run From Dynamic Workspace Root Only When Approved & Execution Policy Permits):**
 ```powershell
-cd "D:\A +\Shehan\Coding\Shehan_Tools\Remote unlock"
 .\scripts\install-phonekey-service.ps1 -StartupType Automatic -StartAfterInstall
 ```
 
-**Verify Live Service & Backend Supervision:**
+**Verify Live Service, Runtime ACLs & Backend Supervision:**
 ```powershell
 .\scripts\status-phonekey-service.ps1
 .\scripts\phonekey-diagnostics.ps1
@@ -175,5 +215,9 @@ cd "D:\A +\Shehan\Coding\Shehan_Tools\Remote unlock"
 
 **Instant Zero-Loss Rollback to Console Mode (If Desired):**
 ```powershell
-.\scripts\rollback-phonekey-service.ps1 -RestartConsoleMode
+# Step 1 (Elevated): Stop & remove service (preserves %LOCALAPPDATA% and %ProgramData%)
+.\scripts\rollback-phonekey-service.ps1
+
+# Step 2 (Normal non-elevated shell): Restart verified Phase 08B Console Mode
+.\scripts\start-phonekey-wifi.ps1
 ```

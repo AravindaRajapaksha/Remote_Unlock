@@ -206,6 +206,21 @@
       "detail": "Safely stops PhoneKey Desktop, Background Service, and verified PhoneKey backend processes."
     },
     {
+      "label": "PhoneKey: Session Environment Check",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/phonekey-env-check.ps1"
+      ],
+      "group": "none",
+      "problemMatcher": [],
+      "detail": "Dynamically detects current workstation, OS edition/build, Git sync status, installed tools, local PhoneKey state, Windows security restrictions (Smart App Control / RunAsPPL), and available tests."
+    },
+    {
       "label": "PhoneKey: Run Diagnostics",
       "type": "shell",
       "command": "powershell",

@@ -124,9 +124,20 @@ public sealed class ServiceMigrationCoordinator
         var targetPaths = new AppDataPaths(targetServiceDataDirectory, targetStorageScope);
         AppDataPaths.SaveServiceConfig(targetPaths.ServiceConfigFilePath, serviceConfig);
 
-        // 3. Preserve settings (including schema v3 explicit remote-auth consent, pinned local cert, selected device)
+        // 3. Preserve settings (including schema v3 explicit remote-auth consent, pinned local cert, selected device).
+        //    When supervising the Local Wi-Fi backend inside Session 0 on this host, target loopback HTTPS
+        //    (https://127.0.0.1:<Port>) with the same pinned SPKI SHA-256 so the Windows Service connects
+        //    reliably before Wi-Fi association on boot and across DHCP LAN IP changes (sourceSettings untouched).
+        var targetSettings = JsonSerializer.Deserialize<AppSettings>(
+            JsonSerializer.Serialize(sourceSettings, JsonOptions), JsonOptions) ?? sourceSettings;
+        if (backendCfg.Enabled && targetSettings.ConnectionProfile == NetworkConnectionProfile.LocalWifi)
+        {
+            targetSettings.ServerBaseUrl = $"https://127.0.0.1:{backendCfg.Port}";
+            targetSettings.AllowInsecureLoopbackHttp = false;
+            targetSettings.Normalize();
+        }
         var targetSettingsStore = new JsonSettingsStore(targetPaths);
-        await targetSettingsStore.SaveAsync(sourceSettings, cancellationToken);
+        await targetSettingsStore.SaveAsync(targetSettings, cancellationToken);
 
         // 4. Re-seal every verified trusted smartphone public key under the target service HMAC key
         var targetTrustedStore = new IntegrityProtectedTrustedDeviceStore(targetPaths);

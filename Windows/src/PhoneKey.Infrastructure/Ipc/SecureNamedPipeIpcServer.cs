@@ -196,29 +196,20 @@ public sealed class SecureNamedPipeIpcServer
         int clientPid = -1;
         int clientSessionId = -1;
         string? exePath = null;
+        uint rawClientPid = 0;
 
         try
         {
-            if (GetNamedPipeClientProcessId(server.SafePipeHandle.DangerousGetHandle(), out uint pid))
+            if (GetNamedPipeClientProcessId(server.SafePipeHandle.DangerousGetHandle(), out rawClientPid) && rawClientPid > 0)
             {
-                clientPid = unchecked((int)pid);
-                try
+                clientPid = unchecked((int)rawClientPid);
+                if (ProcessIdToSessionId(rawClientPid, out uint sidVal))
                 {
-                    using var proc = Process.GetProcessById(clientPid);
-                    clientSessionId = proc.SessionId;
-                    try
-                    {
-                        exePath = proc.MainModule?.FileName;
-                    }
-                    catch
-                    {
-                        // Protected/elevated processes (e.g. LogonUI.exe) may restrict MainModule inspection
-                    }
+                    clientSessionId = unchecked((int)sidVal);
                 }
-                catch
-                {
-                    // Process may have exited or restricted access
-                }
+
+                // Attempt limited image-path query directly first (succeeds for same-principal or LocalSystem callers).
+                exePath = TryQueryProcessImagePath(rawClientPid);
             }
         }
         catch
@@ -245,6 +236,22 @@ public sealed class SecureNamedPipeIpcServer
                 isOwner = _authorizedOwnerSid is not null &&
                           id.User is not null &&
                           id.User.Equals(_authorizedOwnerSid);
+
+                // Under least-privilege Virtual Service Accounts (NT SERVICE\PhoneKeyBackgroundService),
+                // opening an interactive user's process directly throws Access Denied because the service
+                // deliberately holds zero SeDebugPrivilege. Querying PROCESS_QUERY_LIMITED_INFORMATION while
+                // impersonating the connecting client resolves the kernel image path safely without elevating.
+                if (rawClientPid > 0)
+                {
+                    if (clientSessionId < 0 && ProcessIdToSessionId(rawClientPid, out uint impSessionId))
+                    {
+                        clientSessionId = unchecked((int)impSessionId);
+                    }
+                    if (string.IsNullOrWhiteSpace(exePath))
+                    {
+                        exePath = TryQueryProcessImagePath(rawClientPid);
+                    }
+                }
             });
         }
         catch (Exception ex)
@@ -263,6 +270,35 @@ public sealed class SecureNamedPipeIpcServer
             IsAuthorizedOwner = isOwner,
             ExecutablePath = exePath
         };
+    }
+
+    private static string? TryQueryProcessImagePath(uint pid)
+    {
+        const uint ProcessQueryLimitedInformation = 0x1000;
+        IntPtr handle = OpenProcess(ProcessQueryLimitedInformation, inheritHandle: false, pid);
+        if (handle == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            var sb = new StringBuilder(1024);
+            uint size = (uint)sb.Capacity;
+            if (QueryFullProcessImageNameW(handle, 0, sb, ref size) && size > 0)
+            {
+                return sb.ToString(0, (int)size);
+            }
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            CloseHandle(handle);
+        }
     }
 
     private static async Task<string?> ReadBoundedLineAsync(Stream stream, int maxBytes, CancellationToken ct)
@@ -294,4 +330,16 @@ public sealed class SecureNamedPipeIpcServer
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetNamedPipeClientProcessId(IntPtr pipe, out uint clientProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ProcessIdToSessionId(uint dwProcessId, out uint pSessionId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool inheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
 }

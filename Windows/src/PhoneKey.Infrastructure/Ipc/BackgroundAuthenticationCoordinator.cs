@@ -240,6 +240,8 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
             IsWebSocketAuthenticated = net.IsWebSocketAuthenticated,
             IsConnectionOwner = net.IsConnectionOwner,
             WindowsDeviceId = net.WindowsIdentity?.DeviceId,
+            WindowsKeyStorageProvider = net.WindowsIdentity?.KeyStorageProvider,
+            WindowsPublicKeyFingerprint = net.WindowsIdentity?.PublicKeyFingerprint,
             LastSuccessfulConnectionUtc = net.LastSuccessfulConnectionUtc,
             LastCommunicationUtc = net.LastCommunicationUtc,
             ServerVersion = net.LastHealth?.Version,

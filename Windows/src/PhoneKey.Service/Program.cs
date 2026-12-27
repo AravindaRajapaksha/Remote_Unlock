@@ -66,6 +66,7 @@ else
 {
     builder.Logging.AddEventLog(settings =>
     {
+        settings.LogName = "Application";
         settings.SourceName = "PhoneKeyBackgroundService";
     });
 }

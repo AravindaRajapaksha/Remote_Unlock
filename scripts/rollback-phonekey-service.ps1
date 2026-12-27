@@ -7,10 +7,13 @@
       1. Verifies %LOCALAPPDATA%\NuranovaSolutions\PhoneKey settings, CNG device identity,
          and HMAC-protected trusted smartphones are 100% intact BEFORE touching SCM.
       2. Cleanly stops and removes PhoneKeyBackgroundService (requires Administrator if installed).
-      3. Preserves %ProgramData%\NuranovaSolutions\PhoneKey as a timestamped archive unless
-         -RemoveServiceData is explicitly specified.
+      3. Preserves %ProgramData%\NuranovaSolutions\PhoneKey in place (with its hardened ACL and
+         service identity) unless -RemoveServiceData is explicitly specified, enabling seamless
+         restoration of Service Mode later without losing the service Machine CNG identity.
       4. Optionally relaunches verified Phase 08B Console Mode (start-phonekey-wifi.ps1).
-      5. NEVER deletes cryptographic keys, device pairings, or Server\prisma\phonekey.db.
+         NOTE: If running elevated, prefer omitting -RestartConsoleMode and starting Console Mode
+         from your normal non-elevated interactive PowerShell session.
+      5. NEVER deletes cryptographic keys, device pairings, or workspace Server\prisma\phonekey.db.
 .PARAMETER SourceUserDataDirectory
     User data directory to verify for Console Mode rollback (default: %LOCALAPPDATA%\NuranovaSolutions\PhoneKey).
 .PARAMETER ServiceDataDirectory
@@ -18,7 +21,7 @@
 .PARAMETER RestartConsoleMode
     Automatically launch Phase 08B Console Mode (start-phonekey-wifi.ps1) after rollback completes.
 .PARAMETER RemoveServiceData
-    Remove %ProgramData%\NuranovaSolutions\PhoneKey after uninstalling the service (default preserves backup).
+    Remove %ProgramData%\NuranovaSolutions\PhoneKey after uninstalling the service (default preserves it).
 .PARAMETER DryRun
     Audit rollback readiness without modifying SCM or files.
 #>
@@ -44,6 +47,8 @@ function Test-IsAdministrator {
 }
 
 function Resolve-CliExe {
+    $installedCli = Join-Path $env:ProgramFiles "NuranovaSolutions\PhoneKey\cli\PhoneKey.Cli.exe"
+    if (Test-Path $installedCli) { return $installedCli }
     foreach ($cfg in @("Release", "Debug")) {
         $candidate = Join-Path $RepoRoot ("Windows\src\PhoneKey.Cli\bin\" + $cfg + "\net10.0-windows10.0.19041.0\PhoneKey.Cli.exe")
         if (Test-Path $candidate) { return $candidate }
@@ -103,9 +108,13 @@ if ($null -ne $svc) {
 }
 
 if ($RestartConsoleMode) {
-    Write-Host "[Rollback] Step 2: Relaunching verified Phase 08B Console Mode..." -ForegroundColor Cyan
-    $startScript = Join-Path $PSScriptRoot "start-phonekey-wifi.ps1"
-    & $startScript
+    if (Test-IsAdministrator) {
+        Write-Warning "[Rollback] Skipping auto-launch of Console Mode from an elevated Administrator prompt to avoid running PhoneKey.exe elevated. Run .\scripts\start-phonekey-wifi.ps1 from your normal interactive PowerShell prompt."
+    } else {
+        Write-Host "[Rollback] Step 2: Relaunching verified Phase 08B Console Mode..." -ForegroundColor Cyan
+        $startScript = Join-Path $PSScriptRoot "start-phonekey-wifi.ps1"
+        & $startScript
+    }
 }
 
 Write-Host "[Rollback] Rollback completed safely. Existing keys, pairings, and SQLite database remain intact." -ForegroundColor Green

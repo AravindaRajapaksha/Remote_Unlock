@@ -215,6 +215,8 @@ public sealed record IpcServiceStatusPayload
     public bool IsWebSocketAuthenticated { get; init; }
     public bool IsConnectionOwner { get; init; }
     public string? WindowsDeviceId { get; init; }
+    public string? WindowsKeyStorageProvider { get; init; }
+    public string? WindowsPublicKeyFingerprint { get; init; }
     public DateTimeOffset? LastSuccessfulConnectionUtc { get; init; }
     public DateTimeOffset? LastCommunicationUtc { get; init; }
     public string? ServerVersion { get; init; }
