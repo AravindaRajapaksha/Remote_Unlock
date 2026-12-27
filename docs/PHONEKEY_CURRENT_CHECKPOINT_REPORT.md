@@ -2,8 +2,8 @@
 
 **Product:** PhoneKey — *Your Phone. Your Key.*  
 **Developer:** Nuranova Solutions  
-**Checkpoint Timestamp:** 2026-12-28 01:02 +05:30 (`2026-12-27T19:32Z`)  
-**Shared Source of Truth:** GitHub `origin/main` (`https://github.com/AravindaRajapaksha/Remote_Unlock.git`), Base Commit `b68fa69` + Phase 09A pre-install hardening & multi-computer automation updates in working tree.  
+**Checkpoint Timestamp:** 2026-12-28 03:22 +05:30 (`2026-12-27T21:52Z`)  
+**Shared Source of Truth:** GitHub `origin/main` (`https://github.com/AravindaRajapaksha/Remote_Unlock.git`), Branch `main` (includes `f889baf` + `SHEHAN` disk-space audit, Smart App Control build verification, App Control/Hyper-V proposal, and dynamic `vswhere` C++ discovery).  
 **Active Development Workstations (Both Legitimate; Neither Replaces the Other):**
 - **Office Computer (`RUSALA_SM02`):** Windows 11 Home 25H2 x64 (Build `26200.9974`, `PrincipalSource=MicrosoftAccount`, `RunAsPPL=2`, `Bluetooth unavailable`)
 - **Personal Laptop (`SHEHAN`):** Lenovo V14 (`82C4`), Windows 11 Pro 24H2 x64 (Build `26100.9168`, `PrincipalSource=MicrosoftAccount`, `RunAsPPL=2`, `VBS=2`, `UMCI=2`, `KMCI/HVCI=2`, `Smart App Control=On`, Bluetooth present)
@@ -38,23 +38,30 @@
 
 ## 3. Personal Laptop Validation Status (`SHEHAN` — Lenovo V14, Windows 11 Pro 24H2)
 
-- **Host Profile (Dynamic Detection via `phonekey-env-check.ps1`):** `LENOVO 82C4`, `Windows 11 Pro 24H2` (`Build 26100.9168`), `SHEHAN\wwwar` (`MicrosoftAccount`), `RunAsPPL=2`, `VBS=2`, `UMCI=2`, `KMCI/HVCI=2`, **`Smart App Control = On / Enforced (1)`**, `HypervisorPresent=True`, `ConfigCI/SmartAppControl.xml=True`, `BluetoothDevices=31`, `WinService=Not Installed`.
+- **Host Profile (Dynamic Detection via `phonekey-env-check.ps1` & Read-Only Audit):** `LENOVO 82C4`, `Windows 11 Pro 24H2` (`Build 26100.9168`, `KB5121003` Oct 2026, `Microsoft.SecHealthUI 1000.29700.1004.0`), `SHEHAN\wwwar` (`MicrosoftAccount`), `19.8 GB` RAM, Disk Free: **`C:`=`4.16 GB` / `237.34 GB`**, **`E:`=`91.76 GB` / `650.00 GB`** (`Workspace=0.50 GB`, `E:\pagefile.sys=6.5 GB`), `RunAsPPL=2`, `VBS=2`, `UMCI=2`, `KMCI/HVCI=2`, **`Smart App Control = On / Enforced (1)`** (`SAC_PreviousState=2`, `AllowTelemetry=3`, Defender AV/RTP/TamperProtection all `True`), `hvhost=Running`, `Hyper-V` feature not enabled (`0` cmdlets), `ConfigCI/SmartAppControl.xml/CiTool.exe` present, `BluetoothDevices=31`, `MSVC cl.exe=Not Installed`, `WinService=Not Installed`.
+- **Read-Only Disk-Space Recovery Audit (Zero Cleanup Performed):** Identified `~16.2 GB` of strictly safe re-downloadable dev/temp caches on `C:` (`npm-cache` `3.67 GB`, `uv\cache` `3.28 GB`, `.gradle\caches` `3.05 GB`, `VS Code CachedExtensionVSIXs/Cache/CachedData` `2.48 GB`, `pip\cache` `0.98 GB`, `SquirrelTemp` `0.72 GB`, `%TEMP%` `0.53 GB`, `CrashDumps` `0.32 GB`, `.nuget\packages` `0.28 GB`, Recycle Bin `0.07 GB`), plus optional non-personal items (`Android API 34 AVDs + system-images` `16.26 GB`, `hiberfil.sys` `7.92 GB`).
+- **Smart App Control Re-Enablement Verification (`Build 26100.9168`):** Microsoft removed the clean-install requirement in 2026 cumulative updates (`KB507xxxx+`); `SHEHAN` meets all official prerequisites (`Build 26100.9168` / `KB5121003`, `SecHealthUI 1000.29700.1004.0`, `AllowTelemetry=3`, non-S-Mode, non-enterprise-managed). Final confirmation is a 1-second read-only UI check in **Windows Security → App & browser control → Smart App Control settings**.
+- **Supported Dev Environment & App Control Proposal:** Full Hyper-V VM + scoped App Control for Business (WDAC) technical proposal, security implications, 5-gate VM test plan, online/`WinRE` recovery procedures, MSVC plan, and concise Requirements-Change Matrix documented in [`docs/PHONEKEY_SHEHAN_DEV_ENV_AND_APPCONTROL_PROPOSAL.md`](./PHONEKEY_SHEHAN_DEV_ENV_AND_APPCONTROL_PROPOSAL.md) (zero OS policies modified on physical laptop).
 - **Fresh Host State (Local-Only):** No `%LOCALAPPDATA%\NuranovaSolutions\PhoneKey`, no `Server\prisma\phonekey.db`, no `Server\data\local-tls\` yet (treated cleanly as a separate fresh PhoneKey installation; never copying `RUSALA_SM02`'s private cryptographic identity).
 - **Connected Android Device:** Samsung Galaxy S21 FE (`SM-G990B2`, ADB `RZCW91WH9BX`) connected via USB with `com.nuranova.phonekey` installed; Private Wi-Fi active (`10.50.118.113`).
 - **Verification Results on `SHEHAN`:**
   - **Windows Release Build (`PhoneKey.Windows.sln`):** **VERIFIED PASSED** (`6/6` projects, `0` warnings, `0` errors).
   - **Backend (`Server` — `npm ci`, `prisma generate`, `tsc`, `typecheck`, `lint`, Vitest):** **VERIFIED PASSED (`28/28`)**.
   - **Android JUnit (`testDebugUnitTest`):** **VERIFIED PASSED (`63/63` active, `2` opt-in skipped, `0` failed)**.
-  - **PowerShell 5.1 AST + 7-bit ASCII (`scripts/*.ps1`):** **VERIFIED PASSED (`19/19`)**.
-  - **Native C++ Prototype Tests:** **UNAVAILABLE** (MSVC `cl.exe` not on default PATH; binary not built on `SHEHAN`).
-  - **Windows xUnit (`dotnet test`), `PhoneKey.Cli.exe`, Console Mode Initialization, and Phase 09A Live SCM Validation (Items 1–19):** **BLOCKED BY WINDOWS SMART APP CONTROL (`0x800711C7`, Event ID `3077`/`3118`)** — unsigned locally compiled `.NET` DLLs cannot execute on `SHEHAN` until the user selects a supported Microsoft policy path below.
+  - **PowerShell 5.1 AST + 7-bit ASCII (`scripts/*.ps1` + `build-prototype.ps1`):** **VERIFIED PASSED (`20/20`)**.
+  - **Native C++ Prototype Tests:** **BLOCKED / UNAVAILABLE** (`0` MSVC `cl.exe` installs on `SHEHAN`; requires Visual Studio 2022 Build Tools + Windows 11 SDK and non-blocked execution environment).
+  - **Windows xUnit (`dotnet test`), `PhoneKey.Cli.exe`, Console Mode Initialization (Steps 1–10), and Phase 09A Live SCM Validation (Items 1–19):** **BLOCKED BY WINDOWS SMART APP CONTROL (`0x800711C7`, Event ID `3077`/`3118`)** — host security kept 100% unchanged awaiting user decision on execution method.
 
 ---
 
-## 4. Pending User Decisions & Next Actions
+## 4. Architectural Distinction & Pending User Decisions
 
-1. **Smart App Control Execution Decision on `SHEHAN` (Required to Unblock Local `.NET` Execution, Console Mode Init & Phase 09A Live Testing):**
-   - **Option 1 (Maximum Security, Free on Windows 11 Pro):** Deploy an official **App Control for Business (WDAC)** policy (`SmartAppControl.xml` / `DefaultWindows` base + supplemental policy trusting a local PhoneKey dev signing cert or admin-only path) so `UMCI=2` remains enforced while authorizing PhoneKey builds (requires Audit-mode test + Admin UAC approval).
-   - **Option 2 (Simplest Official Free Dev Workflow):** User toggles Smart App Control **Off** in **Windows Security → App & browser control → Smart App Control settings** (reversible on updated Windows 11 24H2+ without reinstalling Windows; Defender AV, SmartScreen, `VBS=2`, `HVCI=2`, and `RunAsPPL=2` all remain enabled).
-2. **Git Commit & Push Decision:** Working tree on `SHEHAN` holds verified Phase 09A pre-install security hardening fixes (`%ProgramFiles%` immutable runtime, `%ProgramData%` backend isolation, Win32 `RunAsClient` IPC, `sc.exe`/`icacls` fixes, regression tests) + permanent multi-computer workflow (`phonekey-env-check.ps1`, `.gitignore`, `AGENTS.md`, docs). Awaiting approval to commit/push now (so `RUSALA_SM02` can also pull these fixes) or hold until live Phase 09A 19-point validation completes.
-3. **Live Phase 09A Execution Sequence Once `SHEHAN` Unblocks:** Initialize fresh Console Mode baseline on `SHEHAN` (new CNG identity, SQLite DB, Local TLS cert, QR pairing preserving existing Android pairings, fingerprint + locked-Windows verification) → run elevated UAC `install-phonekey-service.ps1` → execute all 19 Phase 09A validation checks (requesting explicit approval before reboot) → run full regression suite → commit & push.
+### Three Strictly Separated Layers
+1. **PhoneKey Cryptographic Authorization (`IMPLEMENTED & VERIFIED` in Phase 08B):** Real Android Keystore ECDSA P-256 fingerprint signing over SPKI-pinned Local Wi-Fi HTTPS/WSS (`windowsUnlockAuthority=false` — *"PhoneKey authorization verified — Windows remains locked"*).
+2. **Permanent Background Service Operation (`PHASE 09A — CODE/HARDENING COMPLETE, LIVE VALIDATION PENDING/BLOCKED`):** Session 0 `NT SERVICE\PhoneKeyBackgroundService`, pre-logon Local Wi-Fi backend supervision, immutable `%ProgramFiles%` runtime, `%ProgramData%` isolation, and zero-loss Console Mode rollback.
+3. **Actual Native Windows Authentication (`UNSUPPORTED UNDER CURRENT ZERO-CLOUD/CUSTOM-ECDSA CONSTRAINTS`):** Requires relaxing specific OS/identity constraints (see concise Requirements-Change Matrix in [`PHONEKEY_SHEHAN_DEV_ENV_AND_APPCONTROL_PROPOSAL.md §5`](./PHONEKEY_SHEHAN_DEV_ENV_AND_APPCONTROL_PROPOSAL.md#5-concise-requirements-change-matrix-for-actual-native-windows-unlocking)); `CP_Registered=False`, `CLSID_Registered=False`, `System32_Dll=False`, `RunAsPPL=2` untouched.
+
+### Pending User Decisions on `SHEHAN`
+1. **Execution Method for Locally Compiled PhoneKey Binaries:** Choose between (A) toggling Smart App Control **Off** directly in Windows Security (simplest free supported method; Defender AV/SmartScreen/VBS/HVCI/`RunAsPPL=2` stay ON; reversible on Build `26100.9168` once verified in UI), (B) testing a scoped App Control for Business (WDAC) policy inside an isolated Hyper-V VM first, or (C) running in an isolated Hyper-V VM without modifying host SAC.
+2. **Optional Safe `C:` Disk Cleanup:** Approve clearing specific safe dev/temp caches (`npm-cache`, `uv\cache`, `VS Code CachedExtensionVSIXs`, `pip\cache`, `SquirrelTemp`, `%TEMP%`, `CrashDumps`, or relocating `.gradle`/`.nuget` to `E:`) if desired.
+3. **Once Execution Unblocks on `SHEHAN`:** Run Windows xUnit tests → initialize fresh independent `SHEHAN` Console Mode identity, SQLite DB, Local TLS cert, and QR pairing (preserving all `RUSALA_SM02` and Android pairings) → validate unlocked & locked wireless fingerprint auth → continue Phase 09A permanent service validation.
