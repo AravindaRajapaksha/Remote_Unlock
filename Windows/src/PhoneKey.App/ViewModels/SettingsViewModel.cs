@@ -40,6 +40,8 @@ public sealed class SettingsViewModel : ViewModelBase
     private bool _internetAutoReconnectEnabled = true;
     private bool _autoConnectOnStartup;
     private bool _remoteAuthorizationEnabled;
+    private bool _remoteAuthorizationConsentRecorded;
+    private DateTimeOffset? _remoteAuthorizationConsentAtUtc;
     private bool _preferBackgroundServiceConnection;
     private string _serverUrlPolicyHint = "Loopback HTTP permitted for local dev; HTTPS/WSS required for remote hosts.";
 
@@ -181,7 +183,23 @@ public sealed class SettingsViewModel : ViewModelBase
 
     public bool InternetAutoReconnectEnabled { get => _internetAutoReconnectEnabled; set => SetProperty(ref _internetAutoReconnectEnabled, value); }
     public bool AutoConnectOnStartup { get => _autoConnectOnStartup; set => SetProperty(ref _autoConnectOnStartup, value); }
-    public bool RemoteAuthorizationEnabled { get => _remoteAuthorizationEnabled; set => SetProperty(ref _remoteAuthorizationEnabled, value); }
+    public bool RemoteAuthorizationEnabled
+    {
+        get => _remoteAuthorizationEnabled;
+        set
+        {
+            if (SetProperty(ref _remoteAuthorizationEnabled, value))
+            {
+                OnPropertyChanged(nameof(RemoteAuthorizationConsentStatus));
+            }
+        }
+    }
+    public string RemoteAuthorizationConsentStatus =>
+        RemoteAuthorizationEnabled && _remoteAuthorizationConsentRecorded
+            ? $"Explicit user consent recorded{(_remoteAuthorizationConsentAtUtc.HasValue ? $" ({_remoteAuthorizationConsentAtUtc.Value.ToLocalTime():yyyy-MM-dd HH:mm})" : string.Empty)}. Paired smartphones may initiate requests (Windows remains locked; windowsUnlockAuthority=false)."
+            : (RemoteAuthorizationEnabled && !_remoteAuthorizationConsentRecorded
+                ? "Consent required: migrated setting has no recorded user consent and is BLOCKED (fail-closed) until you click Save Settings and explicitly confirm consent."
+                : "Disabled by default for security. Enabling requires explicit user confirmation; Windows independently verifies ECDSA P-256 signatures and does NOT unlock Windows.");
     public bool PreferBackgroundServiceConnection { get => _preferBackgroundServiceConnection; set => SetProperty(ref _preferBackgroundServiceConnection, value); }
     public string ServerUrlPolicyHint { get => _serverUrlPolicyHint; private set => SetProperty(ref _serverUrlPolicyHint, value); }
 
@@ -228,7 +246,10 @@ public sealed class SettingsViewModel : ViewModelBase
         AllowInsecureLoopbackHttp = s.AllowInsecureLoopbackHttp;
         InternetAutoReconnectEnabled = s.InternetAutoReconnectEnabled;
         AutoConnectOnStartup = s.AutoConnectOnStartup;
+        _remoteAuthorizationConsentRecorded = s.RemoteAuthorizationConsentRecorded;
+        _remoteAuthorizationConsentAtUtc = s.RemoteAuthorizationConsentAtUtc;
         RemoteAuthorizationEnabled = s.RemoteAuthorizationEnabled;
+        OnPropertyChanged(nameof(RemoteAuthorizationConsentStatus));
         PreferBackgroundServiceConnection = s.PreferBackgroundServiceConnection;
         UpdateUrlPolicyHint();
 
@@ -245,8 +266,6 @@ public sealed class SettingsViewModel : ViewModelBase
 
         ChallengeTimeoutSeconds = s.ChallengeTimeoutSeconds;
         AuthRequestCooldownSeconds = s.AuthRequestCooldownSeconds;
-        SelectedRegisteredDeviceId = s.SelectedRegisteredDeviceId;
-
         EnableDevelopmentSimulator = s.EnableDevelopmentSimulator;
 
         RegisteredDevices.Clear();
@@ -264,6 +283,10 @@ public sealed class SettingsViewModel : ViewModelBase
         {
             // Handled cleanly in Dashboard/Devices integrity banner.
         }
+
+        // Assign SelectedRegisteredDeviceId AFTER populating RegisteredDevices so WPF ComboBox
+        // SelectedValue binding does not clear the persisted primary device ID during Clear().
+        SelectedRegisteredDeviceId = s.SelectedRegisteredDeviceId;
     }
 
     private async Task SaveAsync()
@@ -312,8 +335,44 @@ public sealed class SettingsViewModel : ViewModelBase
                 }
             }
 
+            bool nextRemoteAuthEnabled = RemoteAuthorizationEnabled;
+            bool nextRemoteAuthConsentRecorded = previousSettings.RemoteAuthorizationConsentRecorded;
+            DateTimeOffset? nextRemoteAuthConsentAtUtc = previousSettings.RemoteAuthorizationConsentAtUtc;
+
+            // Require explicit confirmation whenever enabling incoming phone-initiated remote authorization
+            // (including confirming a migrated preference that lacks recorded user consent).
+            if (RemoteAuthorizationEnabled && !previousSettings.IsRemoteAuthorizationAuthorized)
+            {
+                bool consentConfirmed = _confirmAction(
+                    "Confirm Remote Authorization Consent",
+                    "Allow locally pinned paired smartphones to initiate remote fingerprint authentication requests against this Windows PC?\n\n" +
+                    "• Each request still requires a fresh single-use challenge and real Android Keystore ECDSA P-256 biometric signing.\n" +
+                    "• Windows unlock integration remains NOT implemented (windowsUnlockAuthority=false; Windows remains locked).\n" +
+                    "• You can disable this preference at any time in Settings.\n\n" +
+                    "Do you explicitly grant consent to enable incoming remote authorization?");
+
+                if (!consentConfirmed)
+                {
+                    StatusMessage = "Remote authorization consent was not granted. Existing settings preserved (fail-closed).";
+                    return;
+                }
+
+                nextRemoteAuthEnabled = true;
+                nextRemoteAuthConsentRecorded = true;
+                nextRemoteAuthConsentAtUtc = DateTimeOffset.UtcNow;
+            }
+            else if (!RemoteAuthorizationEnabled &&
+                     (previousSettings.RemoteAuthorizationEnabled || !previousSettings.RemoteAuthorizationConsentRecorded))
+            {
+                // Record explicit opt-out so future loads honor the user's choice cleanly.
+                nextRemoteAuthEnabled = false;
+                nextRemoteAuthConsentRecorded = true;
+                nextRemoteAuthConsentAtUtc = DateTimeOffset.UtcNow;
+            }
+
             var settings = new AppSettings
             {
+                SettingsSchemaVersion = AppSettings.CurrentSettingsSchemaVersion,
                 ServerBaseUrl = normalizedTargetUrl,
                 ConnectionMode = ConnectionMode,
                 ConnectionProfile = ConnectionProfile,
@@ -324,7 +383,9 @@ public sealed class SettingsViewModel : ViewModelBase
                 AllowInsecureLoopbackHttp = AllowInsecureLoopbackHttp,
                 InternetAutoReconnectEnabled = InternetAutoReconnectEnabled,
                 AutoConnectOnStartup = AutoConnectOnStartup,
-                RemoteAuthorizationEnabled = RemoteAuthorizationEnabled,
+                RemoteAuthorizationEnabled = nextRemoteAuthEnabled,
+                RemoteAuthorizationConsentRecorded = nextRemoteAuthConsentRecorded,
+                RemoteAuthorizationConsentAtUtc = nextRemoteAuthConsentAtUtc,
                 PreferBackgroundServiceConnection = PreferBackgroundServiceConnection,
                 LaunchOnWindowsSignIn = LaunchOnWindowsSignIn,
                 MinimizeToSystemTray = MinimizeToSystemTray,
@@ -337,7 +398,9 @@ public sealed class SettingsViewModel : ViewModelBase
                 ProximityRssiThresholdDbm = ProximityRssiThresholdDbm,
                 ChallengeTimeoutSeconds = ChallengeTimeoutSeconds,
                 AuthRequestCooldownSeconds = AuthRequestCooldownSeconds,
-                SelectedRegisteredDeviceId = SelectedRegisteredDeviceId,
+                SelectedRegisteredDeviceId = string.IsNullOrWhiteSpace(SelectedRegisteredDeviceId)
+                    ? previousSettings.SelectedRegisteredDeviceId
+                    : SelectedRegisteredDeviceId,
                 EnableDevelopmentSimulator = EnableDevelopmentSimulator
             };
             settings.Normalize();
@@ -371,6 +434,10 @@ public sealed class SettingsViewModel : ViewModelBase
             ChallengeTimeoutSeconds = settings.ChallengeTimeoutSeconds;
             AuthRequestCooldownSeconds = settings.AuthRequestCooldownSeconds;
             ProximityRssiThresholdDbm = settings.ProximityRssiThresholdDbm;
+            _remoteAuthorizationConsentRecorded = settings.RemoteAuthorizationConsentRecorded;
+            _remoteAuthorizationConsentAtUtc = settings.RemoteAuthorizationConsentAtUtc;
+            RemoteAuthorizationEnabled = settings.RemoteAuthorizationEnabled;
+            OnPropertyChanged(nameof(RemoteAuthorizationConsentStatus));
             UpdateUrlPolicyHint();
 
             StatusMessage = $"Settings saved at {DateTime.Now:HH:mm:ss}. Safe transport & cryptographic bounds enforced.";

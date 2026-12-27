@@ -31,3 +31,6 @@ Windows/TestResults/
 trusted-devices.json
 activity-history.json
 diagnostics-*.json
+
+# Local developer automation scratch outputs (screenshots, UI dumps, log captures)
+.phonekey-tmp/

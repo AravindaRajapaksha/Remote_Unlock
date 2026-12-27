@@ -119,8 +119,47 @@ public sealed class Phase08BLockedCommunicationTests : IDisposable
     }
 
     [Fact]
+    public void WindowsSessionStateMonitor_AuthoritativeWtsLockEvents_HoldLockedWithoutUacMisclassification()
+    {
+        var probe = new WtsSessionProbeResult
+        {
+            QuerySucceeded = true,
+            ActiveConsoleSessionId = 1,
+            ConnectState = WindowsSessionStateMonitor.WtsConnectStateActive,
+            SessionFlags = WindowsSessionStateMonitor.WtsSessionFlagsUnlocked
+        };
+
+        using var monitor = new WindowsSessionStateMonitor(_clock, () => probe, TimeSpan.FromMinutes(5));
+        Assert.Equal(WindowsSessionLockState.Unlocked, monitor.CurrentState.State);
+
+        // 1. Without an OS WTS_SESSION_LOCK event or WTS_SESSIONSTATE_LOCK flag (e.g. during a UAC Secure Desktop prompt),
+        // the session MUST remain UNLOCKED and never be falsely classified as LOCKED.
+        var uacPoll = monitor.RefreshNow();
+        Assert.Equal(WindowsSessionLockState.Unlocked, uacPoll.State);
+
+        // 2. Real-time WTSRegisterSessionNotification(SessionLock) holds LOCKED even if WTSSessionInfoEx lags with SessionFlags=1
+        monitor.NotifySessionEvent(WindowsSessionLockState.Locked, 1, "WTSRegisterSessionNotification(SessionLock)");
+        Assert.Equal(WindowsSessionLockState.Locked, monitor.CurrentState.State);
+
+        var polledWhileLocked = monitor.RefreshNow();
+        Assert.Equal(WindowsSessionLockState.Locked, polledWhileLocked.State);
+        Assert.Equal("WTSRegisterSessionNotification(SessionLock)", polledWhileLocked.Source);
+
+        // 3. Explicit WTSRegisterSessionNotification(SessionUnlock) restores UNLOCKED immediately
+        monitor.NotifySessionEvent(WindowsSessionLockState.Unlocked, 1, "WTSRegisterSessionNotification(SessionUnlock)");
+        Assert.Equal(WindowsSessionLockState.Unlocked, monitor.CurrentState.State);
+
+        // 4. Console disconnect clears a held lock override cleanly
+        monitor.NotifySessionEvent(WindowsSessionLockState.Locked, 1, "WTSRegisterSessionNotification(SessionLock)");
+        probe = probe with { ConnectState = WindowsSessionStateMonitor.WtsConnectStateDisconnected };
+        var disconnected = monitor.RefreshNow();
+        Assert.Equal(WindowsSessionLockState.Disconnected, disconnected.State);
+    }
+
+    [Fact]
     public async Task LockedWindows_PhoneInitiatedAuth_VerifiesValidSignatureAndRecordsLockedMessage()
     {
+        await EnableExplicitRemoteAuthorizationConsentAsync();
         var lockedProbe = new WtsSessionProbeResult
         {
             QuerySucceeded = true,
@@ -195,6 +234,7 @@ public sealed class Phase08BLockedCommunicationTests : IDisposable
     [Fact]
     public async Task LockedWindows_PhoneInitiatedAuth_RejectsInvalidSignatureUnpairedExpiredAndReplay()
     {
+        await EnableExplicitRemoteAuthorizationConsentAsync();
         var lockedProbe = new WtsSessionProbeResult
         {
             QuerySucceeded = true,
@@ -349,6 +389,7 @@ public sealed class Phase08BLockedCommunicationTests : IDisposable
     [Fact]
     public async Task LockedWindows_PhoneInitiatedAuth_CancellationClearsChallengeAndBlocksLaterResponse()
     {
+        await EnableExplicitRemoteAuthorizationConsentAsync();
         var lockedProbe = new WtsSessionProbeResult
         {
             QuerySucceeded = true,
@@ -502,24 +543,122 @@ public sealed class Phase08BLockedCommunicationTests : IDisposable
     }
 
     [Fact]
-    public async Task LegacyV1Settings_MigratesRemoteAuthorizationEnabledOnce_WhileHonoringExplicitV2OptOut()
+    public async Task RemoteAuthorizationConsent_FreshInstallAndUnconsentedMigrations_FailClosed_WhilePreservingExplicitChoices()
     {
-        // Legacy Phase 04/08A settings JSON without settingsSchemaVersion and RemoteAuthorizationEnabled=false
+        // 1. Fresh installation (no settings file) MUST default to disabled & unconsented (fail-closed)
+        var fresh = await _settingsStore.LoadAsync();
+        Assert.Equal(AppSettings.CurrentSettingsSchemaVersion, fresh.SettingsSchemaVersion);
+        Assert.False(fresh.RemoteAuthorizationEnabled);
+        Assert.False(fresh.RemoteAuthorizationConsentRecorded);
+        Assert.False(fresh.IsRemoteAuthorizationAuthorized);
+
+        // Verify live engine rejects phone-initiated request on fresh install
+        var lockedProbe = new WtsSessionProbeResult
+        {
+            QuerySucceeded = true,
+            ActiveConsoleSessionId = 1,
+            ConnectState = WindowsSessionStateMonitor.WtsConnectStateActive,
+            SessionFlags = WindowsSessionStateMonitor.WtsSessionFlagsLocked
+        };
+        using var sessionMonitor = new WindowsSessionStateMonitor(_clock, () => lockedProbe, TimeSpan.FromMinutes(5));
+        var api = new StubBackendApi(_clock);
+        var ws = new StubWebSocketClient();
+        using var owner = new ConnectionOwnershipCoordinator(_paths);
+        await using var manager = CreateManager(api, ws, owner, sessionMonitor);
+        await manager.ConnectAsync();
+
+        using var phoneKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        await _registrationService.RegisterWithApprovedPublicKeyAsync(
+            "and_consent_test", "Galaxy S21 FE", Convert.ToBase64String(phoneKey.ExportSubjectPublicKeyInfo()));
+
+        ws.RaiseAuthRequest(new RemoteAuthRequestEvent
+        {
+            CorrelationId = "consent_fresh_1",
+            AuthSessionId = "auth_consent_fresh",
+            AndroidDeviceId = "and_consent_test",
+            AndroidDisplayName = "Galaxy S21 FE",
+            PurposeWire = "WORKSTATION_UNLOCK",
+            ExpiresAtUtc = _clock.UtcNow.AddSeconds(60)
+        });
+        await Task.Delay(150);
+        Assert.Null(ws.LastSentChallenge);
+
+        // 2. Legacy v1 settings with remoteAuthorizationEnabled=false MUST NOT be silently enabled
         await File.WriteAllTextAsync(
             _paths.SettingsFilePath,
             "{\"serverBaseUrl\":\"https://192.168.1.42:8443\",\"remoteAuthorizationEnabled\":false}");
 
-        var migrated = await _settingsStore.LoadAsync();
-        Assert.Equal(2, migrated.SettingsSchemaVersion);
-        Assert.True(migrated.RemoteAuthorizationEnabled);
+        var migratedV1False = await _settingsStore.LoadAsync();
+        Assert.Equal(AppSettings.CurrentSettingsSchemaVersion, migratedV1False.SettingsSchemaVersion);
+        Assert.False(migratedV1False.RemoteAuthorizationEnabled);
+        Assert.False(migratedV1False.RemoteAuthorizationConsentRecorded);
+        Assert.False(migratedV1False.IsRemoteAuthorizationAuthorized);
 
-        // Explicit user opt-out in v2 MUST be honored on reload
-        migrated.RemoteAuthorizationEnabled = false;
-        await _settingsStore.SaveAsync(migrated);
+        // 3. Migrated v2 settings with remoteAuthorizationEnabled=true but NO recorded consent MUST NOT silently grant authorization
+        await File.WriteAllTextAsync(
+            _paths.SettingsFilePath,
+            "{\"settingsSchemaVersion\":2,\"serverBaseUrl\":\"https://192.168.1.42:8443\",\"remoteAuthorizationEnabled\":true}");
 
-        var reloaded = await _settingsStore.LoadAsync();
-        Assert.Equal(2, reloaded.SettingsSchemaVersion);
-        Assert.False(reloaded.RemoteAuthorizationEnabled);
+        var migratedV2Unconsented = await _settingsStore.LoadAsync();
+        Assert.False(migratedV2Unconsented.RemoteAuthorizationConsentRecorded);
+        Assert.False(migratedV2Unconsented.IsRemoteAuthorizationAuthorized);
+
+        ws.ResetAuthTracking();
+        ws.RaiseAuthRequest(new RemoteAuthRequestEvent
+        {
+            CorrelationId = "consent_migrated_1",
+            AuthSessionId = "auth_consent_migrated",
+            AndroidDeviceId = "and_consent_test",
+            AndroidDisplayName = "Galaxy S21 FE",
+            PurposeWire = "WORKSTATION_UNLOCK",
+            ExpiresAtUtc = _clock.UtcNow.AddSeconds(60)
+        });
+        await Task.Delay(150);
+        Assert.Null(ws.LastSentChallenge);
+
+        // 4. Explicit user consent (opt-in) persists across reloads and authorizes phone-initiated challenges
+        migratedV2Unconsented.RemoteAuthorizationEnabled = true;
+        migratedV2Unconsented.RemoteAuthorizationConsentRecorded = true;
+        migratedV2Unconsented.RemoteAuthorizationConsentAtUtc = _clock.UtcNow;
+        await _settingsStore.SaveAsync(migratedV2Unconsented);
+
+        var reloadedOptIn = await _settingsStore.LoadAsync();
+        Assert.True(reloadedOptIn.RemoteAuthorizationEnabled);
+        Assert.True(reloadedOptIn.RemoteAuthorizationConsentRecorded);
+        Assert.True(reloadedOptIn.IsRemoteAuthorizationAuthorized);
+
+        ws.ResetAuthTracking();
+        ws.RaiseAuthRequest(new RemoteAuthRequestEvent
+        {
+            CorrelationId = "consent_granted_1",
+            AuthSessionId = "auth_consent_granted",
+            AndroidDeviceId = "and_consent_test",
+            AndroidDisplayName = "Galaxy S21 FE",
+            PurposeWire = "WORKSTATION_UNLOCK",
+            ExpiresAtUtc = _clock.UtcNow.AddSeconds(60)
+        });
+        var issuedAfterConsent = await WaitForAsync(() => ws.LastSentChallenge);
+        Assert.NotNull(issuedAfterConsent);
+
+        // 5. Explicit user opt-out persists across reloads and blocks again
+        reloadedOptIn.RemoteAuthorizationEnabled = false;
+        reloadedOptIn.RemoteAuthorizationConsentRecorded = true;
+        reloadedOptIn.RemoteAuthorizationConsentAtUtc = _clock.UtcNow;
+        await _settingsStore.SaveAsync(reloadedOptIn);
+
+        var reloadedOptOut = await _settingsStore.LoadAsync();
+        Assert.False(reloadedOptOut.RemoteAuthorizationEnabled);
+        Assert.True(reloadedOptOut.RemoteAuthorizationConsentRecorded);
+        Assert.False(reloadedOptOut.IsRemoteAuthorizationAuthorized);
+    }
+
+    private async Task EnableExplicitRemoteAuthorizationConsentAsync()
+    {
+        var s = await _settingsStore.LoadAsync();
+        s.RemoteAuthorizationEnabled = true;
+        s.RemoteAuthorizationConsentRecorded = true;
+        s.RemoteAuthorizationConsentAtUtc = _clock.UtcNow;
+        await _settingsStore.SaveAsync(s);
     }
 
     private InternetConnectionManager CreateManager(

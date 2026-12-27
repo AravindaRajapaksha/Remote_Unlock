@@ -20,8 +20,10 @@ public sealed record ActivityLogEntry
 /// </summary>
 public sealed class AppSettings
 {
+    public const int CurrentSettingsSchemaVersion = 3;
+
     // General
-    public int SettingsSchemaVersion { get; set; } = 2;
+    public int SettingsSchemaVersion { get; set; } = CurrentSettingsSchemaVersion;
     public bool LaunchOnWindowsSignIn { get; set; } = false;
     public bool MinimizeToSystemTray { get; set; } = true;
     public bool EnableNotifications { get; set; } = true;
@@ -38,8 +40,19 @@ public sealed class AppSettings
     public int InternetConnectionTimeoutSeconds { get; set; } = 15;
     public bool InternetAutoReconnectEnabled { get; set; } = true;
     public bool AutoConnectOnStartup { get; set; } = false;
-    public bool RemoteAuthorizationEnabled { get; set; } = true;
+    // Disabled by default for security: incoming phone-initiated requests require explicit recorded user consent.
+    public bool RemoteAuthorizationEnabled { get; set; } = false;
+    public bool RemoteAuthorizationConsentRecorded { get; set; } = false;
+    public DateTimeOffset? RemoteAuthorizationConsentAtUtc { get; set; }
     public bool PreferBackgroundServiceConnection { get; set; } = false;
+
+    /// <summary>
+    /// Returns true ONLY when the user has explicitly enabled incoming smartphone-initiated
+    /// remote authorization AND that explicit consent choice has been recorded.
+    /// Prevents new installs or unconsented migrated settings from silently granting access.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsRemoteAuthorizationAuthorized => RemoteAuthorizationEnabled && RemoteAuthorizationConsentRecorded;
 
     // Bluetooth (optional secondary transport)
     public int ScanDurationSeconds { get; set; } = 15;

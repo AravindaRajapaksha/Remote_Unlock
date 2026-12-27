@@ -24,6 +24,13 @@ public static class PhoneKeyIpcConstants
     public const string CmdGetAuthStatus = "GET_AUTH_STATUS";
     public const string CmdCancelAuth = "CANCEL_AUTH";
 
+    // Phase 08B secure Background Service Mode QR pairing coordination commands
+    public const string CmdCreatePairing = "CREATE_PAIRING";
+    public const string CmdGetPairingStatus = "GET_PAIRING_STATUS";
+    public const string CmdApprovePairing = "APPROVE_PAIRING";
+    public const string CmdRejectPairing = "REJECT_PAIRING";
+    public const string CmdCancelPairing = "CANCEL_PAIRING";
+
     /// <summary>
     /// Isolated Phase 07 native C++ Credential Provider V2 prototype CLSID.
     /// Kept UNREGISTERED on host computers until architecture review and isolated VM validation.
@@ -184,6 +191,12 @@ public sealed record IpcRequestEnvelope
     public string? TargetSmartphoneDeviceId { get; init; }
     public string? Purpose { get; init; }
     public string? CancelReason { get; init; }
+
+    // Pairing coordination fields (bound explicitly on APPROVE_PAIRING to prevent TOCTOU/wrong-device approval)
+    public int? PairingExpiresInSeconds { get; init; }
+    public string? PairingId { get; init; }
+    public string? ExpectedAndroidDeviceId { get; init; }
+    public string? ExpectedAndroidPublicKeyFingerprint { get; init; }
 }
 
 public sealed record IpcServiceStatusPayload
@@ -238,9 +251,48 @@ public sealed record IpcServiceStatusPayload
     public DateTimeOffset? WindowsSessionStateUpdatedAtUtc { get; init; }
     public string HostingMode { get; init; } = "Console";
 
+    // Authoritative Background Service pairing coordination summary (for instant Desktop recovery)
+    public bool HasActivePairingSession { get; init; }
+    public string? ActivePairingId { get; init; }
+    public bool HasPendingPairingClaim { get; init; }
+    public string? PendingPairingAndroidDeviceId { get; init; }
+    public string? PendingPairingAndroidDisplayName { get; init; }
+    public string? PendingPairingAndroidFingerprint { get; init; }
+
     // Always false in Phase 07/08B: server and IPC never act as a Windows logon bypass authority.
     public bool WindowsUnlockImplemented => false;
     public bool WindowsUnlockAuthority => false;
+}
+
+/// <summary>
+/// Authoritative pairing session and pending-claim state managed by <c>PhoneKey.Service</c>
+/// over ACL-hardened local Named Pipe IPC so <c>PhoneKey.App</c> can display QR codes and
+/// explicit user approval prompts without taking WebSocket ownership away from the service.
+/// </summary>
+public sealed record IpcPairingStatePayload
+{
+    public bool HasActiveSession { get; init; }
+    public string? PairingId { get; init; }
+    public string Status { get; init; } = "Idle";
+    public string? QrPayloadText { get; init; }
+    public DateTimeOffset? CreatedAtUtc { get; init; }
+    public DateTimeOffset? ExpiresAtUtc { get; init; }
+    public int RemainingSeconds { get; init; }
+
+    public bool HasPendingClaim { get; init; }
+    public string? PendingAndroidDeviceId { get; init; }
+    public string? PendingAndroidDisplayName { get; init; }
+    public string? PendingAndroidPublicKeySpkiBase64 { get; init; }
+    public string? PendingAndroidPublicKeyFingerprint { get; init; }
+    public DateTimeOffset? PendingClaimReceivedAtUtc { get; init; }
+
+    public string? LastCompletedPairingId { get; init; }
+    public string? LastCompletedDeviceId { get; init; }
+    public string? LastCompletedDeviceName { get; init; }
+    public string? LastCompletedPublicKeyFingerprint { get; init; }
+    public DateTimeOffset? LastCompletedAtUtc { get; init; }
+
+    public string StatusMessage { get; init; } = string.Empty;
 }
 
 public sealed record IpcAuthSessionStatusPayload
@@ -288,6 +340,7 @@ public sealed record EffectiveRelayState
     public DateTimeOffset? LastCompletedChallengeIssuedAtUtc { get; init; }
     public string OperatingModeLabel { get; init; } = "Desktop Mode";
     public string ConnectionSourceSummary { get; init; } = "Desktop Mode (Direct Relay)";
+    public IpcPairingStatePayload? PairingState { get; init; }
 }
 
 public sealed record IpcResponseEnvelope
@@ -298,6 +351,7 @@ public sealed record IpcResponseEnvelope
     public string? ErrorMessage { get; init; }
     public IpcServiceStatusPayload? Status { get; init; }
     public IpcAuthSessionStatusPayload? AuthSession { get; init; }
+    public IpcPairingStatePayload? Pairing { get; init; }
 
     public static IpcResponseEnvelope SuccessStatus(IpcServiceStatusPayload status) => new()
     {
@@ -309,6 +363,12 @@ public sealed record IpcResponseEnvelope
     {
         Ok = true,
         AuthSession = auth
+    };
+
+    public static IpcResponseEnvelope SuccessPairing(IpcPairingStatePayload pairing) => new()
+    {
+        Ok = true,
+        Pairing = pairing
     };
 
     public static IpcResponseEnvelope Failure(string errorCode, string errorMessage) => new()

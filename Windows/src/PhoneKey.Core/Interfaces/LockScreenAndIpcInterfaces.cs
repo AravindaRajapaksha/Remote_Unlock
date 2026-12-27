@@ -78,6 +78,40 @@ public interface IDesktopServiceBridge : IDisposable
         CancellationToken cancellationToken = default);
 
     Task<bool> CheckAndExpireActiveAuthenticationAsync(CancellationToken cancellationToken = default);
+
+    event EventHandler<IpcPairingStatePayload>? PairingStateChanged
+    {
+        add { }
+        remove { }
+    }
+
+    IpcPairingStatePayload? CurrentPairingState => null;
+
+    Task<IpcPairingStatePayload> CreatePairingSessionAsync(
+        int expiresInSeconds = 180,
+        CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Pairing IPC is not implemented on this bridge.");
+
+    Task<IpcPairingStatePayload?> RefreshPairingStateAsync(
+        CancellationToken cancellationToken = default)
+        => Task.FromResult<IpcPairingStatePayload?>(null);
+
+    Task<IpcPairingStatePayload> ApprovePendingPairingClaimAsync(
+        string pairingId,
+        string expectedAndroidDeviceId,
+        string expectedAndroidPublicKeyFingerprint,
+        CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Pairing IPC is not implemented on this bridge.");
+
+    Task<IpcPairingStatePayload> RejectPendingPairingClaimAsync(
+        string? pairingId = null,
+        CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Pairing IPC is not implemented on this bridge.");
+
+    Task<IpcPairingStatePayload> CancelPairingSessionAsync(
+        string? pairingId = null,
+        CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Pairing IPC is not implemented on this bridge.");
 }
 
 /// <summary>

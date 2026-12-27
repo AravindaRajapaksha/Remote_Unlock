@@ -244,9 +244,11 @@ public sealed class InternetConnectionAndPairingTests : IDisposable
     [Fact]
     public async Task RemoteAuthRelay_IndependentlyVerifiesValidSignature_RejectsInvalidSignatureAndReplay()
     {
-        // Explicitly enable remote authorization for this test
+        // Explicitly enable remote authorization with recorded consent for this test
         var settings = await _settingsStore.LoadAsync();
         settings.RemoteAuthorizationEnabled = true;
+        settings.RemoteAuthorizationConsentRecorded = true;
+        settings.RemoteAuthorizationConsentAtUtc = _clock.UtcNow;
         await _settingsStore.SaveAsync(settings);
 
         var api = new FakeBackendApiClient(_clock);

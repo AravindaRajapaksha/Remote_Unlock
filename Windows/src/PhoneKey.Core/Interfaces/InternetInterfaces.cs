@@ -278,9 +278,21 @@ public interface IInternetPairingService
 
     PairingSessionInfo? ActiveSession { get; }
     IncomingPairingClaim? PendingClaim { get; }
+    IpcPairingStatePayload GetCurrentPairingStateSnapshot() => new() { Status = "Idle" };
 
     Task<PairingSessionInfo> CreatePairingSessionAsync(int expiresInSeconds = 180, CancellationToken cancellationToken = default);
     Task<RegisteredDevice> ApprovePendingClaimAsync(CancellationToken cancellationToken = default);
+    Task<RegisteredDevice> ApprovePendingClaimAsync(
+        string expectedPairingId,
+        string expectedAndroidDeviceId,
+        string expectedAndroidPublicKeyFingerprint,
+        CancellationToken cancellationToken = default)
+        => ApprovePendingClaimAsync(cancellationToken);
     Task CancelActiveSessionAsync(CancellationToken cancellationToken = default);
     void RejectPendingClaim();
+    Task RejectPendingClaimAsync(CancellationToken cancellationToken = default)
+    {
+        RejectPendingClaim();
+        return Task.CompletedTask;
+    }
 }

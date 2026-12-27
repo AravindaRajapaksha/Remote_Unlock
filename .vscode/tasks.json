@@ -1,0 +1,244 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Android: Build Debug APK",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/android-build.ps1",
+        "-Task",
+        "assembleDebug"
+      ],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": [],
+      "detail": "Builds PhoneKey Android Debug APK using the project Gradle wrapper."
+    },
+    {
+      "label": "Android: Install Debug APK",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/android-install.ps1",
+        "-UserId",
+        "0"
+      ],
+      "group": "build",
+      "problemMatcher": [],
+      "detail": "Installs Debug APK onto User 0 with -r (preserves app data and Android Keystore keys)."
+    },
+    {
+      "label": "Android: Launch PhoneKey",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/android-run.ps1",
+        "-UserId",
+        "0"
+      ],
+      "group": "none",
+      "problemMatcher": [],
+      "detail": "Wakes connected Android device if needed and launches com.nuranova.phonekey/.MainActivity on User 0."
+    },
+    {
+      "label": "Android: Build, Install and Run",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/android-run.ps1",
+        "-Build",
+        "-Install",
+        "-UserId",
+        "0"
+      ],
+      "group": "build",
+      "problemMatcher": [],
+      "detail": "Builds Debug APK, installs onto User 0 preserving data/keys, and launches PhoneKey."
+    },
+    {
+      "label": "Android: Run Unit Tests",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/android-build.ps1",
+        "-Task",
+        "testDebugUnitTest"
+      ],
+      "group": "test",
+      "problemMatcher": [],
+      "detail": "Runs all Android JVM unit tests via Gradle wrapper."
+    },
+    {
+      "label": "Android: Run Connected Tests",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/android-build.ps1",
+        "-Task",
+        "connectedDebugAndroidTest"
+      ],
+      "group": "test",
+      "problemMatcher": [],
+      "detail": "Runs Android instrumented tests on the connected physical device."
+    },
+    {
+      "label": "Android: View Logcat",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/android-logs.ps1",
+        "-Lines",
+        "200"
+      ],
+      "group": "none",
+      "problemMatcher": [],
+      "detail": "Displays recent PhoneKey Android process logcat output with secret redaction."
+    },
+    {
+      "label": "Android: Capture Screenshot",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/android-screenshot.ps1"
+      ],
+      "group": "none",
+      "problemMatcher": [],
+      "detail": "Captures a PNG screenshot from the connected Android device into gitignored .phonekey-tmp/screenshots/."
+    },
+    {
+      "label": "Android: Inspect Device",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/android-ui-inspect.ps1",
+        "-InspectDevice"
+      ],
+      "group": "none",
+      "problemMatcher": [],
+      "detail": "Inspects connected Android device, user profiles, Dual App presence, PhoneKey package version, PID, and Wi-Fi IP."
+    },
+    {
+      "label": "Android: Inspect UI Hierarchy",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/android-ui-inspect.ps1"
+      ],
+      "group": "none",
+      "problemMatcher": [],
+      "detail": "Dumps current Android UI hierarchy XML into gitignored .phonekey-tmp/ui/ and prints interactive controls."
+    },
+    {
+      "label": "PhoneKey: Start Full Development Stack",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/phonekey-dev.ps1",
+        "-Action",
+        "start"
+      ],
+      "group": "none",
+      "problemMatcher": [],
+      "detail": "Starts Local Wi-Fi HTTPS/WSS backend, single PhoneKey.Service instance, and PhoneKey Desktop without duplicates."
+    },
+    {
+      "label": "PhoneKey: Stop Development Stack",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/phonekey-dev.ps1",
+        "-Action",
+        "stop"
+      ],
+      "group": "none",
+      "problemMatcher": [],
+      "detail": "Safely stops PhoneKey Desktop, Background Service, and verified PhoneKey backend processes."
+    },
+    {
+      "label": "PhoneKey: Run Diagnostics",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/phonekey-diagnostics.ps1"
+      ],
+      "group": "none",
+      "problemMatcher": [],
+      "detail": "Runs non-destructive diagnostics across LAN IP, backend HTTPS health, SQLite metadata, Windows IPC, processes, and Android ADB."
+    },
+    {
+      "label": "PhoneKey: Run Regression Tests",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/phonekey-test.ps1",
+        "-Suite",
+        "All"
+      ],
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "problemMatcher": [],
+      "detail": "Runs Windows xUnit, Backend Vitest, Android JUnit, Native C++ prototype, and PowerShell 5.1 AST validation suites."
+    }
+  ]
+}

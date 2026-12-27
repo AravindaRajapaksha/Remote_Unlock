@@ -100,7 +100,7 @@ public static class Program
         Console.WriteLine($"Windows Device ID    : {identity?.DeviceId ?? "Not Initialized"}");
         Console.WriteLine($"Device Registered    : {(identity?.IsRegisteredOnServer == true ? $"Yes ({identity.RegisteredServerUrl})" : "No")}");
         Console.WriteLine($"Key Protection       : {identity?.KeyStorageProvider ?? "Windows CNG (initialized on register)"}");
-        Console.WriteLine($"Remote Auth Enabled  : {(settings.RemoteAuthorizationEnabled ? "Enabled (Opt-In)" : "Disabled (Safe Default)")}");
+        Console.WriteLine($"Remote Auth Enabled  : {(settings.IsRemoteAuthorizationAuthorized ? "Enabled (Explicit Opt-In Consent Recorded)" : (settings.RemoteAuthorizationEnabled ? "Blocked (Consent Required)" : "Disabled (Safe Default)"))}");
         Console.WriteLine();
         Console.WriteLine("=== Optional Bluetooth Status ===");
         Console.WriteLine($"Hardware Present     : {(bt.HasBluetoothHardware ? "Yes" : "No")}");

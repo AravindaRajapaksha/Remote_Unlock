@@ -49,6 +49,7 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
     private readonly IActivityHistoryStore _activityHistory;
     private readonly IClock _clock;
     private readonly IWindowsSessionStateMonitor? _sessionStateMonitor;
+    private readonly IInternetPairingService? _pairingService;
     private readonly ILogger<BackgroundAuthenticationCoordinator>? _logger;
     private readonly DateTimeOffset _startedAtUtc;
 
@@ -70,7 +71,8 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
         IActivityHistoryStore activityHistory,
         IClock clock,
         ILogger<BackgroundAuthenticationCoordinator>? logger = null,
-        IWindowsSessionStateMonitor? sessionStateMonitor = null)
+        IWindowsSessionStateMonitor? sessionStateMonitor = null,
+        IInternetPairingService? pairingService = null)
     {
         _authorizer = authorizer ?? throw new ArgumentNullException(nameof(authorizer));
         _internetManager = internetManager ?? throw new ArgumentNullException(nameof(internetManager));
@@ -84,6 +86,7 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _logger = logger;
         _sessionStateMonitor = sessionStateMonitor;
+        _pairingService = pairingService;
         _startedAtUtc = _clock.UtcNow;
 
         _internetManager.RemoteAuthWorkflowChanged += OnRemoteAuthWorkflowChanged;
@@ -168,6 +171,11 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
             PhoneKeyIpcConstants.CmdRequestAuth => await HandleRequestAuthAsync(request, caller, cancellationToken),
             PhoneKeyIpcConstants.CmdGetAuthStatus => await HandleGetAuthStatusAsync(request, caller, cancellationToken),
             PhoneKeyIpcConstants.CmdCancelAuth => await HandleCancelAuthAsync(request, caller, cancellationToken),
+            PhoneKeyIpcConstants.CmdCreatePairing => await HandleCreatePairingAsync(request, caller, cancellationToken),
+            PhoneKeyIpcConstants.CmdGetPairingStatus => HandleGetPairingStatus(),
+            PhoneKeyIpcConstants.CmdApprovePairing => await HandleApprovePairingAsync(request, caller, cancellationToken),
+            PhoneKeyIpcConstants.CmdRejectPairing => await HandleRejectPairingAsync(request, caller, cancellationToken),
+            PhoneKeyIpcConstants.CmdCancelPairing => await HandleCancelPairingAsync(request, caller, cancellationToken),
             _ => IpcResponseEnvelope.Failure("UNSUPPORTED_OR_PROHIBITED_COMMAND", $"Command '{request.Command}' is not supported.")
         };
     }
@@ -197,6 +205,7 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
         var lastCompleted = _authEngine.LastCompletedChallenge;
         var lastOutcome = wf.LastOutcome ?? _authEngine.LastOutcome;
         var winSession = _sessionStateMonitor?.CurrentState;
+        var pairingState = _pairingService?.GetCurrentPairingStateSnapshot();
         int currentProcessSessionId = Process.GetCurrentProcess().SessionId;
 
         return IpcResponseEnvelope.SuccessStatus(new IpcServiceStatusPayload
@@ -209,6 +218,12 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
             WindowsSessionState = winSession?.WireState ?? WindowsSessionLockStateWire.Unknown,
             WindowsSessionStateUpdatedAtUtc = winSession?.ObservedAtUtc,
             HostingMode = currentProcessSessionId == 0 ? "WindowsService" : "Console",
+            HasActivePairingSession = pairingState?.HasActiveSession == true,
+            ActivePairingId = pairingState?.PairingId,
+            HasPendingPairingClaim = pairingState?.HasPendingClaim == true,
+            PendingPairingAndroidDeviceId = pairingState?.PendingAndroidDeviceId,
+            PendingPairingAndroidDisplayName = pairingState?.PendingAndroidDisplayName,
+            PendingPairingAndroidFingerprint = pairingState?.PendingAndroidPublicKeyFingerprint,
             InternetState = net.State.ToString(),
             ServerBaseUrl = net.ServerBaseUrl,
             IsServerReachable = net.IsServerReachable,
@@ -487,6 +502,182 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
         }
 
         return IpcResponseEnvelope.SuccessAuth(BuildAuthPayload(tracked));
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 08B Secure Background Service Mode Pairing Coordination
+    // -------------------------------------------------------------------------
+
+    private async Task<IpcResponseEnvelope> HandleCreatePairingAsync(
+        IpcRequestEnvelope request,
+        IpcCallerIdentity caller,
+        CancellationToken cancellationToken)
+    {
+        if (_pairingService is null)
+        {
+            return IpcResponseEnvelope.Failure(
+                "PAIRING_SERVICE_UNAVAILABLE",
+                "Pairing coordination service is not registered in PhoneKey.Service.");
+        }
+
+        var net = _internetManager.CurrentSnapshot;
+        if (!net.IsConnectionOwner || !net.IsWebSocketAuthenticated)
+        {
+            return IpcResponseEnvelope.Failure(
+                "SERVICE_RELAY_NOT_AUTHENTICATED",
+                $"PhoneKey Background Service is not authenticated to the relay server (state: {net.State}). Connect the backend first.");
+        }
+
+        int expiresInSeconds = Math.Clamp(request.PairingExpiresInSeconds ?? 180, 30, 600);
+        try
+        {
+            var session = await _pairingService.CreatePairingSessionAsync(expiresInSeconds, cancellationToken);
+            _logger?.LogInformation(
+                "Created QR pairing session {PairingId} via local IPC for owner PID {Pid} (expires {ExpiresAtUtc:O}).",
+                session.PairingId, caller.ProcessId, session.ExpiresAtUtc);
+            return IpcResponseEnvelope.SuccessPairing(_pairingService.GetCurrentPairingStateSnapshot());
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "IPC CREATE_PAIRING failed.");
+            return IpcResponseEnvelope.Failure("CREATE_PAIRING_FAILED", ex.Message);
+        }
+    }
+
+    private IpcResponseEnvelope HandleGetPairingStatus()
+    {
+        if (_pairingService is null)
+        {
+            return IpcResponseEnvelope.Failure(
+                "PAIRING_SERVICE_UNAVAILABLE",
+                "Pairing coordination service is not registered in PhoneKey.Service.");
+        }
+
+        return IpcResponseEnvelope.SuccessPairing(_pairingService.GetCurrentPairingStateSnapshot());
+    }
+
+    private async Task<IpcResponseEnvelope> HandleApprovePairingAsync(
+        IpcRequestEnvelope request,
+        IpcCallerIdentity caller,
+        CancellationToken cancellationToken)
+    {
+        if (_pairingService is null)
+        {
+            return IpcResponseEnvelope.Failure(
+                "PAIRING_SERVICE_UNAVAILABLE",
+                "Pairing coordination service is not registered in PhoneKey.Service.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.PairingId) ||
+            string.IsNullOrWhiteSpace(request.ExpectedAndroidDeviceId) ||
+            string.IsNullOrWhiteSpace(request.ExpectedAndroidPublicKeyFingerprint))
+        {
+            await AuditSecurityEventAsync(
+                "IPC Incomplete Pairing Approval Blocked",
+                $"Rejected APPROVE_PAIRING from PID {caller.ProcessId} missing PairingId, ExpectedAndroidDeviceId, or ExpectedAndroidPublicKeyFingerprint.",
+                cancellationToken);
+            return IpcResponseEnvelope.Failure(
+                "INVALID_PAIRING_APPROVAL",
+                "APPROVE_PAIRING requires explicit PairingId, ExpectedAndroidDeviceId, and ExpectedAndroidPublicKeyFingerprint.");
+        }
+
+        try
+        {
+            var registered = await _pairingService.ApprovePendingClaimAsync(
+                request.PairingId.Trim(),
+                request.ExpectedAndroidDeviceId.Trim(),
+                request.ExpectedAndroidPublicKeyFingerprint.Trim(),
+                cancellationToken);
+
+            _logger?.LogInformation(
+                "Explicitly approved pairing {PairingId} for smartphone {DeviceId} via IPC (PID {Pid}).",
+                request.PairingId, registered.DeviceId, caller.ProcessId);
+
+            return IpcResponseEnvelope.SuccessPairing(_pairingService.GetCurrentPairingStateSnapshot());
+        }
+        catch (InvalidOperationException ex)
+        {
+            await AuditSecurityEventAsync(
+                "IPC Pairing Approval Rejected",
+                $"Rejected APPROVE_PAIRING for session '{request.PairingId}' from PID {caller.ProcessId}: {ex.Message}",
+                cancellationToken);
+            return IpcResponseEnvelope.Failure("PAIRING_APPROVAL_REJECTED", ex.Message);
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "IPC APPROVE_PAIRING failed for session {PairingId}.", request.PairingId);
+            return IpcResponseEnvelope.Failure("PAIRING_APPROVAL_FAILED", ex.Message);
+        }
+    }
+
+    private async Task<IpcResponseEnvelope> HandleRejectPairingAsync(
+        IpcRequestEnvelope request,
+        IpcCallerIdentity caller,
+        CancellationToken cancellationToken)
+    {
+        if (_pairingService is null)
+        {
+            return IpcResponseEnvelope.Failure(
+                "PAIRING_SERVICE_UNAVAILABLE",
+                "Pairing coordination service is not registered in PhoneKey.Service.");
+        }
+
+        var current = _pairingService.GetCurrentPairingStateSnapshot();
+        if (!string.IsNullOrWhiteSpace(request.PairingId) &&
+            current.HasActiveSession &&
+            !string.Equals(current.PairingId, request.PairingId.Trim(), StringComparison.Ordinal))
+        {
+            return IpcResponseEnvelope.Failure(
+                "PAIRING_SESSION_MISMATCH",
+                $"Cannot reject pairing '{request.PairingId}'; active session is '{current.PairingId}'.");
+        }
+
+        try
+        {
+            await _pairingService.RejectPendingClaimAsync(cancellationToken);
+            _logger?.LogInformation("Explicitly rejected pairing claim via IPC (PID {Pid}).", caller.ProcessId);
+            return IpcResponseEnvelope.SuccessPairing(_pairingService.GetCurrentPairingStateSnapshot());
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "IPC REJECT_PAIRING failed.");
+            return IpcResponseEnvelope.Failure("REJECT_PAIRING_FAILED", ex.Message);
+        }
+    }
+
+    private async Task<IpcResponseEnvelope> HandleCancelPairingAsync(
+        IpcRequestEnvelope request,
+        IpcCallerIdentity caller,
+        CancellationToken cancellationToken)
+    {
+        if (_pairingService is null)
+        {
+            return IpcResponseEnvelope.Failure(
+                "PAIRING_SERVICE_UNAVAILABLE",
+                "Pairing coordination service is not registered in PhoneKey.Service.");
+        }
+
+        var current = _pairingService.GetCurrentPairingStateSnapshot();
+        if (!string.IsNullOrWhiteSpace(request.PairingId) &&
+            current.HasActiveSession &&
+            !string.Equals(current.PairingId, request.PairingId.Trim(), StringComparison.Ordinal))
+        {
+            return IpcResponseEnvelope.Failure(
+                "PAIRING_SESSION_MISMATCH",
+                $"Cannot cancel pairing '{request.PairingId}'; active session is '{current.PairingId}'.");
+        }
+
+        try
+        {
+            await _pairingService.CancelActiveSessionAsync(cancellationToken);
+            _logger?.LogInformation("Cancelled active QR pairing session via IPC (PID {Pid}).", caller.ProcessId);
+            return IpcResponseEnvelope.SuccessPairing(_pairingService.GetCurrentPairingStateSnapshot());
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "IPC CANCEL_PAIRING failed.");
+            return IpcResponseEnvelope.Failure("CANCEL_PAIRING_FAILED", ex.Message);
+        }
     }
 
     private IpcResponseEnvelope? ValidateBoundSessionLookup(

@@ -48,22 +48,26 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
     private readonly IAuthenticationEngine _localAuthEngine;
     private readonly ISettingsStore _settingsStore;
     private readonly IClock _clock;
+    private readonly IInternetPairingService? _localPairingService;
     private readonly Func<string> _callerSidProvider;
     private readonly Func<int> _callerSessionIdProvider;
     private readonly ILogger<DesktopServiceBridge>? _logger;
 
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private readonly SemaphoreSlim _authGate = new(1, 1);
+    private readonly SemaphoreSlim _pairingGate = new(1, 1);
     private readonly object _stateLock = new();
 
     private EffectiveRelayState _currentState;
     private TrackedIpcAuthRequest? _activeIpcRequest;
     private RemoteAuthWorkflowSnapshot _ipcAuthWorkflow = new();
+    private IpcPairingStatePayload? _ipcPairingState;
     private CancellationTokenSource? _monitorCts;
     private Task? _monitorTask;
     private bool _disposed;
 
     public event EventHandler<EffectiveRelayState>? StateChanged;
+    public event EventHandler<IpcPairingStatePayload>? PairingStateChanged;
 
     public DesktopServiceBridge(
         ISecureIpcClient ipcClient,
@@ -74,7 +78,8 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
         IClock clock,
         ILogger<DesktopServiceBridge>? logger = null,
         Func<string>? callerSidProvider = null,
-        Func<int>? callerSessionIdProvider = null)
+        Func<int>? callerSessionIdProvider = null,
+        IInternetPairingService? localPairingService = null)
     {
         _ipcClient = ipcClient ?? throw new ArgumentNullException(nameof(ipcClient));
         _localInternetManager = localInternetManager ?? throw new ArgumentNullException(nameof(localInternetManager));
@@ -85,12 +90,33 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
         _logger = logger;
         _callerSidProvider = callerSidProvider ?? ResolveCurrentWindowsSid;
         _callerSessionIdProvider = callerSessionIdProvider ?? (() => Process.GetCurrentProcess().SessionId);
+        _localPairingService = localPairingService;
 
         _currentState = BuildDesktopModeState(_localInternetManager.CurrentSnapshot, serviceReachable: false, stale: false, lastSyncUtc: null);
 
         _localInternetManager.SnapshotChanged += (_, _) => _ = TriggerBackgroundReconcileAsync();
         _localInternetManager.PairedDeviceStatusChanged += (_, _) => _ = TriggerBackgroundReconcileAsync();
         _localInternetManager.RemoteAuthWorkflowChanged += (_, _) => _ = TriggerBackgroundReconcileAsync();
+        if (_localPairingService is not null)
+        {
+            _localPairingService.ActiveSessionChanged += (_, _) => PublishLocalPairingStateIfDesktopMode();
+            _localPairingService.PairingClaimReceived += (_, _) => PublishLocalPairingStateIfDesktopMode();
+        }
+    }
+
+    public IpcPairingStatePayload? CurrentPairingState
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                if (_currentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+                {
+                    return _ipcPairingState;
+                }
+            }
+            return _localPairingService?.GetCurrentPairingStateSnapshot();
+        }
     }
 
     public EffectiveRelayState CurrentState
@@ -209,6 +235,20 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
 
             // If we have an active IPC-routed authentication request, poll GET_AUTH_STATUS cleanly
             await PollActiveIpcRequestIfAnyAsync(cancellationToken).ConfigureAwait(false);
+
+            // Synchronize pairing session / incoming claim state whenever service reports an active pairing session or claim
+            // (enables real-time claim forwarding AND full recovery after Desktop restart!)
+            bool shouldPollPairing;
+            lock (_stateLock)
+            {
+                shouldPollPairing = serviceStatus.HasActivePairingSession
+                    || serviceStatus.HasPendingPairingClaim
+                    || (_ipcPairingState is not null && (_ipcPairingState.HasActiveSession || _ipcPairingState.HasPendingClaim));
+            }
+            if (shouldPollPairing)
+            {
+                await PollIpcPairingStateAsync(cancellationToken).ConfigureAwait(false);
+            }
 
             var localIdentity = await _identityStore.LoadExistingIdentityAsync(cancellationToken).ConfigureAwait(false);
             var settings = await _settingsStore.LoadAsync(cancellationToken).ConfigureAwait(false);
@@ -432,6 +472,319 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
         return CurrentState.AuthWorkflow.State == AuthenticationState.AuthenticationExpired;
     }
 
+    // -------------------------------------------------------------------------
+    // Phase 08B Secure Pairing Coordination (Background Service IPC + Desktop fallback)
+    // -------------------------------------------------------------------------
+
+    public async Task<IpcPairingStatePayload> CreatePairingSessionAsync(
+        int expiresInSeconds = 180,
+        CancellationToken cancellationToken = default)
+    {
+        await _pairingGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var state = await RefreshAsync(cancellationToken).ConfigureAwait(false);
+
+            if (state.OperatingMode == PhoneKeyOperatingMode.DesktopMode)
+            {
+                if (_localPairingService is null)
+                {
+                    throw new InvalidOperationException("Local pairing service is unavailable in Desktop Mode.");
+                }
+                await _localPairingService.CreatePairingSessionAsync(expiresInSeconds, cancellationToken).ConfigureAwait(false);
+                var localState = _localPairingService.GetCurrentPairingStateSnapshot();
+                PublishPairingStateIfChanged(localState);
+                return localState;
+            }
+
+            if (!state.IsBackgroundServiceReachable || !state.ConnectionSnapshot.IsWebSocketAuthenticated)
+            {
+                throw new InvalidOperationException(
+                    "PhoneKey Background Service is not authenticated to the relay server. Wait for reconnection before creating a pairing session.");
+            }
+
+            var resp = await _ipcClient.SendAsync(
+                new IpcRequestEnvelope
+                {
+                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                    Command = PhoneKeyIpcConstants.CmdCreatePairing,
+                    PairingExpiresInSeconds = Math.Clamp(expiresInSeconds, 30, 600)
+                },
+                timeoutMs: 4500,
+                cancellationToken).ConfigureAwait(false);
+
+            if (resp is null)
+            {
+                throw new InvalidOperationException("PhoneKey Background Service did not respond to CREATE_PAIRING over local IPC.");
+            }
+
+            if (!resp.Ok || resp.Pairing is null)
+            {
+                throw new InvalidOperationException(
+                    string.IsNullOrWhiteSpace(resp.ErrorMessage)
+                        ? $"Background service rejected CREATE_PAIRING ({resp.ErrorCode ?? "UNKNOWN_ERROR"})."
+                        : resp.ErrorMessage);
+            }
+
+            PublishPairingStateIfChanged(resp.Pairing);
+            await RefreshAsync(cancellationToken).ConfigureAwait(false);
+            return resp.Pairing;
+        }
+        finally
+        {
+            _pairingGate.Release();
+        }
+    }
+
+    public async Task<IpcPairingStatePayload?> RefreshPairingStateAsync(CancellationToken cancellationToken = default)
+    {
+        var state = await RefreshAsync(cancellationToken).ConfigureAwait(false);
+        if (state.OperatingMode == PhoneKeyOperatingMode.DesktopMode)
+        {
+            var localState = _localPairingService?.GetCurrentPairingStateSnapshot();
+            if (localState is not null)
+            {
+                PublishPairingStateIfChanged(localState);
+            }
+            return localState;
+        }
+
+        return await PollIpcPairingStateAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IpcPairingStatePayload> ApprovePendingPairingClaimAsync(
+        string pairingId,
+        string expectedAndroidDeviceId,
+        string expectedAndroidPublicKeyFingerprint,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(pairingId) ||
+            string.IsNullOrWhiteSpace(expectedAndroidDeviceId) ||
+            string.IsNullOrWhiteSpace(expectedAndroidPublicKeyFingerprint))
+        {
+            throw new ArgumentException("PairingId, AndroidDeviceId, and AndroidPublicKeyFingerprint are required for explicit approval.");
+        }
+
+        await _pairingGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var state = await RefreshAsync(cancellationToken).ConfigureAwait(false);
+
+            if (state.OperatingMode == PhoneKeyOperatingMode.DesktopMode)
+            {
+                if (_localPairingService is null)
+                {
+                    throw new InvalidOperationException("Local pairing service is unavailable in Desktop Mode.");
+                }
+                await _localPairingService.ApprovePendingClaimAsync(
+                    pairingId.Trim(),
+                    expectedAndroidDeviceId.Trim(),
+                    expectedAndroidPublicKeyFingerprint.Trim(),
+                    cancellationToken).ConfigureAwait(false);
+                var localState = _localPairingService.GetCurrentPairingStateSnapshot();
+                PublishPairingStateIfChanged(localState);
+                await RefreshAsync(cancellationToken).ConfigureAwait(false);
+                return localState;
+            }
+
+            var resp = await _ipcClient.SendAsync(
+                new IpcRequestEnvelope
+                {
+                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                    Command = PhoneKeyIpcConstants.CmdApprovePairing,
+                    PairingId = pairingId.Trim(),
+                    ExpectedAndroidDeviceId = expectedAndroidDeviceId.Trim(),
+                    ExpectedAndroidPublicKeyFingerprint = expectedAndroidPublicKeyFingerprint.Trim()
+                },
+                timeoutMs: 4500,
+                cancellationToken).ConfigureAwait(false);
+
+            if (resp is null)
+            {
+                throw new InvalidOperationException("PhoneKey Background Service did not respond to APPROVE_PAIRING over local IPC.");
+            }
+
+            if (!resp.Ok || resp.Pairing is null)
+            {
+                throw new InvalidOperationException(
+                    string.IsNullOrWhiteSpace(resp.ErrorMessage)
+                        ? $"Background service rejected APPROVE_PAIRING ({resp.ErrorCode ?? "UNKNOWN_ERROR"})."
+                        : resp.ErrorMessage);
+            }
+
+            PublishPairingStateIfChanged(resp.Pairing);
+            await RefreshAsync(cancellationToken).ConfigureAwait(false);
+            return resp.Pairing;
+        }
+        finally
+        {
+            _pairingGate.Release();
+        }
+    }
+
+    public async Task<IpcPairingStatePayload> RejectPendingPairingClaimAsync(
+        string? pairingId = null,
+        CancellationToken cancellationToken = default)
+    {
+        await _pairingGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var state = CurrentState;
+            if (state.OperatingMode == PhoneKeyOperatingMode.DesktopMode)
+            {
+                if (_localPairingService is null)
+                {
+                    return new IpcPairingStatePayload { Status = "Idle", StatusMessage = "No active pairing claim." };
+                }
+                await _localPairingService.RejectPendingClaimAsync(cancellationToken).ConfigureAwait(false);
+                var localState = _localPairingService.GetCurrentPairingStateSnapshot();
+                PublishPairingStateIfChanged(localState);
+                return localState;
+            }
+
+            var resp = await _ipcClient.SendAsync(
+                new IpcRequestEnvelope
+                {
+                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                    Command = PhoneKeyIpcConstants.CmdRejectPairing,
+                    PairingId = pairingId?.Trim()
+                },
+                timeoutMs: 4000,
+                cancellationToken).ConfigureAwait(false);
+
+            var payload = resp is { Ok: true, Pairing: not null }
+                ? resp.Pairing
+                : new IpcPairingStatePayload { Status = "Idle", StatusMessage = resp?.ErrorMessage ?? "Pairing claim rejected." };
+            PublishPairingStateIfChanged(payload);
+            await RefreshAsync(cancellationToken).ConfigureAwait(false);
+            return payload;
+        }
+        finally
+        {
+            _pairingGate.Release();
+        }
+    }
+
+    public async Task<IpcPairingStatePayload> CancelPairingSessionAsync(
+        string? pairingId = null,
+        CancellationToken cancellationToken = default)
+    {
+        await _pairingGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var state = CurrentState;
+            if (state.OperatingMode == PhoneKeyOperatingMode.DesktopMode)
+            {
+                if (_localPairingService is null)
+                {
+                    return new IpcPairingStatePayload { Status = "Idle", StatusMessage = "Pairing session cancelled." };
+                }
+                await _localPairingService.CancelActiveSessionAsync(cancellationToken).ConfigureAwait(false);
+                var localState = _localPairingService.GetCurrentPairingStateSnapshot();
+                PublishPairingStateIfChanged(localState);
+                return localState;
+            }
+
+            var resp = await _ipcClient.SendAsync(
+                new IpcRequestEnvelope
+                {
+                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                    Command = PhoneKeyIpcConstants.CmdCancelPairing,
+                    PairingId = pairingId?.Trim()
+                },
+                timeoutMs: 4000,
+                cancellationToken).ConfigureAwait(false);
+
+            var payload = resp is { Ok: true, Pairing: not null }
+                ? resp.Pairing
+                : new IpcPairingStatePayload { Status = "Idle", StatusMessage = resp?.ErrorMessage ?? "Pairing session cancelled." };
+            PublishPairingStateIfChanged(payload);
+            await RefreshAsync(cancellationToken).ConfigureAwait(false);
+            return payload;
+        }
+        finally
+        {
+            _pairingGate.Release();
+        }
+    }
+
+    private async Task<IpcPairingStatePayload?> PollIpcPairingStateAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var resp = await _ipcClient.SendAsync(
+                new IpcRequestEnvelope
+                {
+                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                    Command = PhoneKeyIpcConstants.CmdGetPairingStatus
+                },
+                timeoutMs: 1200,
+                cancellationToken).ConfigureAwait(false);
+
+            if (resp is { Ok: true, Pairing: not null })
+            {
+                PublishPairingStateIfChanged(resp.Pairing);
+                return resp.Pairing;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogDebug(ex, "Transient GET_PAIRING_STATUS poll error.");
+        }
+
+        return CurrentPairingState;
+    }
+
+    private void PublishLocalPairingStateIfDesktopMode()
+    {
+        if (_localPairingService is null) return;
+        lock (_stateLock)
+        {
+            if (_currentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+            {
+                return;
+            }
+        }
+        PublishPairingStateIfChanged(_localPairingService.GetCurrentPairingStateSnapshot());
+    }
+
+    private void PublishPairingStateIfChanged(IpcPairingStatePayload next)
+    {
+        bool changed;
+        lock (_stateLock)
+        {
+            changed = !ArePairingStatesEquivalent(_ipcPairingState, next);
+            _ipcPairingState = next;
+        }
+
+        if (changed)
+        {
+            PairingStateChanged?.Invoke(this, next);
+        }
+    }
+
+    private static bool ArePairingStatesEquivalent(IpcPairingStatePayload? a, IpcPairingStatePayload? b)
+    {
+        if (a is null && b is null) return true;
+        if (a is null || b is null) return false;
+        return a.HasActiveSession == b.HasActiveSession &&
+               string.Equals(a.PairingId, b.PairingId, StringComparison.Ordinal) &&
+               string.Equals(a.Status, b.Status, StringComparison.Ordinal) &&
+               string.Equals(a.QrPayloadText, b.QrPayloadText, StringComparison.Ordinal) &&
+               a.ExpiresAtUtc == b.ExpiresAtUtc &&
+               a.HasPendingClaim == b.HasPendingClaim &&
+               string.Equals(a.PendingAndroidDeviceId, b.PendingAndroidDeviceId, StringComparison.Ordinal) &&
+               string.Equals(a.PendingAndroidDisplayName, b.PendingAndroidDisplayName, StringComparison.Ordinal) &&
+               string.Equals(a.PendingAndroidPublicKeyFingerprint, b.PendingAndroidPublicKeyFingerprint, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(a.LastCompletedPairingId, b.LastCompletedPairingId, StringComparison.Ordinal) &&
+               string.Equals(a.LastCompletedDeviceId, b.LastCompletedDeviceId, StringComparison.Ordinal) &&
+               string.Equals(a.StatusMessage, b.StatusMessage, StringComparison.Ordinal);
+    }
+
     private async Task MonitorLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
@@ -452,7 +805,9 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
             bool fastPoll;
             lock (_stateLock)
             {
-                fastPoll = _activeIpcRequest is not null || _ipcAuthWorkflow.IsInProgress;
+                fastPoll = _activeIpcRequest is not null
+                    || _ipcAuthWorkflow.IsInProgress
+                    || (_ipcPairingState is not null && (_ipcPairingState.HasActiveSession || _ipcPairingState.HasPendingClaim));
             }
 
             try
@@ -558,6 +913,19 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
                     StatusDetail = "PhoneKey Background Service stopped or became unavailable during authentication (fail-closed).",
                     IsInProgress = false
                 };
+            }
+
+            if (_ipcPairingState is not null && (_ipcPairingState.HasActiveSession || _ipcPairingState.HasPendingClaim))
+            {
+                var cleared = new IpcPairingStatePayload
+                {
+                    HasActiveSession = false,
+                    HasPendingClaim = false,
+                    Status = "ServiceUnavailable",
+                    StatusMessage = "PhoneKey Background Service connection lost during pairing (fail-closed)."
+                };
+                _ipcPairingState = cleared;
+                PairingStateChanged?.Invoke(this, cleared);
             }
         }
     }
@@ -703,7 +1071,8 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
             LastCompletedChallengeId = ipc.LastCompletedChallengeId ?? effectiveWorkflow.ChallengeId,
             LastCompletedChallengeIssuedAtUtc = ipc.LastCompletedChallengeIssuedAtUtc ?? effectiveWorkflow.IssuedAtUtc,
             OperatingModeLabel = modeLabel,
-            ConnectionSourceSummary = sourceSummary
+            ConnectionSourceSummary = sourceSummary,
+            PairingState = _ipcPairingState
         };
     }
 
@@ -862,5 +1231,6 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
         StopMonitoring();
         _refreshGate.Dispose();
         _authGate.Dispose();
+        _pairingGate.Dispose();
     }
 }

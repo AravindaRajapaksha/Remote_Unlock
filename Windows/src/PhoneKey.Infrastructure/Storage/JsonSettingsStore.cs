@@ -38,14 +38,22 @@ public sealed class JsonSettingsStore : ISettingsStore
 
             string json = await File.ReadAllTextAsync(_paths.SettingsFilePath, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
             bool hasSchemaVersion = json.Contains("\"settingsSchemaVersion\"", StringComparison.OrdinalIgnoreCase);
+            bool hasConsentFlag = json.Contains("\"remoteAuthorizationConsentRecorded\"", StringComparison.OrdinalIgnoreCase);
             var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
-            if (!hasSchemaVersion || settings.SettingsSchemaVersion < 2)
+
+            // Fail-closed consent invariant:
+            // - Never silently enable RemoteAuthorizationEnabled during schema upgrades.
+            // - Legacy v1/v2 settings files that lack an explicit remoteAuthorizationConsentRecorded flag
+            //   MUST NOT silently grant incoming phone-initiated authorization.
+            // - Preserve explicit user choices saved in schema v3+ (where consent is explicitly recorded).
+            if (!hasSchemaVersion || settings.SettingsSchemaVersion < AppSettings.CurrentSettingsSchemaVersion || !hasConsentFlag)
             {
-                // Phase 08B one-time schema upgrade: enable paired phone-initiated authorization
-                // (old v1 settings files defaulted RemoteAuthorizationEnabled=false).
-                // Explicit opt-out saved in schema v2+ is strictly honored.
-                settings.SettingsSchemaVersion = 2;
-                settings.RemoteAuthorizationEnabled = true;
+                if (!hasConsentFlag)
+                {
+                    settings.RemoteAuthorizationConsentRecorded = false;
+                    settings.RemoteAuthorizationConsentAtUtc = null;
+                }
+                settings.SettingsSchemaVersion = AppSettings.CurrentSettingsSchemaVersion;
             }
             settings.Normalize();
             return settings;

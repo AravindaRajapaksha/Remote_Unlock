@@ -116,8 +116,8 @@
                     <CheckBox Content="Allow incoming remote authentication requests from locally pinned paired smartphones"
                               IsChecked="{Binding RemoteAuthorizationEnabled}"
                               Style="{StaticResource CyberToggleStyle}" Margin="0,0,0,4" />
-                    <TextBlock Text="Disabled by default for security. Even when enabled, Windows independently verifies ECDSA P-256 signatures and does NOT unlock Windows."
-                               Style="{StaticResource PageSubtitleStyle}" Margin="50,0,0,10" />
+                    <TextBlock Text="{Binding RemoteAuthorizationConsentStatus}"
+                               Style="{StaticResource PageSubtitleStyle}" Margin="50,0,0,10" TextWrapping="Wrap" />
 
                     <CheckBox Content="Prefer PhoneKey Background Service to own the active backend WebSocket connection"
                               IsChecked="{Binding PreferBackgroundServiceConnection}"

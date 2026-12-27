@@ -919,6 +919,7 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
         ServerUrlPolicy.ResolvedEndpoints ep = vr.getEndpoints();
 
         if (wsClient.isAuthenticated()) {
+            syncAuthenticatedSnapshotIfStale(ep.getNormalizedBaseUrl());
             return;
         }
         if (wsClient.isConnected() && !forceImmediate) {
@@ -1458,6 +1459,11 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             );
 
             long expMs = IsoTimestampParser.parseToEpochMillis(ch.expiresAtUtc);
+            updateConnection(ConnectionState.AUTHENTICATING, ep.getNormalizedBaseUrl(), true, true,
+                    currentSnapshot.sessionAuthenticated, wsClient.isAuthenticated(),
+                    currentSnapshot.lastHealth, currentSnapshot.sessionExpiresAtUtc,
+                    currentSnapshot.lastSuccessfulConnectionMillis,
+                    "Touch fingerprint sensor to authenticate session.", null);
             biometricRequestLiveData.postValue(new PendingBiometricSignRequest(
                     wsClient.generateCorrelationId("lgn"),
                     PendingBiometricSignRequest.OperationType.SESSION_LOGIN,
@@ -1501,6 +1507,7 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                 return;
             }
             if (wsClient.isAuthenticated()) {
+                syncAuthenticatedSnapshotIfStale(null);
                 return;
             }
             connectInternal(gen, false);
@@ -1583,6 +1590,7 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
         }
 
         if (wsClient.isAuthenticated()) {
+            syncAuthenticatedSnapshotIfStale(ep.getNormalizedBaseUrl());
             return;
         }
 
@@ -2159,6 +2167,12 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             pairingFeedbackLiveData.postValue("Pairing cancelled before fingerprint authorization.");
         } else {
             if (request.operationType == PendingBiometricSignRequest.OperationType.SESSION_LOGIN) {
+                DeviceSession existingSession = sessionStore.load();
+                if (wsClient.isAuthenticated()
+                        && isSessionValidForServer(existingSession, currentSnapshot.serverBaseUrl)) {
+                    syncAuthenticatedSnapshotIfStale(currentSnapshot.serverBaseUrl);
+                    return;
+                }
                 sessionReauthPromptCancelledByUser = true;
             }
             updateConnection(
@@ -2396,6 +2410,22 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             sessionReauthPromptCancelledByUser = false;
             recordActivity(ActivityLogItem.Category.INTERNET, ActivityLogItem.Outcome.SUCCESS,
                     "Session Authenticated", "Established fresh short-lived device session via PoP.", null);
+            if (wsClient.isAuthenticated()) {
+                if (wsClient.sendSessionRefresh(session.getSessionToken())) {
+                    String deviceId = identityManager.getOrCreateDeviceId();
+                    long now = System.currentTimeMillis();
+                    updateConnection(ConnectionState.CONNECTED_AND_AUTHENTICATED, ep.getNormalizedBaseUrl(),
+                            true, true, true, true, currentSnapshot.lastHealth,
+                            session.getExpiresAtUtcIso(), now,
+                            "Connected and authenticated (" + deviceId + ").",
+                            null,
+                            "Connected");
+                    startSessionRotationLoop();
+                    refreshComputersFromServer();
+                    return;
+                }
+                wsClient.disconnect("Re-establishing WebSocket with refreshed session");
+            }
             long nextGen = attemptGeneration.incrementAndGet();
             connectInternal(nextGen, false);
         } catch (BackendApiException apiEx) {
@@ -2777,13 +2807,14 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             return;
         }
 
+        PairedComputer liveComputer = resolveLivePairedComputer(challenge.getLaptopDeviceId(), trusted);
         trustedComputerStore.setSelectedComputerId(trusted.getDeviceId());
         activeChallenge = challenge;
-        startChallengeCountdownTimer(challenge, trusted);
+        startChallengeCountdownTimer(challenge, liveComputer);
 
-        postAuthState(RemoteAuthState.FINGERPRINT_REQUIRED, trusted, challenge,
+        postAuthState(RemoteAuthState.FINGERPRINT_REQUIRED, liveComputer, challenge,
                 "Fingerprint Required",
-                trusted.getDisplayName() + " issued a fresh challenge (" + challenge.getPurpose() + "). Authenticate with your fingerprint to sign.",
+                liveComputer.getDisplayName() + " issued a fresh challenge (" + challenge.getPurpose() + "). Authenticate with your fingerprint to sign.",
                 false);
 
         if (appInForeground) {
@@ -2803,7 +2834,12 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
     ) {
         cancelChallengeTimerOnly();
         activeChallenge = null;
-        PairedComputer pc = currentAuthSnapshot.selectedComputer;
+        PairedComputer prevPc = currentAuthSnapshot.selectedComputer;
+        PairedComputer pc = prevPc != null
+                ? resolveLivePairedComputer(prevPc.getDeviceId(), prevPc)
+                : resolveSelectedComputer(computersLiveData.getValue() != null
+                        ? computersLiveData.getValue()
+                        : trustedComputerStore.getAll());
         String pcName = pc != null ? pc.getDisplayName() : "Windows";
 
         if (verified) {
@@ -2835,7 +2871,9 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
     @Override
     public void onAuthCancelled(@NonNull String authSessionId, @Nullable String reason) {
         cancelActiveChallenge(reason != null ? reason : "Cancelled by Windows");
-        postAuthState(RemoteAuthState.AUTHENTICATION_CANCELLED, currentAuthSnapshot.selectedComputer, null,
+        PairedComputer prevPc = currentAuthSnapshot.selectedComputer;
+        PairedComputer pc = prevPc != null ? resolveLivePairedComputer(prevPc.getDeviceId(), prevPc) : null;
+        postAuthState(RemoteAuthState.AUTHENTICATION_CANCELLED, pc, null,
                 "Authentication Cancelled", reason != null ? reason : "Cancelled by Windows.", false);
     }
 
@@ -2971,7 +3009,9 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
         cancelChallengeTimerOnly();
         activeChallenge = null;
         biometricRequestLiveData.postValue(null);
-        postAuthState(RemoteAuthState.CHALLENGE_EXPIRED, currentAuthSnapshot.selectedComputer, null,
+        PairedComputer prevPc = currentAuthSnapshot.selectedComputer;
+        PairedComputer pc = prevPc != null ? resolveLivePairedComputer(prevPc.getDeviceId(), prevPc) : null;
+        postAuthState(RemoteAuthState.CHALLENGE_EXPIRED, pc, null,
                 "Challenge Expired", "The cryptographic challenge expired before completion. Request a new challenge.", false);
     }
 
@@ -3018,10 +3058,18 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                 );
                 sessionStore.save(rotated);
                 wsClient.sendSessionRefresh(rotated.getSessionToken());
-                updateConnection(currentSnapshot.state, currentSnapshot.serverBaseUrl, true, true,
-                        true, wsClient.isAuthenticated(), currentSnapshot.lastHealth,
+                String deviceId = identityManager.getOrCreateDeviceId();
+                boolean stillAuth = wsClient.isAuthenticated();
+                updateConnection(
+                        stillAuth ? ConnectionState.CONNECTED_AND_AUTHENTICATED : currentSnapshot.state,
+                        currentSnapshot.serverBaseUrl, true, true,
+                        true, stillAuth, currentSnapshot.lastHealth,
                         rotated.getExpiresAtUtcIso(), currentSnapshot.lastSuccessfulConnectionMillis,
-                        currentSnapshot.statusMessage, null);
+                        stillAuth
+                                ? "Connected and authenticated (" + deviceId + ")."
+                                : currentSnapshot.statusMessage,
+                        null,
+                        stillAuth ? "Connected" : currentSnapshot.reconnectionStatus);
             } catch (BackendApiException apiEx) {
                 if (apiEx.getHttpStatusCode() == 401) {
                     sessionStore.clear();
@@ -3036,6 +3084,40 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                 // Transient network error: retry on next cycle or reconnect
             }
         }, 2, 2, TimeUnit.MINUTES);
+    }
+
+    private void syncAuthenticatedSnapshotIfStale(@Nullable String resolvedServerUrl) {
+        if (!wsClient.isAuthenticated()) {
+            return;
+        }
+        ConnectionSnapshot s = currentSnapshot;
+        if (s.state == ConnectionState.CONNECTED_AND_AUTHENTICATED
+                && s.webSocketAuthenticated
+                && s.sessionAuthenticated) {
+            return;
+        }
+        DeviceSession session = sessionStore.load();
+        String serverUrl = resolvedServerUrl != null && !resolvedServerUrl.isEmpty()
+                ? resolvedServerUrl
+                : s.serverBaseUrl;
+        String deviceId = identityManager.getOrCreateDeviceId();
+        Long lastOk = s.lastSuccessfulConnectionMillis != null
+                ? s.lastSuccessfulConnectionMillis
+                : System.currentTimeMillis();
+        updateConnection(
+                ConnectionState.CONNECTED_AND_AUTHENTICATED,
+                serverUrl,
+                true,
+                true,
+                true,
+                true,
+                s.lastHealth,
+                session != null ? session.getExpiresAtUtcIso() : s.sessionExpiresAtUtc,
+                lastOk,
+                "Connected and authenticated (" + deviceId + ").",
+                null,
+                "Connected"
+        );
     }
 
     private void cancelSessionRotationTask() {
@@ -3234,6 +3316,26 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             return;
         }
         PairedComputer selected = resolveSelectedComputer(computers);
+        // Preserve recent terminal outcome headlines (e.g. AUTHORIZATION_VERIFIED / AUTHENTICATION_CANCELLED)
+        // while keeping the selected computer's live online + Windows session state freshly synchronized
+        // so the Authentication tab reflects LOCKED/UNLOCKED immediately and keeps Authenticate PC enabled.
+        RemoteAuthState curState = currentAuthSnapshot.state;
+        boolean isTerminalOutcome = curState == RemoteAuthState.AUTHORIZATION_VERIFIED
+                || curState == RemoteAuthState.AUTHORIZATION_REJECTED
+                || curState == RemoteAuthState.AUTHENTICATION_CANCELLED
+                || curState == RemoteAuthState.CHALLENGE_EXPIRED
+                || curState == RemoteAuthState.FINGERPRINT_REJECTED;
+        if (isTerminalOutcome && wsClient.isAuthenticated() && selected != null) {
+            postAuthState(
+                    curState,
+                    selected,
+                    null,
+                    currentAuthSnapshot.headline,
+                    currentAuthSnapshot.detailMessage,
+                    currentAuthSnapshot.verified
+            );
+            return;
+        }
         if (!wsClient.isAuthenticated()) {
             postAuthState(
                     currentSnapshot.deviceRegistered ? RemoteAuthState.SERVER_DISCONNECTED : RemoteAuthState.DEVICE_NOT_REGISTERED,
@@ -3252,6 +3354,34 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             postAuthState(RemoteAuthState.IDLE, selected, null,
                     "Ready to Authorize", selected.getDisplayName() + " is online and ready for fingerprint-backed verification.", false);
         }
+    }
+
+    @NonNull
+    private PairedComputer resolveLivePairedComputer(
+            @NonNull String deviceId,
+            @NonNull PairedComputer fallbackTrusted
+    ) {
+        List<PairedComputer> liveList = computersLiveData.getValue();
+        if (liveList != null) {
+            for (PairedComputer pc : liveList) {
+                if (pc.getDeviceId().equals(deviceId)) {
+                    return pc;
+                }
+            }
+        }
+        WindowsSessionState cachedState;
+        String cachedTs;
+        synchronized (latestSessionStateByDeviceId) {
+            cachedState = latestSessionStateByDeviceId.get(deviceId);
+            cachedTs = latestSessionUpdatedAtByDeviceId.get(deviceId);
+        }
+        PairedComputer onlineCopy = fallbackTrusted.isOnline()
+                ? fallbackTrusted
+                : fallbackTrusted.withOnline(true, IsoTimestampParser.formatUtcIso(System.currentTimeMillis()));
+        if (cachedState != null && cachedState != WindowsSessionState.UNKNOWN) {
+            return onlineCopy.withWindowsSessionState(cachedState, cachedTs);
+        }
+        return onlineCopy;
     }
 
     @Nullable

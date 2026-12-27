@@ -2085,9 +2085,11 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         try
         {
             var settings = await _settingsStore.LoadAsync();
-            if (!settings.RemoteAuthorizationEnabled)
+            if (!settings.IsRemoteAuthorizationAuthorized)
             {
-                string disabledMsg = "Remote authorization is disabled by default in Windows PhoneKey Settings.";
+                string disabledMsg = settings.RemoteAuthorizationEnabled && !settings.RemoteAuthorizationConsentRecorded
+                    ? "Remote authorization requires explicit user consent in Windows PhoneKey Settings (migrated setting without recorded consent)."
+                    : "Remote authorization is disabled by default in Windows PhoneKey Settings.";
                 await RecordActivitySafeAsync(
                     ActivityCategory.Security,
                     ActivityOutcome.Warning,

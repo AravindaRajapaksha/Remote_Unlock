@@ -154,6 +154,21 @@ public final class Phase08BLockedWindowsAuthTest {
         assertTrue(mgr.getCurrentRemoteAuthSnapshot().detailMessage.contains(
                 "PhoneKey authorization verified — Windows remains locked."));
         assertFalse(mgr.getCurrentRemoteAuthSnapshot().detailMessage.toLowerCase(Locale.US).contains("windows unlocked"));
+
+        // Regression check: Authentication screen selectedComputer must stay live (Online & LOCKED, never Offline/Unknown)
+        assertNotNull(mgr.getCurrentRemoteAuthSnapshot().selectedComputer);
+        assertTrue("Selected computer must remain Online after verification",
+                mgr.getCurrentRemoteAuthSnapshot().selectedComputer.isOnline());
+        assertEquals("Selected computer must preserve live LOCKED Windows session state after verification",
+                WindowsSessionState.LOCKED,
+                mgr.getCurrentRemoteAuthSnapshot().selectedComputer.getWindowsSessionState());
+
+        // Subsequent Windows UNLOCKED session update must refresh selectedComputer without clearing AUTHORIZATION_VERIFIED
+        mgr.onWindowsSessionStateUpdate("win_08b_01", "UNLOCKED", IsoTimestampParser.formatUtcIso(System.currentTimeMillis()));
+        assertTrue("Expected selectedComputer session state updated to UNLOCKED while preserving verified state",
+                waitUntil(3000, () -> mgr.getCurrentRemoteAuthSnapshot().state == RemoteAuthState.AUTHORIZATION_VERIFIED
+                        && mgr.getCurrentRemoteAuthSnapshot().selectedComputer != null
+                        && mgr.getCurrentRemoteAuthSnapshot().selectedComputer.getWindowsSessionState() == WindowsSessionState.UNLOCKED));
     }
 
     @Test
@@ -215,6 +230,61 @@ public final class Phase08BLockedWindowsAuthTest {
                 }));
     }
 
+    @Test
+    public void reauthenticatingSessionWhileWebSocketConnectedRestoresConnectedStateAndRefreshesInBand() throws Exception {
+        TlsFixture tls = createTlsFixture();
+        AtomicReference<String> serverSessionState = new AtomicReference<>("UNLOCKED");
+        AtomicBoolean authRequestSeen = new AtomicBoolean(false);
+        AtomicBoolean signedResponseSeen = new AtomicBoolean(false);
+        AtomicBoolean sessionRefreshSeen = new AtomicBoolean(false);
+        CopyOnWriteArrayList<WebSocket> sockets = new CopyOnWriteArrayList<>();
+
+        MockWebServer server = startRelayServer(tls, serverSessionState, authRequestSeen, signedResponseSeen, sessionRefreshSeen, sockets);
+        String baseUrl = "https://127.0.0.1:" + server.getPort();
+
+        PhoneKeyConnectionManager mgr = createManager(baseUrl, tls, true);
+        mgr.setAppInForeground(true);
+        mgr.onApplicationStarted();
+
+        assertTrue("Expected initial connected WSS",
+                waitUntil(5000, () -> mgr.getCurrentConnectionSnapshot().state == ConnectionState.CONNECTED_AND_AUTHENTICATED));
+
+        // 1. Trigger manual Reauthenticate Session (PoP) while WebSocket is ALREADY connected, then cancel -> MUST restore CONNECTED_AND_AUTHENTICATED
+        mgr.beginSessionReauthentication();
+        assertTrue("Expected SESSION_LOGIN biometric prompt",
+                waitUntil(4000, () -> mgr.getPendingBiometricSignRequest().getValue() != null
+                        && mgr.getPendingBiometricSignRequest().getValue().operationType
+                        == PhoneKeyConnectionManager.PendingBiometricSignRequest.OperationType.SESSION_LOGIN));
+        assertFalse("Status should not stay stuck on 'Requesting session login challenge...'",
+                mgr.getCurrentConnectionSnapshot().statusMessage.contains("Requesting session login challenge"));
+
+        mgr.onBiometricPromptCancelled(mgr.getPendingBiometricSignRequest().getValue(), "User cancelled");
+        assertTrue("Cancelling reauth while WS & session are still valid must restore CONNECTED_AND_AUTHENTICATED",
+                waitUntil(3000, () -> mgr.getCurrentConnectionSnapshot().state == ConnectionState.CONNECTED_AND_AUTHENTICATED));
+
+        // 2. Trigger Reauthenticate Session (PoP) again and complete biometric signature -> MUST send SESSION_REFRESH and restore CONNECTED_AND_AUTHENTICATED
+        String previousExpiry = mgr.getCurrentConnectionSnapshot().sessionExpiresAtUtc;
+        mgr.beginSessionReauthentication();
+        assertTrue("Expected second SESSION_LOGIN biometric prompt",
+                waitUntil(4000, () -> mgr.getPendingBiometricSignRequest().getValue() != null
+                        && mgr.getPendingBiometricSignRequest().getValue().operationType
+                        == PhoneKeyConnectionManager.PendingBiometricSignRequest.OperationType.SESSION_LOGIN));
+
+        mgr.submitBiometricSignedOperation(
+                mgr.getPendingBiometricSignRequest().getValue(),
+                new byte[]{0x30, 0x06, 0x02, 0x01, 0x02, 0x02, 0x01, 0x03}
+        );
+
+        assertTrue("Expected in-band WS SESSION_REFRESH after PoP session reauthentication",
+                waitUntil(4000, sessionRefreshSeen::get));
+        assertTrue("Expected state restored to CONNECTED_AND_AUTHENTICATED (not stuck on Authenticating)",
+                waitUntil(4000, () -> mgr.getCurrentConnectionSnapshot().state == ConnectionState.CONNECTED_AND_AUTHENTICATED
+                        && mgr.getCurrentConnectionSnapshot().webSocketAuthenticated
+                        && !mgr.getCurrentConnectionSnapshot().statusMessage.contains("Requesting session login challenge")
+                        && mgr.getCurrentConnectionSnapshot().sessionExpiresAtUtc != null
+                        && !mgr.getCurrentConnectionSnapshot().sessionExpiresAtUtc.equals(previousExpiry)));
+    }
+
     private PhoneKeyConnectionManager createManager(String baseUrl, TlsFixture tls, boolean pinComputer) {
         AppSettings settings = new AppSettings(
                 baseUrl, "owner_08b", "Owner", true, 5, true, false, false, ConnectionProfile.LOCAL_WIFI, true
@@ -271,6 +341,17 @@ public final class Phase08BLockedWindowsAuthTest {
             AtomicBoolean signedResponseSeen,
             CopyOnWriteArrayList<WebSocket> sockets
     ) throws Exception {
+        return startRelayServer(tls, winSessionState, authRequestSeen, signedResponseSeen, new AtomicBoolean(false), sockets);
+    }
+
+    private MockWebServer startRelayServer(
+            TlsFixture tls,
+            AtomicReference<String> winSessionState,
+            AtomicBoolean authRequestSeen,
+            AtomicBoolean signedResponseSeen,
+            AtomicBoolean sessionRefreshSeen,
+            CopyOnWriteArrayList<WebSocket> sockets
+    ) throws Exception {
         MockWebServer server = new MockWebServer();
         server.useHttps(buildServerSslSocketFactory(tls.keyPair, tls.cert), false);
         server.setDispatcher(new Dispatcher() {
@@ -285,6 +366,21 @@ public final class Phase08BLockedWindowsAuthTest {
                                     + "\"protocolVersion\":1,\"database\":\"connected\",\"databaseProvider\":\"sqlite\","
                                     + "\"activeWebSocketConnections\":2,\"localServerId\":\"srv_08b\","
                                     + "\"windowsUnlockAuthority\":false,\"timestampUtc\":\"" + nowIso + "\"}"
+                    );
+                }
+                if (path.startsWith("/api/v1/auth/session/challenge")) {
+                    String expIso = IsoTimestampParser.formatUtcIso(System.currentTimeMillis() + 60_000L);
+                    return new MockResponse().setResponseCode(200).setBody(
+                            "{\"nonceId\":\"lgn_08b_refresh\",\"nonceBase64\":\""
+                                    + Base64Compat.encode(new byte[32])
+                                    + "\",\"expiresAtUtc\":\"" + expIso + "\"}"
+                    );
+                }
+                if (path.startsWith("/api/v1/auth/session/verify")) {
+                    String newExpIso = IsoTimestampParser.formatUtcIso(System.currentTimeMillis() + 20 * 60_000L);
+                    return new MockResponse().setResponseCode(200).setBody(
+                            "{\"sessionId\":\"sess_08b_refreshed\",\"sessionToken\":\"pks_refreshed_08b_token_9876543210\","
+                                    + "\"expiresAtUtc\":\"" + newExpIso + "\"}"
                     );
                 }
                 if (path.startsWith("/api/v1/devices")) {
@@ -340,6 +436,10 @@ public final class Phase08BLockedWindowsAuthTest {
                                             + "\"laptopDeviceId\":\"win_08b_01\",\"smartphoneDeviceId\":\"and_08b_01\","
                                             + "\"purpose\":\"WORKSTATION_UNLOCK\","
                                             + "\"issuedAtUtc\":\"" + ts + "\",\"expiresAtUtc\":\"" + expIso + "\"}}}");
+                                } else if (ProtocolConstants.WS_SESSION_REFRESH.equals(type)) {
+                                    sessionRefreshSeen.set(true);
+                                    webSocket.send("{\"protocolVersion\":1,\"correlationId\":\"" + corr + "\",\"type\":\"SESSION_REFRESH_ACK\","
+                                            + "\"timestampUtc\":\"" + ts + "\",\"payload\":{\"ok\":true}}");
                                 } else if (ProtocolConstants.WS_AUTH_RESPONSE.equals(type)) {
                                     signedResponseSeen.set(true);
                                     webSocket.send("{\"protocolVersion\":1,\"correlationId\":\"" + corr + "\",\"type\":\"AUTH_VERIFICATION_RESULT\","

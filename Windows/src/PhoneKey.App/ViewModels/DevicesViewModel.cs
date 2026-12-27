@@ -35,8 +35,11 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
     private string _renameInput = string.Empty;
     private string _inspectedKeySummary = "Select a registered smartphone to inspect its validated X.509 ECDSA P-256 public key.";
 
-    // QR Pairing UI state
-    private PairingSessionInfo? _activePairingSession;
+    // QR Pairing UI state (authoritatively synchronized via IDesktopServiceBridge in both
+    // Background Service Mode over ACL-hardened IPC and Desktop Mode locally)
+    private string? _activePairingId;
+    private DateTimeOffset? _activePairingExpiresAtUtc;
+    private string? _activePairingQrPayload;
     private BitmapImage? _qrCodeImage;
     private string _pairingStatusText = "Connect to the PhoneKey server and click 'Create QR Pairing Session' to pair a smartphone.";
     private string _pairingCountdownText = "--";
@@ -88,7 +91,7 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
         CreatePairingSessionCommand = new AsyncRelayCommand(CreatePairingSessionAsync);
         CancelPairingSessionCommand = new AsyncRelayCommand(CancelPairingSessionAsync, () => HasActivePairingSession);
         ApprovePairingClaimCommand = new AsyncRelayCommand(ApprovePendingClaimAsync, () => HasPendingClaim);
-        RejectPairingClaimCommand = new RelayCommand(RejectPendingClaim, () => HasPendingClaim);
+        RejectPairingClaimCommand = new AsyncRelayCommand(RejectPendingClaimAsync, () => HasPendingClaim);
 
         ToggleManualFormCommand = new RelayCommand(() => ShowManualRegistrationForm = !ShowManualRegistrationForm);
         RegisterPublicKeyCommand = new AsyncRelayCommand(RegisterManualPublicKeyAsync);
@@ -96,10 +99,14 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
         ToggleEnabledCommand = new AsyncRelayCommand(ToggleSelectedEnabledAsync, () => SelectedDevice is not null && !SelectedDevice.IsRevoked);
         RemoveDeviceCommand = new AsyncRelayCommand(RevokeAndRemoveSelectedDeviceAsync, () => SelectedDevice is not null);
 
-        _internetPairingService.PairingClaimReceived += (_, claim) => Dispatch(() => ApplyPendingClaim(claim));
-        _internetPairingService.ActiveSessionChanged += (_, session) => Dispatch(() => ApplyPairingSession(session));
         _internetManager.PairedDeviceStatusChanged += (_, _) => Dispatch(() => _ = LoadDevicesAsync());
         _serviceBridge.StateChanged += (_, _) => Dispatch(() => _ = LoadDevicesAsync());
+        _serviceBridge.PairingStateChanged += (_, payload) => Dispatch(() => ApplyPairingStatePayload(payload));
+
+        if (_serviceBridge.CurrentPairingState is not null)
+        {
+            ApplyPairingStatePayload(_serviceBridge.CurrentPairingState);
+        }
 
         _pairingCountdownTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _pairingCountdownTimer.Tick += (_, _) => UpdatePairingCountdown();
@@ -145,8 +152,8 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
     public string InspectedKeySummary { get => _inspectedKeySummary; private set => SetProperty(ref _inspectedKeySummary, value); }
 
     // QR Pairing properties
-    public bool HasActivePairingSession => _activePairingSession is not null;
-    public string ActivePairingId => _activePairingSession?.PairingId ?? "--";
+    public bool HasActivePairingSession => !string.IsNullOrWhiteSpace(_activePairingId);
+    public string ActivePairingId => _activePairingId ?? "--";
     public BitmapImage? QrCodeImage { get => _qrCodeImage; private set => SetProperty(ref _qrCodeImage, value); }
     public string PairingStatusText { get => _pairingStatusText; private set => SetProperty(ref _pairingStatusText, value); }
     public string PairingCountdownText { get => _pairingCountdownText; private set => SetProperty(ref _pairingCountdownText, value); }
@@ -157,7 +164,7 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
     public AsyncRelayCommand CreatePairingSessionCommand { get; }
     public AsyncRelayCommand CancelPairingSessionCommand { get; }
     public AsyncRelayCommand ApprovePairingClaimCommand { get; }
-    public RelayCommand RejectPairingClaimCommand { get; }
+    public AsyncRelayCommand RejectPairingClaimCommand { get; }
     public RelayCommand ToggleManualFormCommand { get; }
     public AsyncRelayCommand RegisterPublicKeyCommand { get; }
     public AsyncRelayCommand RenameDeviceCommand { get; }
@@ -268,6 +275,27 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
                     ? "No smartphones paired yet (Status: Not Paired). Create a QR pairing session below and scan it with PhoneKey Android."
                     : "No smartphones registered locally. Local HMAC store integrity verified.")
                 : $"Loaded {Devices.Count} smartphone record(s) ({syncSource}).";
+
+            // Synchronize any active pairing session or pending claim (recovers seamlessly after Desktop restart)
+            var currentPairing = _serviceBridge.CurrentPairingState;
+            if (isServiceMode &&
+                (currentPairing is null ||
+                 effective.ServiceStatus?.HasActivePairingSession == true ||
+                 effective.ServiceStatus?.HasPendingPairingClaim == true))
+            {
+                try
+                {
+                    currentPairing = await _serviceBridge.RefreshPairingStateAsync() ?? currentPairing;
+                }
+                catch
+                {
+                    // Keep last known pairing state if transient IPC probe fails
+                }
+            }
+            if (currentPairing is not null)
+            {
+                ApplyPairingStatePayload(currentPairing);
+            }
         }
         catch (Exception ex)
         {
@@ -280,15 +308,21 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
     {
         try
         {
-            if (_serviceBridge.CurrentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
-            {
-                HasError = false;
-                PairingStatusText = "Background Service Mode is active (PhoneKey.Service owns the relay WebSocket). Stop PhoneKey.Service temporarily if you need to pair a new smartphone via Desktop QR pairing.";
-                StatusMessage = PairingStatusText;
-                return;
-            }
+            var effective = await _serviceBridge.RefreshAsync();
 
-            if (!_internetManager.CurrentSnapshot.IsWebSocketAuthenticated)
+            if (effective.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+            {
+                // Background Service Mode: PhoneKey.Service remains the exclusive WebSocket owner.
+                // Never call _internetManager.ConnectAsync() here; coordinate strictly over local IPC.
+                if (!effective.IsBackgroundServiceReachable || !effective.ConnectionSnapshot.IsWebSocketAuthenticated)
+                {
+                    HasError = true;
+                    PairingStatusText = "PhoneKey Background Service is not authenticated to the relay server yet. Wait for reconnection and try again.";
+                    StatusMessage = PairingStatusText;
+                    return;
+                }
+            }
+            else if (!_internetManager.CurrentSnapshot.IsWebSocketAuthenticated)
             {
                 var snap = await _internetManager.ConnectAsync();
                 if (!snap.IsWebSocketAuthenticated)
@@ -300,10 +334,13 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
                 }
             }
 
-            var session = await _internetPairingService.CreatePairingSessionAsync(expiresInSeconds: 180);
-            ApplyPairingSession(session);
+            var pairingState = await _serviceBridge.CreatePairingSessionAsync(expiresInSeconds: 180);
+            ApplyPairingStatePayload(pairingState);
             HasError = false;
-            StatusMessage = $"Short-lived QR pairing session '{session.PairingId}' created. Expires in 180s.";
+            string modeLabel = effective.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode
+                ? "via Background Service IPC"
+                : "in Desktop Mode";
+            StatusMessage = $"Short-lived QR pairing session '{pairingState.PairingId}' created {modeLabel}. Expires in {pairingState.RemainingSeconds}s.";
         }
         catch (Exception ex)
         {
@@ -315,20 +352,34 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
 
     private async Task CancelPairingSessionAsync()
     {
-        await _internetPairingService.CancelActiveSessionAsync();
-        ApplyPairingSession(null);
-        PairingStatusText = "Pairing session cancelled.";
-        StatusMessage = PairingStatusText;
+        try
+        {
+            var cancelled = await _serviceBridge.CancelPairingSessionAsync(_activePairingId);
+            ApplyPairingStatePayload(cancelled);
+            HasError = false;
+            PairingStatusText = string.IsNullOrWhiteSpace(cancelled.StatusMessage)
+                ? "Pairing session cancelled."
+                : cancelled.StatusMessage;
+            StatusMessage = PairingStatusText;
+        }
+        catch (Exception ex)
+        {
+            HasError = true;
+            PairingStatusText = $"Unable to cancel pairing session: {ex.Message}";
+            StatusMessage = PairingStatusText;
+        }
     }
 
     private async Task ApprovePendingClaimAsync()
     {
-        if (_pendingClaim is null) return;
+        var claim = _pendingClaim;
+        if (claim is null) return;
 
         var confirm = System.Windows.MessageBox.Show(
-            $"Approve pairing with smartphone '{_pendingClaim.AndroidDisplayName}'?\n\n" +
-            $"Device ID:\n{_pendingClaim.AndroidDeviceId}\n\n" +
-            $"ECDSA P-256 Public Key SHA-256:\n{_pendingClaim.AndroidPublicKeyFingerprint}\n\n" +
+            $"Approve pairing with smartphone '{claim.AndroidDisplayName}'?\n\n" +
+            $"Device ID:\n{claim.AndroidDeviceId}\n\n" +
+            $"Pairing Session:\n{claim.PairingId}\n\n" +
+            $"ECDSA P-256 Public Key SHA-256:\n{claim.AndroidPublicKeyFingerprint}\n\n" +
             "Verify this fingerprint matches your smartphone before approving.",
             "Confirm Smartphone Pairing",
             MessageBoxButton.YesNo,
@@ -341,12 +392,17 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
 
         try
         {
-            var registered = await _internetPairingService.ApprovePendingClaimAsync();
+            var approvedState = await _serviceBridge.ApprovePendingPairingClaimAsync(
+                claim.PairingId,
+                claim.AndroidDeviceId,
+                claim.AndroidPublicKeyFingerprint);
+
             HasError = false;
-            PairingStatusText = $"Approved and locally pinned '{registered.Name}' ({registered.DeviceId}).";
+            ApplyPairingStatePayload(approvedState);
+            PairingStatusText = string.IsNullOrWhiteSpace(approvedState.StatusMessage)
+                ? $"Approved and locally pinned '{claim.AndroidDisplayName}' ({claim.AndroidDeviceId})."
+                : approvedState.StatusMessage;
             StatusMessage = PairingStatusText;
-            ApplyPendingClaim(null);
-            ApplyPairingSession(null);
             await LoadDevicesAsync();
             _onDevicesChanged();
         }
@@ -358,34 +414,106 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
         }
     }
 
-    private void RejectPendingClaim()
+    private async Task RejectPendingClaimAsync()
     {
-        _internetPairingService.RejectPendingClaim();
-        ApplyPendingClaim(null);
-        ApplyPairingSession(null);
-        PairingStatusText = "Incoming smartphone pairing claim rejected and session cancelled.";
-        StatusMessage = PairingStatusText;
+        try
+        {
+            var rejectedState = await _serviceBridge.RejectPendingPairingClaimAsync(_activePairingId);
+            ApplyPairingStatePayload(rejectedState);
+            HasError = false;
+            PairingStatusText = string.IsNullOrWhiteSpace(rejectedState.StatusMessage)
+                ? "Incoming smartphone pairing claim rejected and session cancelled."
+                : rejectedState.StatusMessage;
+            StatusMessage = PairingStatusText;
+        }
+        catch (Exception ex)
+        {
+            HasError = true;
+            PairingStatusText = $"Unable to reject pairing claim: {ex.Message}";
+            StatusMessage = PairingStatusText;
+        }
     }
 
-    private void ApplyPairingSession(PairingSessionInfo? session)
+    private void ApplyPairingStatePayload(IpcPairingStatePayload? payload)
     {
-        _activePairingSession = session;
-        if (session is null)
+        if (payload is null)
         {
+            _activePairingId = null;
+            _activePairingExpiresAtUtc = null;
+            _activePairingQrPayload = null;
             QrCodeImage = null;
             PairingCountdownText = "--";
-            if (_pendingClaim is not null)
+            ApplyPendingClaim(null);
+            OnPropertyChanged(nameof(HasActivePairingSession));
+            OnPropertyChanged(nameof(ActivePairingId));
+            CancelPairingSessionCommand.RaiseCanExecuteChanged();
+            return;
+        }
+
+        if (payload.HasActiveSession && !string.IsNullOrWhiteSpace(payload.PairingId))
+        {
+            _activePairingId = payload.PairingId;
+            _activePairingExpiresAtUtc = payload.ExpiresAtUtc;
+
+            if (!string.IsNullOrWhiteSpace(payload.QrPayloadText))
+            {
+                if (!string.Equals(_activePairingQrPayload, payload.QrPayloadText, StringComparison.Ordinal))
+                {
+                    _activePairingQrPayload = payload.QrPayloadText;
+                    QrCodeImage = RenderQrCodeBitmap(payload.QrPayloadText);
+                }
+            }
+            else
+            {
+                _activePairingQrPayload = null;
+                QrCodeImage = null;
+            }
+
+            if (payload.HasPendingClaim &&
+                !string.IsNullOrWhiteSpace(payload.PendingAndroidDeviceId) &&
+                !string.IsNullOrWhiteSpace(payload.PendingAndroidPublicKeyFingerprint))
+            {
+                ApplyPendingClaim(new IncomingPairingClaim
+                {
+                    PairingId = payload.PairingId,
+                    WindowsDeviceId = _serviceBridge.CurrentState.ConnectionSnapshot.WindowsIdentity?.DeviceId ?? string.Empty,
+                    AndroidDeviceId = payload.PendingAndroidDeviceId,
+                    AndroidDisplayName = payload.PendingAndroidDisplayName ?? payload.PendingAndroidDeviceId,
+                    AndroidPublicKeySpkiBase64 = payload.PendingAndroidPublicKeySpkiBase64 ?? string.Empty,
+                    AndroidPublicKeyFingerprint = payload.PendingAndroidPublicKeyFingerprint,
+                    ReceivedAtUtc = payload.PendingClaimReceivedAtUtc ?? DateTimeOffset.UtcNow
+                });
+            }
+            else
             {
                 ApplyPendingClaim(null);
             }
+
+            PairingStatusText = !string.IsNullOrWhiteSpace(payload.StatusMessage)
+                ? payload.StatusMessage
+                : (HasPendingClaim
+                    ? $"Claim received for {payload.PairingId} — inspect smartphone fingerprint below to approve or reject."
+                    : $"Active QR session {payload.PairingId}. Contains short-lived pairing metadata only (no private keys or session tokens).");
+
+            UpdatePairingCountdown();
         }
         else
         {
-            QrCodeImage = RenderQrCodeBitmap(session.QrPayloadJson);
-            PairingStatusText = session.Status == "CLAIM_RECEIVED"
-                ? $"Claim received for {session.PairingId} — inspect smartphone fingerprint below to approve or reject."
-                : $"Active QR session {session.PairingId}. Contains short-lived pairing metadata only (no private keys or session tokens).";
-            UpdatePairingCountdown();
+            bool hadActive = HasActivePairingSession || HasPendingClaim;
+            _activePairingId = null;
+            _activePairingExpiresAtUtc = null;
+            _activePairingQrPayload = null;
+            QrCodeImage = null;
+            PairingCountdownText = string.Equals(payload.Status, "Expired", StringComparison.OrdinalIgnoreCase)
+                ? "Expired"
+                : "--";
+            ApplyPendingClaim(null);
+
+            if (!string.IsNullOrWhiteSpace(payload.StatusMessage) &&
+                (hadActive || !string.Equals(payload.Status, "Idle", StringComparison.OrdinalIgnoreCase)))
+            {
+                PairingStatusText = payload.StatusMessage;
+            }
         }
 
         OnPropertyChanged(nameof(HasActivePairingSession));
@@ -410,20 +538,24 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
 
     private void UpdatePairingCountdown()
     {
-        if (_activePairingSession is null)
+        if (!HasActivePairingSession || _activePairingExpiresAtUtc is null)
         {
             return;
         }
 
-        var remaining = _activePairingSession.ExpiresAtUtc - DateTimeOffset.UtcNow;
+        var remaining = _activePairingExpiresAtUtc.Value - DateTimeOffset.UtcNow;
         if (remaining <= TimeSpan.Zero)
         {
+            string expiredId = _activePairingId ?? string.Empty;
             PairingCountdownText = "Expired";
-            PairingStatusText = $"Pairing session {_activePairingSession.PairingId} expired. Create a new QR session.";
+            PairingStatusText = $"Pairing session {expiredId} expired. Create a new QR session.";
+            _activePairingId = null;
+            _activePairingExpiresAtUtc = null;
+            _activePairingQrPayload = null;
             QrCodeImage = null;
-            _activePairingSession = null;
             ApplyPendingClaim(null);
             OnPropertyChanged(nameof(HasActivePairingSession));
+            OnPropertyChanged(nameof(ActivePairingId));
             CancelPairingSessionCommand.RaiseCanExecuteChanged();
         }
         else
