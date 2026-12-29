@@ -163,9 +163,12 @@ public static class ServiceDirectorySecurity
             new SecurityIdentifier(WellKnownSidType.AnonymousSid, null)
         };
 
+        // Check ONLY atomic write, delete, permission-mutation, and generic write/all bits.
+        // Do NOT include composite flags like FileSystemRights.Modify or FileSystemRights.FullControl
+        // because they contain Read/Execute/Synchronize bits and would false-positive on legitimate
+        // ReadAndExecute ACEs (such as BUILTIN\Users:(RX) on C:\Program Files and node.exe).
         const FileSystemRights forbiddenWriteMask =
             FileSystemRights.Write |
-            FileSystemRights.Modify |
             FileSystemRights.Delete |
             FileSystemRights.DeleteSubdirectoriesAndFiles |
             FileSystemRights.WriteData |
@@ -174,7 +177,8 @@ public static class ServiceDirectorySecurity
             FileSystemRights.WriteExtendedAttributes |
             FileSystemRights.ChangePermissions |
             FileSystemRights.TakeOwnership |
-            FileSystemRights.FullControl;
+            unchecked((FileSystemRights)0x10000000) | // GENERIC_ALL
+            unchecked((FileSystemRights)0x40000000);  // GENERIC_WRITE
 
         var violations = new List<string>();
         foreach (FileSystemAccessRule rule in rules)

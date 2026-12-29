@@ -463,13 +463,33 @@ public sealed class Phase09AServiceHardeningTests
             Assert.True(parsed.DiscretionaryAcl!.Count >= 2);
             Assert.Null(parsed.Owner);
 
-            // Tamper-protection verifier must pass on hardened directory and fail when Users gets Modify access
+            // Tamper-protection verifier must pass on hardened directory and on Program-Files-style ReadAndExecute ACEs,
+            // and fail when Users receives any write/modify/delete/permission-change access.
             Assert.True(
                 ServiceDirectorySecurity.VerifyNoUnauthorizedWriteAccess(dir, out string roSummary),
                 roSummary);
             Assert.Contains("StandardUserWriteRules=0", roSummary, StringComparison.Ordinal);
 
             var dirInfo = new DirectoryInfo(dir);
+            var rxSec = dirInfo.GetAccessControl();
+            rxSec.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+                FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+            rxSec.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+                FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+            dirInfo.SetAccessControl(rxSec);
+            Assert.True(
+                ServiceDirectorySecurity.VerifyNoUnauthorizedWriteAccess(dir, out string rxSummary),
+                $"Legitimate ReadAndExecute ACE must pass tamper-protection check: {rxSummary}");
+            Assert.Contains("StandardUserWriteRules=0", rxSummary, StringComparison.Ordinal);
+
             var sec = dirInfo.GetAccessControl();
             sec.AddAccessRule(new FileSystemAccessRule(
                 new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
