@@ -15,12 +15,15 @@ import com.nuranova.phonekey.model.ConnectionProfile;
 import com.nuranova.phonekey.model.ConnectionState;
 import com.nuranova.phonekey.model.DeviceSession;
 import com.nuranova.phonekey.model.DiscoveredLocalServer;
+import com.nuranova.phonekey.model.LocalWifiQrData;
+import com.nuranova.phonekey.model.PairedComputer;
 import com.nuranova.phonekey.model.TrustedLocalServerIdentity;
 import com.nuranova.phonekey.notifications.PhoneKeyNotificationHelper;
 import com.nuranova.phonekey.protocol.Base64Compat;
 import com.nuranova.phonekey.protocol.IsoTimestampParser;
 import com.nuranova.phonekey.protocol.ProtocolConstants;
 import com.nuranova.phonekey.protocol.ReconnectBackoffPolicy;
+import com.nuranova.phonekey.security.AndroidKeystoreKeyManager;
 import com.nuranova.phonekey.security.DeviceIdentityManager;
 import com.nuranova.phonekey.security.EncryptedSessionStore;
 import com.nuranova.phonekey.storage.ActivityHistoryRepository;
@@ -32,6 +35,7 @@ import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
+import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -510,6 +514,241 @@ public final class Phase08A1AutoReconnectTest {
     }
 
     // -------------------------------------------------------------------------
+    // 14. Replacing pinned Local Wi-Fi server cert on SAME LAN URL clears stale
+    //     registration & session while preserving keys and paired computers
+    // -------------------------------------------------------------------------
+    @Test
+    public void test14_explicitLocalServerReplacementOnSameUrlClearsStaleRegistrationAndPreservesKeysAndPairings() throws Exception {
+        TlsFixture oldTls = createTlsFixture();
+        TlsFixture newTls = createTlsFixture();
+        RelayBackendStub replacementBackend = startLocalWifiBackend(newTls, "srv_replacement_01");
+        FakeNetworkMonitor net = new FakeNetworkMonitor(true, true, null);
+
+        // Device was previously registered on oldTls at the EXACT SAME URL
+        TestHarness h = createHarness(
+                replacementBackend.baseUrl,
+                oldTls.identity("srv_old_01", replacementBackend.baseUrl),
+                net,
+                true,
+                false,
+                true
+        );
+        h.trustedComputerStore.pinApprovedComputer(new PairedComputer(
+                "win_existing_01",
+                "RUSALA_SM02",
+                "DD:B1:5B:2E:31:32:5C:EC:EE:E2:19:70:9F:D6:D5:E6:B7:03:2A:EF:72:E1:C8:00:C8:36:5C:BC:73:53:3F:3B",
+                true, false, false, true, null, "2026-12-27T08:35:16Z"
+        ));
+
+        assertTrue(h.identityManager.isRegisteredForServer(replacementBackend.baseUrl));
+        assertNotNull(h.sessionStore.load());
+
+        // User scans replacement Local Wi-Fi QR on the SAME IP/port and approves replacement
+        LocalWifiQrData replacementQr = new LocalWifiQrData(
+                1,
+                "srv_replacement_01",
+                "RUSALA_SM02",
+                "127.0.0.1",
+                replacementBackend.port,
+                replacementBackend.baseUrl,
+                newTls.certFp,
+                newTls.spkiPin,
+                "2027-12-29T00:00:00Z",
+                "owner_test"
+        );
+        h.manager.enrollLocalWifiServer(replacementQr, true);
+
+        assertTrue("Expected stale registration to be cleared on explicit server replacement at same URL",
+                waitUntil(5000, () -> !h.identityManager.isRegisteredForServer(replacementBackend.baseUrl)));
+        assertNull("Stale session token must be cleared on server replacement", h.sessionStore.load());
+        assertEquals("and_test0001", h.identityManager.getOrCreateDeviceId());
+        assertEquals("srv_replacement_01", h.trustedLocalServerStore.load().getServerId());
+        assertEquals(newTls.spkiPin, h.trustedLocalServerStore.load().getSpkiPinSha256());
+        assertEquals("Preserved paired computer records must remain intact", 1, h.trustedComputerStore.getAll().size());
+    }
+
+    // -------------------------------------------------------------------------
+    // 15. HTTP 404 DEVICE_NOT_FOUND from trusted replacement backend recovers to
+    //     REGISTRATION_REQUIRED + foreground BiometricPrompt PoP registration
+    // -------------------------------------------------------------------------
+    @Test
+    public void test15_deviceNotFoundOnTrustedReplacementBackendTransitionsToPoPRegistrationPreservingKeys() throws Exception {
+        TlsFixture newTls = createTlsFixture();
+        RelayBackendStub replacementBackend = startLocalWifiBackend(newTls, "srv_replacement_02");
+        replacementBackend.challengeOverrideStatus.set(404);
+        replacementBackend.challengeOverrideCode.set("DEVICE_NOT_FOUND");
+        FakeNetworkMonitor net = new FakeNetworkMonitor(true, true, null);
+
+        AndroidKeystoreKeyManager mockKeyManager = Mockito.mock(AndroidKeystoreKeyManager.class);
+        Mockito.when(mockKeyManager.getPublicKeyFingerprint(Mockito.anyString()))
+                .thenReturn("2E:89:16:AC:67:A5:85:06:24:13:40:6E:B2:05:11:A5:7E:C5:B1:60:BC:A4:00:EF:00:93:23:C3:89:78:CF:9A");
+        Mockito.when(mockKeyManager.getPublicKeySpkiBase64(Mockito.anyString()))
+                .thenReturn("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtestSpkiPlaceholder");
+
+        TestHarness h = createHarness(
+                replacementBackend.baseUrl,
+                newTls.identity("srv_replacement_02", replacementBackend.baseUrl),
+                net,
+                true,
+                false,
+                true,
+                (pinned, timeoutMs) -> Collections.emptyList(),
+                mockKeyManager
+        );
+        h.trustedComputerStore.pinApprovedComputer(new PairedComputer(
+                "win_existing_01",
+                "RUSALA_SM02",
+                "DD:B1:5B:2E:31:32:5C:EC:EE:E2:19:70:9F:D6:D5:E6:B7:03:2A:EF:72:E1:C8:00:C8:36:5C:BC:73:53:3F:3B",
+                true, false, false, true, null, "2026-12-27T08:35:16Z"
+        ));
+
+        h.manager.setAppInForeground(true);
+        h.manager.connect();
+
+        assertTrue("Expected DEVICE_NOT_FOUND on trusted server to prompt foreground BiometricPrompt DEVICE_REGISTER",
+                waitUntil(5000, () -> {
+                    PhoneKeyConnectionManager.PendingBiometricSignRequest req = h.manager.getPendingBiometricSignRequest().getValue();
+                    return req != null && req.operationType == PhoneKeyConnectionManager.PendingBiometricSignRequest.OperationType.DEVICE_REGISTER;
+                }));
+
+        assertFalse("Stale server registration flag must be cleared", h.identityManager.isRegisteredForServer(replacementBackend.baseUrl));
+        assertNull("Stale expired session must be cleared", h.sessionStore.load());
+        assertEquals("Persistent Android device ID must be preserved", "and_test0001", h.identityManager.getOrCreateDeviceId());
+        assertEquals("Preserved paired computer records must remain intact", 1, h.trustedComputerStore.getAll().size());
+        assertTrue("Must NOT enter permanent AUTHENTICATION_FAILED on DEVICE_NOT_FOUND",
+                h.manager.getCurrentConnectionSnapshot().state != ConnectionState.AUTHENTICATION_FAILED);
+
+        // Cancelling the PoP registration biometric prompt must stay cleanly in REGISTRATION_REQUIRED
+        PhoneKeyConnectionManager.PendingBiometricSignRequest regReq = h.manager.getPendingBiometricSignRequest().getValue();
+        assertNotNull(regReq);
+        h.manager.onBiometricPromptCancelled(regReq, "User cancelled");
+        assertTrue("Expected REGISTRATION_REQUIRED after cancelling PoP registration prompt",
+                waitUntil(3000, () -> h.manager.getCurrentConnectionSnapshot().state == ConnectionState.REGISTRATION_REQUIRED));
+    }
+
+    // -------------------------------------------------------------------------
+    // 16. HTTP 403 DEVICE_DISABLED still fails closed as AUTHENTICATION_FAILED
+    // -------------------------------------------------------------------------
+    @Test
+    public void test16_deviceDisabledStillFailsClosedAsPermanentAuthenticationFailure() throws Exception {
+        TlsFixture tls = createTlsFixture();
+        RelayBackendStub backend = startLocalWifiBackend(tls, "srv_disabled_01");
+        backend.challengeOverrideStatus.set(403);
+        backend.challengeOverrideCode.set("DEVICE_DISABLED");
+        FakeNetworkMonitor net = new FakeNetworkMonitor(true, true, null);
+
+        TestHarness h = createHarness(
+                backend.baseUrl,
+                tls.identity("srv_disabled_01", backend.baseUrl),
+                net,
+                true,
+                false,
+                true
+        );
+
+        h.manager.setAppInForeground(true);
+        h.manager.connect();
+
+        assertTrue("Expected DEVICE_DISABLED to fail closed as AUTHENTICATION_FAILED",
+                waitUntil(5000, () -> h.manager.getCurrentConnectionSnapshot().state == ConnectionState.AUTHENTICATION_FAILED));
+        assertTrue("DEVICE_DISABLED must NOT silently clear registration state",
+                h.identityManager.isRegisteredForServer(backend.baseUrl));
+        assertNull("DEVICE_DISABLED must NOT prompt biometric re-registration",
+                h.manager.getPendingBiometricSignRequest().getValue());
+    }
+
+    // -------------------------------------------------------------------------
+    // 17. Expired SESSION_LOGIN biometric prompt exits AUTHENTICATING cleanly
+    //     and refreshes a new login challenge instead of stranding offline
+    // -------------------------------------------------------------------------
+    @Test
+    public void test17_expiredSessionLoginPromptRecoversInsteadOfStrandingInAuthenticating() throws Exception {
+        TlsFixture tls = createTlsFixture();
+        RelayBackendStub backend = startLocalWifiBackend(tls, "srv_exp_login");
+        FakeNetworkMonitor net = new FakeNetworkMonitor(true, true, null);
+
+        TestHarness h = createHarness(
+                backend.baseUrl,
+                tls.identity("srv_exp_login", backend.baseUrl),
+                net,
+                true,
+                false,
+                true
+        );
+        h.manager.setAppInForeground(true);
+        h.manager.connect();
+
+        assertTrue("Expected initial SESSION_LOGIN biometric prompt",
+                waitUntil(5000, () -> {
+                    PhoneKeyConnectionManager.PendingBiometricSignRequest req = h.manager.getPendingBiometricSignRequest().getValue();
+                    return req != null && req.operationType == PhoneKeyConnectionManager.PendingBiometricSignRequest.OperationType.SESSION_LOGIN;
+                }));
+
+        // Simulate submitting an already-expired SESSION_LOGIN prompt (e.g. user waited >60s)
+        PhoneKeyConnectionManager.PendingBiometricSignRequest expiredReq = new PhoneKeyConnectionManager.PendingBiometricSignRequest(
+                "lgn_expired",
+                PhoneKeyConnectionManager.PendingBiometricSignRequest.OperationType.SESSION_LOGIN,
+                "Authenticate PhoneKey Session",
+                "Proof-of-Possession Session Login",
+                "Expired test request",
+                new byte[]{1, 2, 3},
+                null, null, null, null,
+                "nonce_old",
+                System.currentTimeMillis() - 5_000L
+        );
+        h.manager.submitBiometricSignedOperation(expiredReq, new byte[]{0x30, 0x06});
+
+        // Must immediately issue a FRESH unexpired SESSION_LOGIN prompt rather than stranding with null prompt!
+        assertTrue("Expected fresh unexpired SESSION_LOGIN biometric prompt after expired submission",
+                waitUntil(5000, () -> {
+                    PhoneKeyConnectionManager.PendingBiometricSignRequest fresh = h.manager.getPendingBiometricSignRequest().getValue();
+                    return fresh != null
+                            && fresh.operationType == PhoneKeyConnectionManager.PendingBiometricSignRequest.OperationType.SESSION_LOGIN
+                            && fresh.expiresAtUtcMillis > System.currentTimeMillis();
+                }));
+    }
+
+    // -------------------------------------------------------------------------
+    // 18. Foreground resume clears expired pending prompt and recovers cleanly
+    // -------------------------------------------------------------------------
+    @Test
+    public void test18_foregroundResumeRecoversFromExpiredPendingSessionPrompt() throws Exception {
+        TlsFixture tls = createTlsFixture();
+        RelayBackendStub backend = startLocalWifiBackend(tls, "srv_fg_recover");
+        FakeNetworkMonitor net = new FakeNetworkMonitor(true, true, null);
+
+        TestHarness h = createHarness(
+                backend.baseUrl,
+                tls.identity("srv_fg_recover", backend.baseUrl),
+                net,
+                true,
+                false,
+                true
+        );
+        h.manager.setAppInForeground(true);
+        h.manager.connect();
+
+        assertTrue("Expected initial SESSION_LOGIN prompt",
+                waitUntil(5000, () -> h.manager.getPendingBiometricSignRequest().getValue() != null));
+
+        // Simulate app going to background, returning after cancelling prompt -> stranded/expired state, then resuming
+        PhoneKeyConnectionManager.PendingBiometricSignRequest req = h.manager.getPendingBiometricSignRequest().getValue();
+        assertNotNull(req);
+        h.manager.setAppInForeground(false);
+        h.manager.onBiometricPromptCancelled(req, "Backgrounded");
+        assertTrue(waitUntil(3000, () -> h.manager.getCurrentConnectionSnapshot().state == ConnectionState.SESSION_EXPIRED));
+
+        // User taps Connect again on foreground resume -> must request fresh session challenge
+        h.manager.setAppInForeground(true);
+        h.manager.connect();
+        assertTrue("Expected fresh SESSION_LOGIN prompt on reconnect",
+                waitUntil(5000, () -> {
+                    PhoneKeyConnectionManager.PendingBiometricSignRequest fresh = h.manager.getPendingBiometricSignRequest().getValue();
+                    return fresh != null && fresh.operationType == PhoneKeyConnectionManager.PendingBiometricSignRequest.OperationType.SESSION_LOGIN;
+                }));
+    }
+
+    // -------------------------------------------------------------------------
     // Test Harness & Fake Network / Backend Stubs
     // -------------------------------------------------------------------------
 
@@ -572,6 +811,28 @@ public final class Phase08A1AutoReconnectTest {
             boolean expiredSession,
             LanDiscoveryManager.DiscoveryProvider discoveryProvider
     ) {
+        return createHarness(
+                serverBaseUrl,
+                pinnedServer,
+                networkMonitor,
+                autoConnectEnabled,
+                manuallyDisconnected,
+                expiredSession,
+                discoveryProvider,
+                null
+        );
+    }
+
+    private TestHarness createHarness(
+            String serverBaseUrl,
+            TrustedLocalServerIdentity pinnedServer,
+            NetworkAvailabilityProvider networkMonitor,
+            boolean autoConnectEnabled,
+            boolean manuallyDisconnected,
+            boolean expiredSession,
+            LanDiscoveryManager.DiscoveryProvider discoveryProvider,
+            @Nullable AndroidKeystoreKeyManager keyManager
+    ) {
         AppSettings initialSettings = new AppSettings(
                 serverBaseUrl,
                 "owner_test",
@@ -615,7 +876,7 @@ public final class Phase08A1AutoReconnectTest {
                 null,
                 settingsRepo,
                 identityManager,
-                null,
+                keyManager,
                 sessionStore,
                 computerStore,
                 localServerStore,
@@ -690,6 +951,8 @@ public final class Phase08A1AutoReconnectTest {
         final AtomicInteger healthRequestCount;
         final AtomicInteger authenticatedWsCount;
         final CopyOnWriteArrayList<WebSocket> activeSockets;
+        final AtomicInteger challengeOverrideStatus = new AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicReference<String> challengeOverrideCode = new java.util.concurrent.atomic.AtomicReference<>(null);
 
         RelayBackendStub(
                 MockWebServer server,
@@ -727,6 +990,7 @@ public final class Phase08A1AutoReconnectTest {
         AtomicInteger healthCount = new AtomicInteger(0);
         AtomicInteger wsAuthCount = new AtomicInteger(0);
         CopyOnWriteArrayList<WebSocket> activeSockets = new CopyOnWriteArrayList<>();
+        RelayBackendStub[] stubRef = new RelayBackendStub[1];
 
         server.setDispatcher(new Dispatcher() {
             @NonNull
@@ -750,6 +1014,14 @@ public final class Phase08A1AutoReconnectTest {
                     );
                 }
                 if (path.startsWith("/api/v1/auth/session/challenge")) {
+                    RelayBackendStub stub = stubRef[0];
+                    if (stub != null && stub.challengeOverrideStatus.get() > 0) {
+                        int status = stub.challengeOverrideStatus.get();
+                        String errCode = stub.challengeOverrideCode.get();
+                        return new MockResponse().setResponseCode(status).setBody(
+                                "{\"error\":{\"code\":\"" + errCode + "\",\"message\":\"Device is not registered.\"}}"
+                        );
+                    }
                     long exp = System.currentTimeMillis() + 120_000L;
                     return new MockResponse().setResponseCode(200).setBody(
                             "{\"nonceId\":\"nonce_reauth_1\",\"nonceBase64\":\""
@@ -812,7 +1084,9 @@ public final class Phase08A1AutoReconnectTest {
         serversToClose.add(server);
         int port = server.getPort();
         String baseUrl = "https://127.0.0.1:" + port;
-        return new RelayBackendStub(server, port, baseUrl, degradedOrDown, healthCount, wsAuthCount, activeSockets);
+        RelayBackendStub stub = new RelayBackendStub(server, port, baseUrl, degradedOrDown, healthCount, wsAuthCount, activeSockets);
+        stubRef[0] = stub;
+        return stub;
     }
 
     private static boolean waitUntil(long timeoutMs, BooleanSupplier condition) throws InterruptedException {

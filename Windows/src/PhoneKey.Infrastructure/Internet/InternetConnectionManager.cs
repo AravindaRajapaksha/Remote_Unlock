@@ -904,8 +904,26 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 "Windows device identity ready: DeviceId={DeviceId}, Provider={Provider}, RegisteredServer={Server}.",
                 identity.DeviceId, identity.KeyStorageProvider, endpoints.NormalizedBaseUrl);
 
-            // 3. Ensure valid authenticated session token
-            var session = await EnsureValidSessionLockedAsync(settings, endpoints, identity, forceFreshLogin: false, cancellationToken);
+            // 3. Ensure valid authenticated session token.
+            // If an explicitly SPKI-pinned local server was replaced with a fresh SQLite DB on the same LAN IP,
+            // it returns 404 DEVICE_NOT_FOUND. Preserve the existing Windows CNG private key & DeviceId,
+            // clear stale server-registration metadata, and re-register via ECDSA P-256 Proof-of-Possession.
+            IssuedDeviceSession session;
+            try
+            {
+                session = await EnsureValidSessionLockedAsync(settings, endpoints, identity, forceFreshLogin: false, cancellationToken);
+            }
+            catch (BackendApiException apiEx) when (apiEx.StatusCode == HttpStatusCode.NotFound &&
+                                                    string.Equals(apiEx.ErrorCode, "DEVICE_NOT_FOUND", StringComparison.OrdinalIgnoreCase))
+            {
+                _logger?.LogWarning(
+                    "Pinned server {Server} reported DEVICE_NOT_FOUND for {DeviceId}. Preserving Windows CNG keypair and re-registering via PoP...",
+                    endpoints.NormalizedBaseUrl, identity.DeviceId);
+                await _identityStore.ResetRegistrationStateAsync(cancellationToken);
+                await _sessionStore.ClearAsync(cancellationToken);
+                identity = await EnsureRegisteredLockedAsync(settings, endpoints, cancellationToken);
+                session = await EnsureValidSessionLockedAsync(settings, endpoints, identity, forceFreshLogin: false, cancellationToken);
+            }
             _logger?.LogInformation(
                 "Device session authenticated for DeviceId={DeviceId} (SessionId={SessionId}, ExpiresUtc={ExpiresUtc:O}).",
                 identity.DeviceId, session.SessionId, session.ExpiresAtUtc);

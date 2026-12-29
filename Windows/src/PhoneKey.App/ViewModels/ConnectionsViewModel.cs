@@ -417,6 +417,12 @@ public sealed class ConnectionsViewModel : ViewModelBase
             settings.Normalize();
             await _settingsStore.SaveAsync(settings);
 
+            if (replacingExistingPin)
+            {
+                // Preserve existing Windows CNG keypair & DeviceId while clearing stale binding to the replaced server identity.
+                await _identityStore.ResetRegistrationStateAsync();
+            }
+
             if (!IsManagedByBackgroundService)
             {
                 await _internetManager.PrepareServerMigrationAsync(settings.ServerBaseUrl, settings.OwnerKey);

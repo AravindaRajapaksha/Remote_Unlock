@@ -1051,12 +1051,18 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
      */
     public void enrollLocalWifiServer(@NonNull LocalWifiQrData qr, boolean explicitReplacementApproved) {
         networkExecutor.execute(() -> {
+            TrustedLocalServerIdentity prevPinned = trustedLocalServerStore.load();
             TrustedLocalServerIdentity identity = qr.toTrustedIdentity(System.currentTimeMillis());
             if (explicitReplacementApproved) {
                 trustedLocalServerStore.replaceWithExplicitUserApproval(identity);
             } else {
                 trustedLocalServerStore.enrollInitialOrSameServer(identity);
             }
+
+            boolean serverIdentityReplaced = explicitReplacementApproved
+                    || (prevPinned != null
+                    && (!prevPinned.getServerId().equals(identity.getServerId())
+                    || !prevPinned.getSpkiPinSha256().equalsIgnoreCase(identity.getSpkiPinSha256())));
 
             AppSettings prev = settingsRepository.load();
             String effectiveOwnerKey = (qr.getOwnerKey() != null && !qr.getOwnerKey().isEmpty()
@@ -1087,7 +1093,12 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                     qr.getComputerName()
             );
 
-            applyServerConfigurationChange(next, urlChanged || prev.getConnectionProfile() != ConnectionProfile.LOCAL_WIFI);
+            applyServerConfigurationChange(
+                    next,
+                    urlChanged
+                            || prev.getConnectionProfile() != ConnectionProfile.LOCAL_WIFI
+                            || serverIdentityReplaced
+            );
         });
     }
 
@@ -1228,8 +1239,19 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
         }
         if (canAutoRecoverState(settings)) {
             ConnectionState st = currentSnapshot.state;
-            if (st != ConnectionState.CONNECTING
+            PendingBiometricSignRequest activePrompt = biometricRequestLiveData.getValue();
+            if (activePrompt != null && System.currentTimeMillis() >= activePrompt.expiresAtUtcMillis) {
+                biometricRequestLiveData.postValue(null);
+                activePrompt = null;
+            }
+            boolean strandedAuth = (st == ConnectionState.AUTHENTICATING || st == ConnectionState.REGISTERING)
+                    && activePrompt == null
+                    && !wsClient.isAuthenticated();
+            if (strandedAuth) {
+                ensureAutoConnectIfEligibleInternal("Recovering stale auth state on foreground resume", false);
+            } else if (st != ConnectionState.CONNECTING
                     && st != ConnectionState.AUTHENTICATING
+                    && st != ConnectionState.REGISTERING
                     && st != ConnectionState.DISCOVERING_SERVER) {
                 ensureAutoConnectIfEligibleInternal("App returned to foreground", false);
             }
@@ -1689,6 +1711,10 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                         onAuthenticationRejected("DEVICE_REVOKED", rotateEx.getServerMessage());
                         return;
                     }
+                    if (rotateEx.getHttpStatusCode() == 404 && "DEVICE_NOT_FOUND".equals(rotateEx.getErrorCode())) {
+                        handleDeviceNotFoundOnTrustedServer(ep.getNormalizedBaseUrl(), rotateEx.getServerMessage());
+                        return;
+                    }
                     if (isPermanentAuthFailureCode(rotateEx.getErrorCode())) {
                         onAuthenticationRejected(rotateEx.getErrorCode(), rotateEx.getServerMessage());
                         return;
@@ -2121,6 +2147,48 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             if (System.currentTimeMillis() >= request.expiresAtUtcMillis) {
                 if (request.operationType == PendingBiometricSignRequest.OperationType.AUTH_CHALLENGE) {
                     handleChallengeExpired();
+                } else if (request.operationType == PendingBiometricSignRequest.OperationType.SESSION_LOGIN) {
+                    AppSettings s = settingsRepository.load();
+                    ServerUrlPolicy.ValidationResult vrExp = validateSettingsUrl(s);
+                    String baseUrl = vrExp.isValid() && vrExp.getEndpoints() != null
+                            ? vrExp.getEndpoints().getNormalizedBaseUrl()
+                            : currentSnapshot.serverBaseUrl;
+                    updateConnection(
+                            ConnectionState.SESSION_EXPIRED,
+                            baseUrl,
+                            currentSnapshot.serverReachable,
+                            identityManager.isRegisteredForServer(baseUrl),
+                            false,
+                            false,
+                            currentSnapshot.lastHealth,
+                            null,
+                            currentSnapshot.lastSuccessfulConnectionMillis,
+                            "Session login challenge expired before fingerprint submission. Requesting a fresh challenge...",
+                            null,
+                            "Action Required (Session Expired)"
+                    );
+                    if (appInForeground
+                            && !sessionReauthPromptCancelledByUser
+                            && vrExp.isValid()
+                            && vrExp.getEndpoints() != null
+                            && isRequiredNetworkAvailable(s, vrExp.getEndpoints())) {
+                        beginSessionReauthenticationInternal(s, vrExp.getEndpoints());
+                    }
+                } else if (request.operationType == PendingBiometricSignRequest.OperationType.DEVICE_REGISTER) {
+                    updateConnection(
+                            ConnectionState.REGISTRATION_REQUIRED,
+                            currentSnapshot.serverBaseUrl,
+                            currentSnapshot.serverReachable,
+                            false,
+                            false,
+                            false,
+                            currentSnapshot.lastHealth,
+                            null,
+                            currentSnapshot.lastSuccessfulConnectionMillis,
+                            "Registration challenge expired before submission. Tap Register Device to retry.",
+                            null,
+                            "Action Required (Registration Required)"
+                    );
                 } else {
                     pairingFeedbackLiveData.postValue("Operation expired before submission.");
                 }
@@ -2173,6 +2241,8 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                     syncAuthenticatedSnapshotIfStale(currentSnapshot.serverBaseUrl);
                     return;
                 }
+                sessionReauthPromptCancelledByUser = true;
+            } else if (request.operationType == PendingBiometricSignRequest.OperationType.DEVICE_REGISTER) {
                 sessionReauthPromptCancelledByUser = true;
             }
             updateConnection(
@@ -2580,6 +2650,11 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                     currentSnapshot.lastSuccessfulConnectionMillis,
                     "This Android device was revoked on the server.", message,
                     "Blocked (Device Revoked)");
+            return;
+        }
+
+        if ("DEVICE_NOT_FOUND".equals(errorCode)) {
+            handleDeviceNotFoundOnTrustedServer(currentSnapshot.serverBaseUrl, message);
             return;
         }
 
@@ -3142,7 +3217,6 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
         }
         return "DEVICE_REVOKED".equals(errorCode)
                 || "DEVICE_DISABLED".equals(errorCode)
-                || "DEVICE_NOT_FOUND".equals(errorCode)
                 || "INVALID_POP_SIGNATURE".equals(errorCode)
                 || "INVALID_CREDENTIALS".equals(errorCode)
                 || "UNAUTHORIZED_DEVICE".equals(errorCode);
@@ -3397,6 +3471,57 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
         return list.isEmpty() ? null : list.get(0);
     }
 
+    /**
+     * Handles HTTP 404 DEVICE_NOT_FOUND from an explicitly trusted (TLS-verified / SPKI-pinned)
+     * backend whose database was replaced on the same URL. Clears stale local server-registration
+     * metadata and expired sessions while PRESERVING Android Keystore cryptographic keys, the
+     * persistent Android device ID, and locally pinned computer records, then transitions cleanly
+     * to REGISTRATION_REQUIRED (and initiates foreground biometric PoP registration when eligible).
+     * Never bypasses BiometricPrompt, never fabricates DeviceLink pairings, and never handles
+     * DEVICE_REVOKED or DEVICE_DISABLED.
+     */
+    private void handleDeviceNotFoundOnTrustedServer(@NonNull String serverUrl, @Nullable String serverMessage) {
+        cancelReconnectTask();
+        cancelSessionRotationTask();
+        stopRelayServiceIfAvailable();
+        identityManager.clearServerRegistrationPreserveKeys();
+
+        String statusMsg = "Server no longer has this device registered (backend replaced). "
+                + "Existing Android Keystore keys preserved — verify your fingerprint to re-register.";
+        updateConnection(
+                ConnectionState.REGISTRATION_REQUIRED,
+                serverUrl,
+                true,
+                false,
+                false,
+                false,
+                currentSnapshot.lastHealth,
+                null,
+                currentSnapshot.lastSuccessfulConnectionMillis,
+                statusMsg,
+                null,
+                "Action Required (Registration Required)"
+        );
+
+        recordActivity(
+                ActivityLogItem.Category.INTERNET,
+                ActivityLogItem.Outcome.WARNING,
+                "Device Re-Registration Required",
+                "Trusted server at " + serverUrl + " reported DEVICE_NOT_FOUND"
+                        + (serverMessage != null && !serverMessage.isEmpty() ? " (" + serverMessage + ")" : "")
+                        + ". Cleared stale registration flag while preserving Android Keystore keys and paired computers.",
+                null
+        );
+        updateBaselineAuthState(trustedComputerStore.getAll());
+
+        if (appInForeground
+                && !sessionReauthPromptCancelledByUser
+                && biometricRequestLiveData.getValue() == null
+                && keyManager != null) {
+            beginDeviceRegistration();
+        }
+    }
+
     private void handleApiAuthError(@NonNull BackendApiException apiEx, @NonNull String serverUrl) {
         if ("DEVICE_REVOKED".equals(apiEx.getErrorCode())) {
             cancelReconnectTask();
@@ -3406,6 +3531,8 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                     currentSnapshot.lastHealth, null, currentSnapshot.lastSuccessfulConnectionMillis,
                     "This Android device was revoked on the server.", apiEx.getServerMessage(),
                     "Blocked (Device Revoked)");
+        } else if (apiEx.getHttpStatusCode() == 404 && "DEVICE_NOT_FOUND".equals(apiEx.getErrorCode())) {
+            handleDeviceNotFoundOnTrustedServer(serverUrl, apiEx.getServerMessage());
         } else if (apiEx.getHttpStatusCode() == 401) {
             sessionStore.clear();
             AppSettings settings = settingsRepository.load();

@@ -48,6 +48,22 @@ Every session automatically verifies and reports:
 | Personal settings, trusted device stores & machine auth metadata (`settings.json`, `windows-identity.json`, `trusted-devices.json`, `service-config.json`, `migration-manifest.json`, `activity-history.json`, `laptop-id.txt`) | **NEVER** | **YES** | Stored outside the repo in `%LOCALAPPDATA%\NuranovaSolutions\PhoneKey` or ACL-hardened `%ProgramData%\NuranovaSolutions\PhoneKey` (and also gitignored if ever copied). |
 | Global progress vs. per-host validation status | **YES** (in `docs/`) | N/A | Always track **Global Implementation Status** separately from **Office Computer (`RUSALA_SM02`) Validation Status** and **Personal Laptop (`SHEHAN`) Validation Status** so verifying on one machine never invalidates verified results on another. |
 
+### Local Runtime State Protection & Recovery Policy (Preventing Backend State Loss)
+
+GitHub synchronization (`git pull` / re-cloning) tracks **source code only** — it never stores `Server/prisma/phonekey.db`, `Server/data/local-tls/`, or `%LOCALAPPDATA%\NuranovaSolutions\PhoneKey`. Deleting or replacing a local workspace folder without preserving those gitignored files destroys that workstation's SQLite `DeviceLink` table and Local TLS private key/SPKI identity.
+
+1. **Mandatory Pre-Replacement Inventory & Secure Local Backup (Outside GitHub):**
+   - Before deleting, moving, or re-cloning a workspace, stop PhoneKey (`.\scripts\stop-phonekey.ps1`) and copy local runtime state into an ACL-restricted backup folder **outside any Git repository**:
+     - Target root: `%LOCALAPPDATA%\NuranovaSolutions\PhoneKey-Backups\<YYYY-MM-DD-reason-HOST>\`
+     - Harden ACL (`icacls <backupRoot> /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*<ownerSid>:(OI)(CI)F"`).
+     - Inventory & copy: `Server\prisma\phonekey.db` (plus `-wal`/`-shm` if present), `Server\data\local-tls\server-key.pem`, `server-cert.pem`, `server-identity.json`, and `%LOCALAPPDATA%\NuranovaSolutions\PhoneKey\*` (plus a non-secret `backup-manifest.json` recording original `ServerId` and `PinnedSpkiSha256`; **never** export non-exportable Windows CNG private keys).
+2. **Missing Backend State Detection (`phonekey-env-check.ps1`):**
+   - If `phonekey-env-check.ps1` reports `LocalUserData Exists=True` (existing identity & pinned SPKI) while `WorkspaceDB=False` or `WorkspaceTLS=False` (and `WinService=Not Installed`), treat this as **missing local backend state** rather than a fresh workstation.
+   - Search prior local workspace folders and `%LOCALAPPDATA%\NuranovaSolutions\PhoneKey-Backups\` first. If found, verify the recovered `server-cert.pem` SPKI matches `%LOCALAPPDATA%\settings.json` and run SQLite `PRAGMA integrity_check` before restoring cleanly.
+3. **Explicit Recovery Approval & Pairing Consistency:**
+   - If original backend files cannot be recovered locally, **stop and request explicit user approval** before running `db:init` or `cert:local` to generate replacement state.
+   - On approved replacement: back up `%LOCALAPPDATA%` first, preserve Windows CNG & Android Keystore keys and historical trusted-device records, never fabricate SQLite `DeviceLink` rows, require explicit user approval for the replacement TLS SPKI pin on Windows & Android, and complete explicit secure QR re-pairing.
+
 ### Fresh Workstation Initialization Sequence (When Onboarding a New PC)
 1. Clone from GitHub and run `.\scripts\phonekey-env-check.ps1`.
 2. Confirm no OS execution policy (such as Smart App Control in Enforcement mode without an App Control for Business policy / trusted signing) blocks local `.NET` binaries.
