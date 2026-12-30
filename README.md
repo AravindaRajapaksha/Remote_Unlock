@@ -3,34 +3,57 @@
 > **Your Phone. Your Key.**  
 > Developed by **Nuranova Solutions**
 
-**PhoneKey** is a two-part personal security project designed to enable secure, biometric-backed cryptographic authentication between an Android smartphone (**Samsung Galaxy S21 FE**) and a Windows 11 laptop (**Lenovo V14**) over Bluetooth Low Energy (BLE).
+**PhoneKey** is a multi-platform, biometric-backed cryptographic authentication system connecting an **Android smartphone** (Java 17/XML + Android Keystore `BIOMETRIC_STRONG` ECDSA P-256) and a **Windows 11 computer** (C#/.NET 10 WPF + Session 0 Background Service) through a self-hosted, SPKI-pinned **Local Wi-Fi HTTPS/WSS + SQLite WAL** relay backend (with optional Public Internet TLS and USB loopback dev modes).
+
+> **Non-Negotiable Security Boundaries:**  
+> `windowsUnlockAuthority = false` · `WindowsUnlockImplemented = false` · `CP_Registered = False` (`{7E6C5F8B-4B73-4F5A-8B72-5C21D9A8E307}`) · `RunAsPPL = 2` untouched · Zero Windows password/PIN storage or keystroke injection. Verified locked-screen authorizations report: **`PhoneKey authorization verified — Windows remains locked.`**
+
+---
 
 ## Repository Structure
 
 ```text
 Remote_Unlock/
-├── Android/    # Native Android app (Java, XML, AndroidX BiometricPrompt — Phase 01)
-├── Windows/    # Native Windows 11 desktop app, Worker Service, Crypto Engine & CLI (C# / .NET 10 / WPF)
-└── Server/     # Internet Relay & Device Management Backend (Node.js, TypeScript, Express, WebSocket, PostgreSQL, Prisma)
+├── Android/    # Native Android app (Java 17, XML, Material 3, Keystore P-256, SPKI-pinned TLS, CameraX+ZXing QR)
+├── Windows/    # .NET 10 WPF App, Session 0 Service, Crypto Core, Infrastructure, CLI & isolated unregistered C++ prototype
+├── Server/     # Zero-trust HTTPS/WSS relay & device management server (Node.js, TypeScript, Express 5, ws, Prisma, SQLite WAL)
+├── scripts/    # Reusable 7-bit ASCII PowerShell 5.1/7+ automation (env check, diagnostics, tests, ADB, Session 0 service lifecycle)
+└── docs/       # Architecture, Phase 08A/08B/09/09A validation reports, multi-computer automation & current checkpoint report
 ```
 
-## Components
+## Components & Automated Verification
 
-### 1. Android Application (`Android/`)
-- **Stack:** Java 17, XML layouts, ViewBinding, Material 3, AndroidX `BiometricPrompt` (`BIOMETRIC_STRONG`), `minSdk 23`.
-- **Current Stage (Phase 01):** Local hardware-backed fingerprint authentication, all 10 application states, dark cybersecurity UI, Phase 02 Android Keystore/CryptoObject contracts, and 20 JUnit unit tests.
+| Component | Stack | Automated Coverage |
+| :--- | :--- | :--- |
+| **Windows (`Windows/`)** | C# `.NET 10`, WPF MVVM, CNG/DPAPI/HMAC, ACL-hardened Named Pipe IPC (`\\.\pipe\PhoneKey.AuthService.v1`), Session 0 `NT SERVICE\PhoneKeyBackgroundService` + `LocalWifiBackendSupervisor` | **126/126** xUnit tests (`PhoneKey.Core.Tests`) + **43/43** isolated unregistered Native C++ prototype assertions |
+| **Backend (`Server/`)** | Node.js `>=20`, TypeScript 5.8 ESM, Express 5, `ws`, Prisma 6 + SQLite WAL, self-signed P-256 TLS + SPKI pin, LAN UDP/mDNS discovery | **33/33** Vitest integration tests (`tsc`, `eslint`, `build`) |
+| **Android (`Android/`)** | Java 17, XML ViewBinding, Material 3, OkHttp 4.12, BiometricPrompt `CryptoObject`, CameraX + ZXing, `PhoneKeyRelayService` FGS | **76/76** active JUnit tests (`2` opt-in live-server tests skipped) |
+| **Automation (`scripts/`)** | PowerShell 5.1 & 7+ (strictly 7-bit ASCII, zero hardcoded developer paths) | **23/23** AST + ASCII validated scripts |
 
-### 2. Windows Application (`Windows/`)
-- **Stack:** C#, .NET 10 LTS, WPF + MVVM, WinRT Bluetooth Low Energy, `System.Security.Cryptography` (ECDSA P-256 / SHA-256 / RFC 3279 DER / X.509 SPKI), DPAPI + HMAC-SHA256 integrity-protected trusted-device store, Worker Service + ACL-protected local Named Pipe IPC, System Tray, and Diagnostic CLI.
-- **Current Stage:** Windows foundation, BLE capability & advertisement scanning, cryptographic challenge-response verification engine, isolated 12-scenario development simulator, 24 xUnit tests, and full protocol/security documentation.
-- See [Windows/README.md](Windows/README.md) for complete build, test, run, and publish instructions.
+## Quick Start (Local Wi-Fi Mode — Zero Docker Required)
 
-### 3. Internet Backend Server (`Server/`)
-- **Stack:** Node.js, TypeScript, Express 5, `ws` WebSocket server, PostgreSQL, Prisma ORM, Zod, Pino redacted structured logging, Vitest, ESLint, Prettier, Docker & Docker Compose.
-- **Current Stage:** Zero-trust internet relay & device management backend supporting ECDSA P-256 Proof-of-Possession registration/login, short-lived QR pairing sessions with public-key pinning, authenticated WebSocket challenge-response routing with atomic replay protection, device revocation, 13 Vitest integration tests, and simulated Android/Windows CLI clients.
-- See [Server/README.md](Server/README.md) for setup, migration, testing, and deployment instructions.
+```powershell
+# 1. Dynamic host environment & security restriction check
+.\scripts\phonekey-env-check.ps1
 
-## Current Project Limitations
+# 2. Run full cross-stack automated regression suite
+.\scripts\phonekey-test.ps1 -Suite All
 
-- **Client-to-Server Integration Pending:** The Android and Windows apps are not yet wired to the `Server/` internet relay (simulated Android & Windows CLI test clients are provided in `Server/scripts/`).
-- **Windows Unlock Not Yet Implemented:** Real Windows lock-screen unlock / Credential Provider integration is intentionally deferred to a later reviewed phase.
+# 3. Start full Local Wi-Fi Console Mode stack (HTTPS/WSS backend + PhoneKey.Service + PhoneKey.App)
+.\scripts\start-phonekey-wifi.ps1
+
+# 4. Non-destructive full-stack diagnostics
+.\scripts\phonekey-diagnostics.ps1
+
+# 5. Clean shutdown
+.\scripts\stop-phonekey.ps1
+```
+
+## Key Documentation
+
+- [Current Development Checkpoint Report](docs/PHONEKEY_CURRENT_CHECKPOINT_REPORT.md)
+- [Development Automation & Multi-Computer Rules](docs/PHONEKEY_DEVELOPMENT_AUTOMATION.md)
+- [Phase 08B Final Validation Report](docs/PHONEKEY_PHASE08B_FINAL_VALIDATION_REPORT.md)
+- [Phase 09 Windows Sign-In Feasibility Report](docs/PHONEKEY_PHASE09_SIGNIN_FEASIBILITY_REPORT.md)
+- [Phase 09A Permanent Windows Service Report](docs/PHONEKEY_PHASE09A_IMPLEMENTATION_REPORT.md)
+- Component guides: [Windows/README.md](Windows/README.md) · [Server/README.md](Server/README.md) · [Android/README.md](Android/README.md)

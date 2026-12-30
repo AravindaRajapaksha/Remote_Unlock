@@ -11,9 +11,11 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: ${NODE_ENV:-production}
+      DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-public_internet}
       HOST: 0.0.0.0
       PORT: ${PORT:-8443}
       DATABASE_URL: ${DATABASE_URL:-file:/app/data/phonekey.db}
+      REGISTRATION_ENROLLMENT_SECRET: ${REGISTRATION_ENROLLMENT_SECRET:?Set a 32+ char secret via scripts/generate-secrets.mjs}
       TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     # Bind strictly to loopback behind a TLS reverse proxy (Caddy/nginx/Traefik)

@@ -1,7 +1,7 @@
 import tls from 'node:tls';
 import type { NextFunction, Request, Response } from 'express';
 import type { AppConfig } from '../config/env.js';
-import { isPrivateLanOrLoopbackIp } from '../network/lanNetworkInfo.js';
+import { isLoopbackIp, isPrivateLanOrLoopbackIp } from '../network/lanNetworkInfo.js';
 import { sha256Hex, timingSafeEqualHex } from '../security/crypto.js';
 import type { SessionService } from '../services/sessionService.js';
 import { AppError, forbidden, unauthorized } from '../utils/errors.js';
@@ -95,8 +95,12 @@ export function createDiagnosticsAuthMiddleware(
 ) {
   return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
     if (config.EXPOSE_DETAILED_HEALTH && config.DEPLOYMENT_MODE !== 'public_internet') {
-      next();
-      return;
+      // On shared Local Wi-Fi LANs, restrict unauthenticated detailed health/info endpoints
+      // strictly to loopback (host PC); remote LAN peers must authenticate.
+      if (config.DEPLOYMENT_MODE !== 'local_wifi' || isLoopbackIp(req.socket.remoteAddress)) {
+        next();
+        return;
+      }
     }
 
     const diagToken = req.header('x-phonekey-diagnostics-token')?.trim();

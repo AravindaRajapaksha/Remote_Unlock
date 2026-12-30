@@ -1032,8 +1032,11 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or TimeoutException)
         {
-            _ownershipCoordinator.ReleaseOwnership();
             bool isTlsError = ContainsTlsAuthenticationException(ex);
+            if (!isReconnect || isTlsError)
+            {
+                _ownershipCoordinator.ReleaseOwnership();
+            }
             string msg = isTlsError
                 ? $"TLS certificate validation failed for {endpoints.NormalizedBaseUrl}: {ExtractTlsFailureReason(ex)}"
                 : $"Unable to reach PhoneKey server at {endpoints.NormalizedBaseUrl}: {ex.Message}";
@@ -1047,11 +1050,13 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
 
             return UpdateSnapshot(s => s with
             {
-                State = isTlsError ? InternetConnectionState.ConnectionError : InternetConnectionState.ServerUnavailable,
+                State = isTlsError
+                    ? InternetConnectionState.ConnectionError
+                    : (isReconnect ? InternetConnectionState.Reconnecting : InternetConnectionState.ServerUnavailable),
                 IsServerReachable = false,
                 IsWebSocketConnected = false,
                 IsWebSocketAuthenticated = false,
-                IsConnectionOwner = false,
+                IsConnectionOwner = _ownershipCoordinator.HasOwnership,
                 StatusMessage = isTlsError
                     ? "TLS certificate or hostname validation failed (connection blocked for security)."
                     : "PhoneKey backend server is currently unreachable.",
@@ -2100,8 +2105,22 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
 
     private async Task HandleIncomingAuthRequestAsync(RemoteAuthRequestEvent evt)
     {
+        await _remoteAuthGate.WaitAsync();
         try
         {
+            // Purge any stale/expired active sessions first so an expired watchdog race cannot block fresh requests.
+            var nowUtc = _clock.UtcNow;
+            foreach (var kvp in _activeRemoteAuthSessions)
+            {
+                if (nowUtc >= kvp.Value.ExpiresAtUtc)
+                {
+                    if (_activeRemoteAuthSessions.TryRemove(kvp.Key, out var expired))
+                    {
+                        _authEngine.CancelActiveAuthentication($"Challenge {expired.ChallengeId} expired before response.", recordActivity: false);
+                    }
+                }
+            }
+
             var settings = await _settingsStore.LoadAsync();
             if (!settings.IsRemoteAuthorizationAuthorized)
             {
@@ -2265,6 +2284,10 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 // Ignore secondary send error
             }
         }
+        finally
+        {
+            _remoteAuthGate.Release();
+        }
     }
 
     private async Task HandleIncomingAuthResponseAsync(RemoteAuthResponseEvent evt)
@@ -2290,6 +2313,10 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
             if (!string.Equals(pending.ChallengeId, evt.Response.ChallengeId, StringComparison.Ordinal) ||
                 !string.Equals(pending.AndroidDeviceId, evt.Response.SmartphoneDeviceId, StringComparison.Ordinal))
             {
+                _authEngine.CancelActiveAuthentication(
+                    $"Cancelled pending challenge {pending.ChallengeId} due to mismatched AUTH_RESPONSE identity/challenge ID.",
+                    recordActivity: false);
+
                 var mismatch = new VerificationOutcome
                 {
                     Status = VerificationStatus.DeviceIdentityMismatch,
@@ -2347,7 +2374,7 @@ public sealed class InternetConnectionManager : IInternetConnectionManager
                 string authoritativeMessage = winSession.State == WindowsSessionLockState.Locked
                     ? VerificationOutcome.LockedVerifiedMessage
                     : (pending.IsPhoneInitiated
-                        ? VerificationOutcome.LockedVerifiedMessage
+                        ? VerificationOutcome.UnlockedVerifiedMessage
                         : outcome.Message);
 
                 outcome = outcome with { Message = authoritativeMessage };

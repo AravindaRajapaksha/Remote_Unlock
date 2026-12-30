@@ -127,8 +127,12 @@ public final class ActivityHistoryRepository {
     }
 
     @NonNull
-    private static String sanitizeNoSecrets(@NonNull String raw) {
+    public static String sanitizeNoSecrets(@NonNull String raw) {
         return raw.replaceAll("pks_[A-Za-z0-9_-]+", "[REDACTED_SESSION]")
-                .replaceAll("psec_[A-Za-z0-9_-]+", "[REDACTED_PAIRING_SECRET]");
+                .replaceAll("psec_[A-Za-z0-9_-]+", "[REDACTED_PAIRING_SECRET]")
+                .replaceAll("pke_[A-Za-z0-9_-]+", "[REDACTED_ENROLLMENT_TOKEN]")
+                .replaceAll("pkd_[A-Za-z0-9_-]+", "[REDACTED_DIAG_TOKEN]")
+                .replaceAll("(?i)(Bearer\\s+)[A-Za-z0-9._~+/=-]+", "$1[REDACTED]")
+                .replaceAll("(?i)(X-PhoneKey-Enrollment-Token\\s*[:=]\\s*)\\S+", "$1[REDACTED]");
     }
 }

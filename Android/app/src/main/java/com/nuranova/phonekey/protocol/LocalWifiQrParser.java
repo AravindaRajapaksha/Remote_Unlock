@@ -98,6 +98,16 @@ public final class LocalWifiQrParser {
         if (uri.getHost() == null || !uri.getHost().equalsIgnoreCase(lanIp)) {
             throw new IllegalArgumentException("Local Wi-Fi QR httpsBaseUrl host does not match lanIp.");
         }
+        int uriPort = uri.getPort() > 0 ? uri.getPort() : 443;
+        if (uriPort != port) {
+            throw new IllegalArgumentException(
+                    "Local Wi-Fi QR httpsBaseUrl port (" + uriPort + ") does not match declared port (" + port + ")."
+            );
+        }
+        String uriPath = uri.getRawPath();
+        if (uriPath != null && !uriPath.isEmpty() && !"/".equals(uriPath)) {
+            throw new IllegalArgumentException("Local Wi-Fi QR httpsBaseUrl must not contain a URL path.");
+        }
 
         String certFp = normalizeAndValidateSha256(requireNonEmpty(obj, "certFingerprintSha256"), "certFingerprintSha256");
         String spkiPin = normalizeAndValidateSha256(requireNonEmpty(obj, "spkiPinSha256"), "spkiPinSha256");

@@ -30,7 +30,7 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
-        MaxDepth = 4
+        MaxDepth = 6
     };
 
     private sealed class TrackedBoundSession
@@ -58,7 +58,7 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
 
     private readonly ConcurrentDictionary<string, TrackedBoundSession> _boundSessionsByRequestId = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _requestIdByAuthSessionId = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> _seenBindingNonces = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _seenBindingNonces = new(StringComparer.Ordinal);
     private readonly object _syncLock = new();
     private bool _disposed;
 
@@ -183,6 +183,12 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
             PhoneKeyIpcConstants.CmdApprovePairing => await HandleApprovePairingAsync(request, caller, cancellationToken),
             PhoneKeyIpcConstants.CmdRejectPairing => await HandleRejectPairingAsync(request, caller, cancellationToken),
             PhoneKeyIpcConstants.CmdCancelPairing => await HandleCancelPairingAsync(request, caller, cancellationToken),
+            PhoneKeyIpcConstants.CmdGetDevices => await HandleGetDevicesAsync(cancellationToken),
+            PhoneKeyIpcConstants.CmdManageDevice => await HandleManageDeviceAsync(request, caller, cancellationToken),
+            PhoneKeyIpcConstants.CmdGetActivity => await HandleGetActivityAsync(request, cancellationToken),
+            PhoneKeyIpcConstants.CmdClearActivity => await HandleClearActivityAsync(caller, cancellationToken),
+            PhoneKeyIpcConstants.CmdGetSettings => await HandleGetSettingsAsync(cancellationToken),
+            PhoneKeyIpcConstants.CmdUpdateSettings => await HandleUpdateSettingsAsync(request, caller, cancellationToken),
             _ => IpcResponseEnvelope.Failure("UNSUPPORTED_OR_PROHIBITED_COMMAND", $"Command '{request.Command}' is not supported.")
         };
     }
@@ -356,8 +362,9 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
                 "Development simulation cannot authorize background service or lock-screen authentication.");
         }
 
-        // Prevent session binding nonce replay
-        if (!_seenBindingNonces.TryAdd(bindingNonce, 0))
+        // Prevent session binding nonce replay (bounded TTL retention for long-lived Session 0 uptime)
+        EvictExpiredBindingNonces();
+        if (!_seenBindingNonces.TryAdd(bindingNonce, _clock.UtcNow.AddHours(2)))
         {
             await AuditSecurityEventAsync(
                 "IPC Binding Nonce Replay Blocked",
@@ -692,6 +699,281 @@ public sealed class BackgroundAuthenticationCoordinator : IBackgroundAuthenticat
         {
             _logger?.LogWarning(ex, "IPC CANCEL_PAIRING failed.");
             return IpcResponseEnvelope.Failure("CANCEL_PAIRING_FAILED", ex.Message);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 09A Owner-Only Session 0 Storage Coordination (Devices / Activity / Settings)
+    // -------------------------------------------------------------------------
+
+    private async Task<IpcResponseEnvelope> HandleGetDevicesAsync(CancellationToken cancellationToken)
+    {
+        bool storeOk = await _trustedDeviceStore.VerifyStoreIntegrityAsync(cancellationToken);
+        var settings = await _settingsStore.LoadAsync(cancellationToken);
+        var net = _internetManager.CurrentSnapshot;
+
+        if (!storeOk)
+        {
+            return IpcResponseEnvelope.SuccessDevices(new IpcDevicesPayload
+            {
+                StoreIntegrityOk = false,
+                PinnedDevices = Array.Empty<RegisteredDevice>(),
+                SelectedRegisteredDeviceId = settings.SelectedRegisteredDeviceId,
+                PairedSmartphoneIds = net.PairedSmartphoneIds.ToList(),
+                OnlinePairedSmartphoneIds = net.OnlinePairedSmartphoneIds.ToList(),
+                StatusMessage = "CRITICAL: Service trusted device store HMAC integrity verification failed (fail-closed)."
+            });
+        }
+
+        var pinned = await _trustedDeviceStore.GetAllAsync(cancellationToken);
+        return IpcResponseEnvelope.SuccessDevices(new IpcDevicesPayload
+        {
+            StoreIntegrityOk = true,
+            PinnedDevices = pinned.ToList(),
+            SelectedRegisteredDeviceId = settings.SelectedRegisteredDeviceId,
+            PairedSmartphoneIds = net.PairedSmartphoneIds.ToList(),
+            OnlinePairedSmartphoneIds = net.OnlinePairedSmartphoneIds.ToList(),
+            StatusMessage = $"Loaded {pinned.Count} trusted smartphone record(s) from PhoneKey Background Service."
+        });
+    }
+
+    private async Task<IpcResponseEnvelope> HandleManageDeviceAsync(
+        IpcRequestEnvelope request,
+        IpcCallerIdentity caller,
+        CancellationToken cancellationToken)
+    {
+        string action = request.ManagementAction?.Trim().ToUpperInvariant() ?? string.Empty;
+        string deviceId = request.TargetSmartphoneDeviceId?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(action) || string.IsNullOrWhiteSpace(deviceId))
+        {
+            return IpcResponseEnvelope.Failure(
+                "INVALID_DEVICE_MANAGEMENT_REQUEST",
+                "MANAGE_DEVICE requires ManagementAction and TargetSmartphoneDeviceId.");
+        }
+
+        bool storeOk = await _trustedDeviceStore.VerifyStoreIntegrityAsync(cancellationToken);
+        if (!storeOk)
+        {
+            return IpcResponseEnvelope.Failure(
+                "TRUSTED_STORE_INTEGRITY_FAILED",
+                "Service trusted device store failed HMAC integrity verification (fail-closed).");
+        }
+
+        var regService = new DeviceRegistrationService(_trustedDeviceStore, _clock, _activityHistory);
+        var net = _internetManager.CurrentSnapshot;
+
+        try
+        {
+            switch (action)
+            {
+                case PhoneKeyIpcConstants.DeviceActionRename:
+                {
+                    string newName = request.DeviceDisplayName?.Trim() ?? string.Empty;
+                    if (string.IsNullOrWhiteSpace(newName))
+                    {
+                        return IpcResponseEnvelope.Failure("INVALID_DEVICE_NAME", "New device name cannot be empty.");
+                    }
+
+                    await regService.RenameDeviceAsync(deviceId, newName, cancellationToken);
+                    if (net.IsSessionAuthenticated)
+                    {
+                        try { await _internetManager.RenameServerDeviceAsync(deviceId, newName, cancellationToken); }
+                        catch { /* Local-only device or transient server offline */ }
+                    }
+
+                    _logger?.LogInformation("Owner PID {Pid} renamed device {DeviceId} via IPC.", caller.ProcessId, deviceId);
+                    break;
+                }
+
+                case PhoneKeyIpcConstants.DeviceActionSetEnabled:
+                {
+                    if (request.DeviceEnabled is null)
+                    {
+                        return IpcResponseEnvelope.Failure("INVALID_DEVICE_STATE", "DeviceEnabled flag is required.");
+                    }
+
+                    bool nextEnabled = request.DeviceEnabled.Value;
+                    await regService.SetDeviceEnabledAsync(deviceId, nextEnabled, cancellationToken);
+                    if (net.IsSessionAuthenticated)
+                    {
+                        try { await _internetManager.SetServerDeviceEnabledAsync(deviceId, nextEnabled, cancellationToken); }
+                        catch { /* Local-only device */ }
+                    }
+
+                    _logger?.LogInformation(
+                        "Owner PID {Pid} set device {DeviceId} Enabled={Enabled} via IPC.",
+                        caller.ProcessId, deviceId, nextEnabled);
+                    break;
+                }
+
+                case PhoneKeyIpcConstants.DeviceActionRevokeRemove:
+                {
+                    if (net.IsSessionAuthenticated)
+                    {
+                        try { await _internetManager.RevokeServerDeviceAsync(deviceId, "Revoked by owner via Windows PhoneKey IPC", cancellationToken); }
+                        catch { /* Local-only device */ }
+                    }
+
+                    await regService.RemoveDeviceAsync(deviceId, cancellationToken);
+                    var currentSettings = await _settingsStore.LoadAsync(cancellationToken);
+                    if (string.Equals(currentSettings.SelectedRegisteredDeviceId, deviceId, StringComparison.Ordinal))
+                    {
+                        currentSettings.SelectedRegisteredDeviceId = null;
+                        await _settingsStore.SaveAsync(currentSettings, cancellationToken);
+                    }
+
+                    _logger?.LogInformation("Owner PID {Pid} revoked and removed device {DeviceId} via IPC.", caller.ProcessId, deviceId);
+                    break;
+                }
+
+                case PhoneKeyIpcConstants.DeviceActionSelectPrimary:
+                {
+                    var existing = await _trustedDeviceStore.GetByIdAsync(deviceId, cancellationToken);
+                    if (existing is null)
+                    {
+                        return IpcResponseEnvelope.Failure("DEVICE_NOT_FOUND", $"Trusted device '{deviceId}' was not found.");
+                    }
+
+                    var currentSettings = await _settingsStore.LoadAsync(cancellationToken);
+                    if (!string.Equals(currentSettings.SelectedRegisteredDeviceId, deviceId, StringComparison.Ordinal))
+                    {
+                        currentSettings.SelectedRegisteredDeviceId = deviceId;
+                        await _settingsStore.SaveAsync(currentSettings, cancellationToken);
+                    }
+                    break;
+                }
+
+                default:
+                    return IpcResponseEnvelope.Failure("UNSUPPORTED_MANAGEMENT_ACTION", $"Unsupported device action '{action}'.");
+            }
+
+            return await HandleGetDevicesAsync(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "IPC MANAGE_DEVICE ({Action}) failed for {DeviceId}.", action, deviceId);
+            return IpcResponseEnvelope.Failure("MANAGE_DEVICE_FAILED", ex.Message);
+        }
+    }
+
+    private async Task<IpcResponseEnvelope> HandleGetActivityAsync(
+        IpcRequestEnvelope request,
+        CancellationToken cancellationToken)
+    {
+        int maxCount = Math.Clamp(request.MaxActivityCount ?? 100, 1, 200);
+        var entries = await _activityHistory.GetRecentAsync(maxCount, cancellationToken);
+        return IpcResponseEnvelope.SuccessActivity(new IpcActivityPayload
+        {
+            Entries = entries.ToList(),
+            StatusMessage = $"Loaded {entries.Count} activity log entry(ies) from PhoneKey Background Service."
+        });
+    }
+
+    private async Task<IpcResponseEnvelope> HandleClearActivityAsync(
+        IpcCallerIdentity caller,
+        CancellationToken cancellationToken)
+    {
+        await _activityHistory.ClearAsync(cancellationToken);
+        _logger?.LogInformation("Owner PID {Pid} cleared service activity history via IPC.", caller.ProcessId);
+        return IpcResponseEnvelope.SuccessActivity(new IpcActivityPayload
+        {
+            Entries = Array.Empty<ActivityLogEntry>(),
+            StatusMessage = "Service activity history cleared."
+        });
+    }
+
+    private async Task<IpcResponseEnvelope> HandleGetSettingsAsync(CancellationToken cancellationToken)
+    {
+        var settings = await _settingsStore.LoadAsync(cancellationToken);
+        return IpcResponseEnvelope.SuccessSettings(settings);
+    }
+
+    private async Task<IpcResponseEnvelope> HandleUpdateSettingsAsync(
+        IpcRequestEnvelope request,
+        IpcCallerIdentity caller,
+        CancellationToken cancellationToken)
+    {
+        var current = await _settingsStore.LoadAsync(cancellationToken);
+
+        if (request.ClearPinnedLocalServer == true && request.UpdatedSettings is null)
+        {
+            current.PinnedLocalServer = null;
+            await _settingsStore.SaveAsync(current, cancellationToken);
+            _logger?.LogInformation("Owner PID {Pid} cleared pinned Local Wi-Fi server certificate via IPC.", caller.ProcessId);
+            return IpcResponseEnvelope.SuccessSettings(current);
+        }
+
+        if (request.UpdatedSettings is null)
+        {
+            return IpcResponseEnvelope.Failure("MISSING_SETTINGS", "UPDATE_SETTINGS requires UpdatedSettings or ClearPinnedLocalServer.");
+        }
+
+        var next = request.UpdatedSettings;
+        next.SettingsSchemaVersion = AppSettings.CurrentSettingsSchemaVersion;
+        if (request.ClearPinnedLocalServer == true)
+        {
+            next.PinnedLocalServer = null;
+        }
+        else if (next.PinnedLocalServer is null && current.PinnedLocalServer is not null)
+        {
+            // Preserve server-side pinned TLS trust unless ClearPinnedLocalServer was explicitly requested
+            next.PinnedLocalServer = current.PinnedLocalServer;
+        }
+
+        next.Normalize();
+
+        if (!string.IsNullOrWhiteSpace(next.ServerBaseUrl) &&
+            !ServerUrlPolicy.TryValidateAndResolve(
+                next.ServerBaseUrl,
+                next.AllowInsecureLoopbackHttp,
+                out _,
+                out string urlErr,
+                connectionProfile: next.ConnectionProfile))
+        {
+            return IpcResponseEnvelope.Failure("INVALID_SERVER_URL", urlErr);
+        }
+
+        string previousUrl = (current.ServerBaseUrl ?? string.Empty).Trim().TrimEnd('/');
+        string targetUrl = (next.ServerBaseUrl ?? string.Empty).Trim().TrimEnd('/');
+        bool serverChanged = !string.IsNullOrWhiteSpace(previousUrl) &&
+                             !string.IsNullOrWhiteSpace(targetUrl) &&
+                             !string.Equals(previousUrl, targetUrl, StringComparison.OrdinalIgnoreCase);
+
+        await _settingsStore.SaveAsync(next, cancellationToken);
+
+        if (!string.IsNullOrWhiteSpace(request.PendingEnrollmentToken))
+        {
+            _internetManager.SetPendingEnrollmentToken(request.PendingEnrollmentToken);
+        }
+
+        if (serverChanged)
+        {
+            await _internetManager.PrepareServerMigrationAsync(targetUrl, next.OwnerKey, cancellationToken);
+        }
+
+        if (_authEngine is AuthenticationEngine concreteEngine)
+        {
+            concreteEngine.UpdateRequestCooldown(TimeSpan.FromSeconds(next.AuthRequestCooldownSeconds));
+        }
+
+        _logger?.LogInformation("Owner PID {Pid} updated service settings via IPC (ServerChanged={ServerChanged}).", caller.ProcessId, serverChanged);
+        return IpcResponseEnvelope.SuccessSettings(next);
+    }
+
+    private void EvictExpiredBindingNonces()
+    {
+        if (_seenBindingNonces.Count < 256)
+        {
+            return;
+        }
+
+        var now = _clock.UtcNow;
+        foreach (var kvp in _seenBindingNonces)
+        {
+            if (kvp.Value <= now)
+            {
+                _seenBindingNonces.TryRemove(kvp.Key, out _);
+            }
         }
     }
 

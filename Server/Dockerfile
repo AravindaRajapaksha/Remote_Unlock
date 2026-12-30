@@ -22,14 +22,17 @@ RUN addgroup -S phonekey && adduser -S phonekey -G phonekey \
 
 COPY package.json package-lock.json* ./
 COPY prisma ./prisma
-RUN npm ci --omit=dev && npx prisma generate && npm cache clean --force
+RUN npm ci --omit=dev && npm cache clean --force
 
+# Copy pre-generated Prisma client & pinned Prisma CLI from builder (zero runtime network fetch)
+COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
+COPY --from=builder /app/node_modules/prisma ./node_modules/prisma
 COPY --from=builder /app/dist ./dist
 
 USER phonekey
 EXPOSE 8443
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:8443/health || exit 1
+  CMD node -e "const http = require('node:http'); const req = http.request({ host: '127.0.0.1', port: process.env.PORT || 8443, path: '/api/v1/health', headers: { 'X-Forwarded-Proto': 'https' } }, (res) => process.exit(res.statusCode === 200 ? 0 : 1)); req.on('error', () => process.exit(1)); req.end();"
 
-CMD ["sh", "-c", "npx prisma migrate deploy && node dist/server.js"]
+CMD ["sh", "-c", "node ./node_modules/prisma/build/index.js migrate deploy && node dist/server.js"]

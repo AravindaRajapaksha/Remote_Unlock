@@ -212,8 +212,19 @@ export class PhoneKeyWebSocketHub {
     }
     if (this.config.TRUST_PROXY_HOPS > 0) {
       const xfp = req.headers['x-forwarded-proto'];
-      const proto = (Array.isArray(xfp) ? xfp[0] : xfp)?.split(',')[0]?.trim().toLowerCase();
-      return proto === 'https' || proto === 'wss';
+      const raw = Array.isArray(xfp) ? xfp[0] : xfp;
+      if (raw) {
+        const parts = raw
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
+        if (parts.length > 0) {
+          // Inspect the trusted hop from the right (matching resolveClientIp), never client-spoofable leftmost entry.
+          const idx = Math.max(0, parts.length - this.config.TRUST_PROXY_HOPS);
+          const proto = parts[idx];
+          return proto === 'https' || proto === 'wss';
+        }
+      }
     }
     return false;
   }
@@ -353,6 +364,13 @@ export class PhoneKeyWebSocketHub {
 
   private checkDeviceAuthRequestThrottle(deviceId: string): boolean {
     const now = Date.now();
+    if (this.authRequestBuckets.size > 1000) {
+      for (const [key, entry] of this.authRequestBuckets) {
+        if (now - entry.windowStartMs >= this.config.RATE_LIMIT_WINDOW_MS) {
+          this.authRequestBuckets.delete(key);
+        }
+      }
+    }
     const bucket = this.authRequestBuckets.get(deviceId);
     if (!bucket || now - bucket.windowStartMs >= this.config.RATE_LIMIT_WINDOW_MS) {
       this.authRequestBuckets.set(deviceId, { windowStartMs: now, count: 1 });
@@ -795,6 +813,15 @@ export class PhoneKeyWebSocketHub {
     );
 
     if (!this.isDeviceOnline(forwarded.windowsDeviceId)) {
+      try {
+        await this.authRelayService.cancelAuthSession(
+          ctx,
+          msg.payload.authSessionId,
+          'Paired Windows computer is offline and could not receive the signed response.',
+        );
+      } catch {
+        // Best-effort cleanup if already cancelled/expired
+      }
       this.sendToDevice(ctx.device.deviceId, 'ERROR', msg.correlationId, {
         code: 'WINDOWS_DEVICE_OFFLINE',
         message: 'Paired Windows computer is offline and could not receive the signed response.',

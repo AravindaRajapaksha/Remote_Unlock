@@ -52,7 +52,12 @@ function Run-SuiteBlock {
 if ($Suite -eq "All" -or $Suite -eq "Windows") {
     Run-SuiteBlock -Name "Windows (.NET xUnit)" -Action {
         $testProj = Join-Path $repoRoot "Windows\tests\PhoneKey.Core.Tests\PhoneKey.Core.Tests.csproj"
-        & dotnet test $testProj -c Release --no-restore --nologo
+        $assetsFile = Join-Path $repoRoot "Windows\tests\PhoneKey.Core.Tests\obj\project.assets.json"
+        $testArgs = @("test", $testProj, "-c", "Release", "--nologo", "-tl:off", "-m:1", "/nr:false", "/p:UseSharedCompilation=false", "/p:CopyRetryCount=1")
+        if (Test-Path $assetsFile) {
+            $testArgs += "--no-restore"
+        }
+        & dotnet @testArgs
     }
 }
 
@@ -83,7 +88,19 @@ if ($Suite -eq "All" -or $Suite -eq "Cpp") {
 
 if ($Suite -eq "All" -or $Suite -eq "Scripts") {
     Run-SuiteBlock -Name "PowerShell 5.1 AST + ASCII Validation" -Action {
-        $psFiles = @(Get-ChildItem -Path (Join-Path $repoRoot "scripts") -Filter "*.ps1")
+        $psFiles = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+        foreach ($dirRel in @("scripts", "Windows\scripts")) {
+            $dirPath = Join-Path $repoRoot $dirRel
+            if (Test-Path $dirPath) {
+                foreach ($f in (Get-ChildItem -Path $dirPath -Filter "*.ps1" -File)) {
+                    $psFiles.Add($f)
+                }
+            }
+        }
+        $protoBuildScript = Join-Path $repoRoot "Windows\src\PhoneKey.CredentialProvider\build-prototype.ps1"
+        if (Test-Path $protoBuildScript) {
+            $psFiles.Add((Get-Item $protoBuildScript))
+        }
         $errCount = 0
         foreach ($f in $psFiles) {
             $tok = $null
@@ -91,7 +108,8 @@ if ($Suite -eq "All" -or $Suite -eq "Scripts") {
             [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tok, [ref]$errs) | Out-Null
             $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
             $nonAscii = @($bytes | Where-Object { $_ -gt 127 }).Count
-            Write-Output ("  " + $f.Name + " : ParseErrors=" + $errs.Count + " NonAsciiBytes=" + $nonAscii)
+            $relPath = $f.FullName.Substring($repoRoot.Length).TrimStart('\')
+            Write-Output ("  " + $relPath + " : ParseErrors=" + $errs.Count + " NonAsciiBytes=" + $nonAscii)
             if ($errs.Count -gt 0 -or $nonAscii -gt 0) {
                 $errCount++
             }

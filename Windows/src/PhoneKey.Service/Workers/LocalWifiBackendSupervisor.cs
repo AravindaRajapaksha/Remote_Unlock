@@ -6,6 +6,7 @@ using PhoneKey.Core.Interfaces;
 using PhoneKey.Core.Models;
 using PhoneKey.Core.Protocol;
 using PhoneKey.Infrastructure.Storage;
+using PhoneKey.Infrastructure.System;
 using PhoneKey.Service.Hosting;
 
 namespace PhoneKey.Service.Workers;
@@ -102,7 +103,7 @@ public sealed class LocalWifiBackendSupervisor : BackgroundService, ILocalBacken
             LoadSupervisorConfig(paths),
             (port, ct) => DefaultProbeHealthAsync(backendApiClient, port, ct),
             DefaultIsTcpPortInUse,
-            DefaultSpawnManagedProcess,
+            cfg => DefaultSpawnManagedProcess(cfg, enforceTamperProtectionAcl: paths.StorageScope == StorageSecurityScope.ServiceMachineScoped),
             logger)
     {
     }
@@ -473,7 +474,9 @@ public sealed class LocalWifiBackendSupervisor : BackgroundService, ILocalBacken
         }
     }
 
-    private static IManagedBackendProcess DefaultSpawnManagedProcess(LocalBackendSupervisorConfig cfg)
+    private static IManagedBackendProcess DefaultSpawnManagedProcess(
+        LocalBackendSupervisorConfig cfg,
+        bool enforceTamperProtectionAcl)
     {
         if (string.IsNullOrWhiteSpace(cfg.NodeExecutablePath) || !File.Exists(cfg.NodeExecutablePath))
         {
@@ -489,6 +492,27 @@ public sealed class LocalWifiBackendSupervisor : BackgroundService, ILocalBacken
         if (!File.Exists(scriptPath))
         {
             throw new FileNotFoundException($"PhoneKey Local Wi-Fi entry script not found: '{scriptPath}'.");
+        }
+
+        if (enforceTamperProtectionAcl && OperatingSystem.IsWindows())
+        {
+            if (!ServiceDirectorySecurity.VerifyNoUnauthorizedWriteAccess(cfg.NodeExecutablePath, out string nodeAcl))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing to launch Node.js backend from untrusted/writable path '{cfg.NodeExecutablePath}': {nodeAcl}");
+            }
+
+            if (!ServiceDirectorySecurity.VerifyNoUnauthorizedWriteAccess(scriptPath, out string scriptAcl))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing to launch backend entry script from untrusted/writable path '{scriptPath}': {scriptAcl}");
+            }
+
+            if (!ServiceDirectorySecurity.VerifyNoUnauthorizedWriteAccess(cfg.ServerDirectory, out string serverDirAcl))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing to launch backend from untrusted/writable server directory '{cfg.ServerDirectory}': {serverDirAcl}");
+            }
         }
 
         bool captureLogs = !string.IsNullOrWhiteSpace(cfg.LogDirectory);

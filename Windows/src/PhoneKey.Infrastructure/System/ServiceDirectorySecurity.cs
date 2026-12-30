@@ -76,11 +76,16 @@ public static class ServiceDirectorySecurity
     }
 
     /// <summary>
-    /// Audits the NTFS DACL on <paramref name="directoryPath"/> to verify that neither
-    /// <c>BUILTIN\Users</c>, <c>Everyone</c>, <c>Authenticated Users</c>, nor <c>Anonymous</c>
-    /// hold any allow permissions.
+    /// Audits the NTFS DACL on <paramref name="directoryPath"/> using a strict allowlist:
+    /// inheritance MUST be disabled (<c>AreAccessRulesProtected == true</c>) and every Allow ACE
+    /// MUST belong solely to <c>SYSTEM</c>, <c>BUILTIN\Administrators</c>, <c>CREATOR OWNER</c>,
+    /// the current process user, <c>NT SERVICE\PhoneKeyBackgroundService</c>, or
+    /// <paramref name="expectedServiceSid"/>.
     /// </summary>
-    public static bool VerifyHardenedServiceDirectoryAcl(string directoryPath, out string diagnosticSummary)
+    public static bool VerifyHardenedServiceDirectoryAcl(
+        string directoryPath,
+        out string diagnosticSummary,
+        SecurityIdentifier? expectedServiceSid = null)
     {
         if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
         {
@@ -90,15 +95,36 @@ public static class ServiceDirectorySecurity
 
         var dirInfo = new DirectoryInfo(directoryPath);
         var security = dirInfo.GetAccessControl(AccessControlSections.Access);
+        if (!security.AreAccessRulesProtected)
+        {
+            diagnosticSummary = "Service directory ACL inheritance is enabled (AreAccessRulesProtected=False); fail-closed.";
+            return false;
+        }
+
         var rules = security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
 
-        var forbiddenSids = new[]
+        var allowedSids = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            new SecurityIdentifier(WellKnownSidType.WorldSid, null),
-            new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
-            new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
-            new SecurityIdentifier(WellKnownSidType.AnonymousSid, null)
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null).Value,
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null).Value,
+            new SecurityIdentifier(WellKnownSidType.CreatorOwnerSid, null).Value
         };
+
+        var currentUserSid = WindowsIdentity.GetCurrent().User;
+        if (currentUserSid is not null)
+        {
+            allowedSids.Add(currentUserSid.Value);
+        }
+
+        if (expectedServiceSid is not null)
+        {
+            allowedSids.Add(expectedServiceSid.Value);
+        }
+
+        if (TryResolveAccountSid(DefaultServiceAccountName, out var defaultServiceSid) && defaultServiceSid is not null)
+        {
+            allowedSids.Add(defaultServiceSid.Value);
+        }
 
         var violations = new List<string>();
         foreach (FileSystemAccessRule rule in rules)
@@ -108,21 +134,42 @@ public static class ServiceDirectorySecurity
                 continue;
             }
 
-            if (rule.IdentityReference is SecurityIdentifier sid &&
-                forbiddenSids.Any(f => f.Equals(sid)))
+            if (rule.IdentityReference is SecurityIdentifier sid)
             {
-                violations.Add($"{sid.Value} ({rule.FileSystemRights})");
+                if (!allowedSids.Contains(sid.Value))
+                {
+                    violations.Add($"{sid.Value} ({rule.FileSystemRights})");
+                }
+            }
+            else
+            {
+                violations.Add($"{rule.IdentityReference.Value} ({rule.FileSystemRights})");
             }
         }
 
         if (violations.Count > 0)
         {
-            diagnosticSummary = "Broad non-privileged allow ACE(s) detected: " + string.Join(", ", violations);
+            diagnosticSummary = "Unauthorized non-allowlisted allow ACE(s) detected: " + string.Join(", ", violations);
             return false;
         }
 
-        diagnosticSummary = $"Hardened DACL verified (AreAccessRulesProtected={security.AreAccessRulesProtected}, BroadAllowRules=0).";
+        diagnosticSummary = $"Hardened DACL verified (AreAccessRulesProtected={security.AreAccessRulesProtected}, BroadAllowRules=0, StrictAllowlist=True).";
         return true;
+    }
+
+    private static bool TryResolveAccountSid(string accountName, out SecurityIdentifier? sid)
+    {
+        sid = null;
+        try
+        {
+            var nt = new NTAccount(accountName);
+            sid = (SecurityIdentifier)nt.Translate(typeof(SecurityIdentifier));
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>

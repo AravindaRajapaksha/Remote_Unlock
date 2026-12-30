@@ -454,6 +454,19 @@ public sealed class Phase09AServiceHardeningTests
                 ServiceDirectorySecurity.VerifyHardenedServiceDirectoryAcl(dir, out string summary),
                 summary);
             Assert.Contains("BroadAllowRules=0", summary, StringComparison.Ordinal);
+            Assert.Contains("StrictAllowlist=True", summary, StringComparison.Ordinal);
+
+            // Re-enabling ACL inheritance MUST fail strict service directory verification (fail-closed)
+            var inheritedDir = CreateTempDir("AclInherited");
+            try
+            {
+                Assert.False(ServiceDirectorySecurity.VerifyHardenedServiceDirectoryAcl(inheritedDir, out string inhSummary));
+                Assert.Contains("inheritance", inhSummary, StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                if (Directory.Exists(inheritedDir)) Directory.Delete(inheritedDir, recursive: true);
+            }
 
             byte[] sdBinary = ServiceDirectorySecurity.BuildMachineCngKeySecurityDescriptorBinary();
             Assert.NotNull(sdBinary);

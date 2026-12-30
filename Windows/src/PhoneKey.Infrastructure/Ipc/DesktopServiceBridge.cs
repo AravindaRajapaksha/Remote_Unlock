@@ -49,6 +49,8 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
     private readonly ISettingsStore _settingsStore;
     private readonly IClock _clock;
     private readonly IInternetPairingService? _localPairingService;
+    private readonly ITrustedDeviceStore? _localDeviceStore;
+    private readonly IActivityHistoryStore? _localActivityStore;
     private readonly Func<string> _callerSidProvider;
     private readonly Func<int> _callerSessionIdProvider;
     private readonly ILogger<DesktopServiceBridge>? _logger;
@@ -57,6 +59,7 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
     private readonly SemaphoreSlim _authGate = new(1, 1);
     private readonly SemaphoreSlim _pairingGate = new(1, 1);
     private readonly object _stateLock = new();
+    private int _activeIpcMutations;
 
     private EffectiveRelayState _currentState;
     private TrackedIpcAuthRequest? _activeIpcRequest;
@@ -79,7 +82,9 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
         ILogger<DesktopServiceBridge>? logger = null,
         Func<string>? callerSidProvider = null,
         Func<int>? callerSessionIdProvider = null,
-        IInternetPairingService? localPairingService = null)
+        IInternetPairingService? localPairingService = null,
+        ITrustedDeviceStore? localDeviceStore = null,
+        IActivityHistoryStore? localActivityStore = null)
     {
         _ipcClient = ipcClient ?? throw new ArgumentNullException(nameof(ipcClient));
         _localInternetManager = localInternetManager ?? throw new ArgumentNullException(nameof(localInternetManager));
@@ -91,6 +96,8 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
         _callerSidProvider = callerSidProvider ?? ResolveCurrentWindowsSid;
         _callerSessionIdProvider = callerSessionIdProvider ?? (() => Process.GetCurrentProcess().SessionId);
         _localPairingService = localPairingService;
+        _localDeviceStore = localDeviceStore;
+        _localActivityStore = localActivityStore;
 
         _currentState = BuildDesktopModeState(_localInternetManager.CurrentSnapshot, serviceReachable: false, stale: false, lastSyncUtc: null);
 
@@ -198,7 +205,7 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
             IpcServiceStatusPayload? serviceStatus = null;
             try
             {
-                serviceStatus = await _ipcClient.TryGetServiceStatusAsync(timeoutMs: 450, cancellationToken).ConfigureAwait(false);
+                serviceStatus = await _ipcClient.TryGetServiceStatusAsync(timeoutMs: 1200, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -213,6 +220,19 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
 
             if (serviceStatus is not { ServiceRunning: true })
             {
+                // Avoid dropping Background Service Mode during a transient poll timeout
+                // while an explicit IPC mutation (e.g., CREATE_PAIRING/APPROVE_PAIRING/REQUEST_AUTH) is in flight.
+                if (Volatile.Read(ref _activeIpcMutations) > 0)
+                {
+                    lock (_stateLock)
+                    {
+                        if (_currentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+                        {
+                            return _currentState;
+                        }
+                    }
+                }
+
                 HandleServiceUnavailableLocked();
                 var fallbackDesktop = BuildDesktopModeState(localSnap, serviceReachable: false, stale: false, lastSyncUtc: null);
                 PublishStateIfChanged(fallbackDesktop);
@@ -309,19 +329,28 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
             string bindingNonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
             string purposeToken = ChallengePayloadCodec.EncodePurposeToken(purpose);
 
-            var resp = await _ipcClient.SendAsync(
-                new IpcRequestEnvelope
-                {
-                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
-                    Command = PhoneKeyIpcConstants.CmdRequestAuth,
-                    WindowsAccountSid = accountSid,
-                    WindowsSessionId = sessionId,
-                    SessionBindingNonce = bindingNonce,
-                    TargetSmartphoneDeviceId = targetDeviceId.Trim(),
-                    Purpose = purposeToken
-                },
-                timeoutMs: 3000,
-                cancellationToken).ConfigureAwait(false);
+            Interlocked.Increment(ref _activeIpcMutations);
+            IpcResponseEnvelope? resp;
+            try
+            {
+                resp = await _ipcClient.SendAsync(
+                    new IpcRequestEnvelope
+                    {
+                        ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                        Command = PhoneKeyIpcConstants.CmdRequestAuth,
+                        WindowsAccountSid = accountSid,
+                        WindowsSessionId = sessionId,
+                        SessionBindingNonce = bindingNonce,
+                        TargetSmartphoneDeviceId = targetDeviceId.Trim(),
+                        Purpose = purposeToken
+                    },
+                    timeoutMs: 3000,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _activeIpcMutations);
+            }
 
             if (resp is null)
             {
@@ -503,15 +532,24 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
                     "PhoneKey Background Service is not authenticated to the relay server. Wait for reconnection before creating a pairing session.");
             }
 
-            var resp = await _ipcClient.SendAsync(
-                new IpcRequestEnvelope
-                {
-                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
-                    Command = PhoneKeyIpcConstants.CmdCreatePairing,
-                    PairingExpiresInSeconds = Math.Clamp(expiresInSeconds, 30, 600)
-                },
-                timeoutMs: 4500,
-                cancellationToken).ConfigureAwait(false);
+            Interlocked.Increment(ref _activeIpcMutations);
+            IpcResponseEnvelope? resp;
+            try
+            {
+                resp = await _ipcClient.SendAsync(
+                    new IpcRequestEnvelope
+                    {
+                        ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                        Command = PhoneKeyIpcConstants.CmdCreatePairing,
+                        PairingExpiresInSeconds = Math.Clamp(expiresInSeconds, 30, 600)
+                    },
+                    timeoutMs: 4500,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _activeIpcMutations);
+            }
 
             if (resp is null)
             {
@@ -587,17 +625,26 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
                 return localState;
             }
 
-            var resp = await _ipcClient.SendAsync(
-                new IpcRequestEnvelope
-                {
-                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
-                    Command = PhoneKeyIpcConstants.CmdApprovePairing,
-                    PairingId = pairingId.Trim(),
-                    ExpectedAndroidDeviceId = expectedAndroidDeviceId.Trim(),
-                    ExpectedAndroidPublicKeyFingerprint = expectedAndroidPublicKeyFingerprint.Trim()
-                },
-                timeoutMs: 4500,
-                cancellationToken).ConfigureAwait(false);
+            Interlocked.Increment(ref _activeIpcMutations);
+            IpcResponseEnvelope? resp;
+            try
+            {
+                resp = await _ipcClient.SendAsync(
+                    new IpcRequestEnvelope
+                    {
+                        ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                        Command = PhoneKeyIpcConstants.CmdApprovePairing,
+                        PairingId = pairingId.Trim(),
+                        ExpectedAndroidDeviceId = expectedAndroidDeviceId.Trim(),
+                        ExpectedAndroidPublicKeyFingerprint = expectedAndroidPublicKeyFingerprint.Trim()
+                    },
+                    timeoutMs: 4500,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _activeIpcMutations);
+            }
 
             if (resp is null)
             {
@@ -705,6 +752,269 @@ public sealed class DesktopServiceBridge : IDesktopServiceBridge
         finally
         {
             _pairingGate.Release();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 09A Owner-Only Session 0 Storage Coordination (Devices / Activity / Settings)
+    // -------------------------------------------------------------------------
+
+    public async Task<IpcDevicesPayload?> GetDevicesSnapshotAsync(CancellationToken cancellationToken = default)
+    {
+        var state = CurrentState;
+        if (state.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+        {
+            var resp = await SendIpcMutationAsync(
+                new IpcRequestEnvelope
+                {
+                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                    Command = PhoneKeyIpcConstants.CmdGetDevices
+                },
+                timeoutMs: 2500,
+                cancellationToken).ConfigureAwait(false);
+
+            if (resp is { Ok: true, Devices: not null })
+            {
+                return resp.Devices;
+            }
+
+            return null;
+        }
+
+        if (_localDeviceStore is null)
+        {
+            return null;
+        }
+
+        bool ok = await _localDeviceStore.VerifyStoreIntegrityAsync(cancellationToken).ConfigureAwait(false);
+        var settings = await _settingsStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+        var devices = ok ? await _localDeviceStore.GetAllAsync(cancellationToken).ConfigureAwait(false) : Array.Empty<RegisteredDevice>();
+        var net = _localInternetManager.CurrentSnapshot;
+
+        return new IpcDevicesPayload
+        {
+            StoreIntegrityOk = ok,
+            PinnedDevices = devices.ToList(),
+            SelectedRegisteredDeviceId = settings.SelectedRegisteredDeviceId,
+            PairedSmartphoneIds = net.PairedSmartphoneIds.ToList(),
+            OnlinePairedSmartphoneIds = net.OnlinePairedSmartphoneIds.ToList(),
+            StatusMessage = ok
+                ? $"Loaded {devices.Count} locally pinned smartphone record(s)."
+                : "CRITICAL: Local trusted device store HMAC integrity verification failed (fail-closed)."
+        };
+    }
+
+    public Task<IpcDevicesPayload> RenameDeviceAsync(
+        string deviceId,
+        string newDisplayName,
+        CancellationToken cancellationToken = default)
+        => ExecuteDeviceManagementIpcAsync(
+            PhoneKeyIpcConstants.DeviceActionRename,
+            deviceId,
+            displayName: newDisplayName,
+            enabled: null,
+            cancellationToken);
+
+    public Task<IpcDevicesPayload> SetDeviceEnabledAsync(
+        string deviceId,
+        bool enabled,
+        CancellationToken cancellationToken = default)
+        => ExecuteDeviceManagementIpcAsync(
+            PhoneKeyIpcConstants.DeviceActionSetEnabled,
+            deviceId,
+            displayName: null,
+            enabled: enabled,
+            cancellationToken);
+
+    public Task<IpcDevicesPayload> RevokeAndRemoveDeviceAsync(
+        string deviceId,
+        CancellationToken cancellationToken = default)
+        => ExecuteDeviceManagementIpcAsync(
+            PhoneKeyIpcConstants.DeviceActionRevokeRemove,
+            deviceId,
+            displayName: null,
+            enabled: null,
+            cancellationToken);
+
+    public Task<IpcDevicesPayload> SelectPrimaryDeviceAsync(
+        string deviceId,
+        CancellationToken cancellationToken = default)
+        => ExecuteDeviceManagementIpcAsync(
+            PhoneKeyIpcConstants.DeviceActionSelectPrimary,
+            deviceId,
+            displayName: null,
+            enabled: null,
+            cancellationToken);
+
+    public async Task<IReadOnlyList<ActivityLogEntry>?> GetActivityHistoryAsync(
+        int maxCount = 200,
+        CancellationToken cancellationToken = default)
+    {
+        var state = CurrentState;
+        if (state.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+        {
+            var resp = await SendIpcMutationAsync(
+                new IpcRequestEnvelope
+                {
+                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                    Command = PhoneKeyIpcConstants.CmdGetActivity,
+                    MaxActivityCount = Math.Clamp(maxCount, 1, 200)
+                },
+                timeoutMs: 2500,
+                cancellationToken).ConfigureAwait(false);
+
+            return resp is { Ok: true, Activity: not null } ? resp.Activity.Entries : null;
+        }
+
+        return _localActivityStore is not null
+            ? await _localActivityStore.GetRecentAsync(maxCount, cancellationToken).ConfigureAwait(false)
+            : null;
+    }
+
+    public async Task ClearActivityHistoryAsync(CancellationToken cancellationToken = default)
+    {
+        var state = CurrentState;
+        if (state.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+        {
+            var resp = await SendIpcMutationAsync(
+                new IpcRequestEnvelope
+                {
+                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                    Command = PhoneKeyIpcConstants.CmdClearActivity
+                },
+                timeoutMs: 2500,
+                cancellationToken).ConfigureAwait(false);
+
+            if (resp is not { Ok: true })
+            {
+                throw new InvalidOperationException(
+                    resp?.ErrorMessage ?? "Background service rejected CLEAR_ACTIVITY.");
+            }
+            return;
+        }
+
+        if (_localActivityStore is not null)
+        {
+            await _localActivityStore.ClearAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async Task<AppSettings?> GetSettingsAsync(CancellationToken cancellationToken = default)
+    {
+        var state = CurrentState;
+        if (state.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+        {
+            var resp = await SendIpcMutationAsync(
+                new IpcRequestEnvelope
+                {
+                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                    Command = PhoneKeyIpcConstants.CmdGetSettings
+                },
+                timeoutMs: 2500,
+                cancellationToken).ConfigureAwait(false);
+
+            return resp is { Ok: true } ? resp.Settings : null;
+        }
+
+        return await _settingsStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<AppSettings> UpdateSettingsAsync(
+        AppSettings settings,
+        bool clearPinnedLocalServer = false,
+        string? pendingEnrollmentToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var state = CurrentState;
+        if (state.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+        {
+            var resp = await SendIpcMutationAsync(
+                new IpcRequestEnvelope
+                {
+                    ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                    Command = PhoneKeyIpcConstants.CmdUpdateSettings,
+                    UpdatedSettings = settings,
+                    ClearPinnedLocalServer = clearPinnedLocalServer ? true : null,
+                    PendingEnrollmentToken = string.IsNullOrWhiteSpace(pendingEnrollmentToken) ? null : pendingEnrollmentToken
+                },
+                timeoutMs: 3500,
+                cancellationToken).ConfigureAwait(false);
+
+            if (resp is not { Ok: true, Settings: not null })
+            {
+                throw new InvalidOperationException(
+                    resp?.ErrorMessage ?? $"Background service rejected UPDATE_SETTINGS ({resp?.ErrorCode ?? "UNKNOWN_ERROR"}).");
+            }
+
+            await RefreshAsync(cancellationToken).ConfigureAwait(false);
+            return resp.Settings;
+        }
+
+        if (clearPinnedLocalServer)
+        {
+            settings.PinnedLocalServer = null;
+        }
+        settings.Normalize();
+        await _settingsStore.SaveAsync(settings, cancellationToken).ConfigureAwait(false);
+        return settings;
+    }
+
+    private async Task<IpcDevicesPayload> ExecuteDeviceManagementIpcAsync(
+        string action,
+        string deviceId,
+        string? displayName,
+        bool? enabled,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId))
+        {
+            throw new ArgumentException("Device ID is required.", nameof(deviceId));
+        }
+
+        var state = CurrentState;
+        if (state.OperatingMode != PhoneKeyOperatingMode.BackgroundServiceMode)
+        {
+            throw new InvalidOperationException("Device management IPC is only required in Background Service Mode.");
+        }
+
+        var resp = await SendIpcMutationAsync(
+            new IpcRequestEnvelope
+            {
+                ProtocolVersion = PhoneKeyIpcConstants.IpcProtocolVersion,
+                Command = PhoneKeyIpcConstants.CmdManageDevice,
+                ManagementAction = action,
+                TargetSmartphoneDeviceId = deviceId.Trim(),
+                DeviceDisplayName = displayName?.Trim(),
+                DeviceEnabled = enabled
+            },
+            timeoutMs: 4000,
+            cancellationToken).ConfigureAwait(false);
+
+        if (resp is not { Ok: true, Devices: not null })
+        {
+            throw new InvalidOperationException(
+                resp?.ErrorMessage ?? $"Background service rejected MANAGE_DEVICE ({resp?.ErrorCode ?? "UNKNOWN_ERROR"}).");
+        }
+
+        await RefreshAsync(cancellationToken).ConfigureAwait(false);
+        return resp.Devices;
+    }
+
+    private async Task<IpcResponseEnvelope?> SendIpcMutationAsync(
+        IpcRequestEnvelope request,
+        int timeoutMs,
+        CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _activeIpcMutations);
+        try
+        {
+            return await _ipcClient.SendAsync(request, timeoutMs, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeIpcMutations);
         }
     }
 

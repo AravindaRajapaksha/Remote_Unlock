@@ -6,14 +6,12 @@
 
 namespace
 {
-    std::atomic<LONG> g_dllRefCount{ 0 };
-
     class PhoneKeyClassFactory final : public IClassFactory
     {
     public:
         PhoneKeyClassFactory()
         {
-            ++g_dllRefCount;
+            ++phonekey::cp::g_dllRefCount;
         }
 
         IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override
@@ -66,15 +64,15 @@ namespace
 
         IFACEMETHODIMP LockServer(BOOL fLock) override
         {
-            if (fLock) ++g_dllRefCount;
-            else --g_dllRefCount;
+            if (fLock) ++phonekey::cp::g_dllRefCount;
+            else --phonekey::cp::g_dllRefCount;
             return S_OK;
         }
 
     private:
         ~PhoneKeyClassFactory()
         {
-            --g_dllRefCount;
+            --phonekey::cp::g_dllRefCount;
         }
 
         std::atomic<ULONG> _refCount{ 1 };
@@ -92,7 +90,7 @@ BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD dwReason, LPVOID)
 
 STDAPI DllCanUnloadNow()
 {
-    return (g_dllRefCount.load() == 0) ? S_OK : S_FALSE;
+    return (phonekey::cp::g_dllRefCount.load() == 0) ? S_OK : S_FALSE;
 }
 
 STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)

@@ -8,15 +8,19 @@ namespace PhoneKey.App.ViewModels;
 public sealed class ActivityHistoryViewModel : ViewModelBase
 {
     private readonly IActivityHistoryStore _historyStore;
+    private readonly IDesktopServiceBridge? _serviceBridge;
     private readonly List<ActivityLogEntry> _allEntries = new();
 
     private string _selectedCategoryFilter = "All";
     private string _searchQuery = string.Empty;
     private string _summaryText = "Loading activity history...";
 
-    public ActivityHistoryViewModel(IActivityHistoryStore historyStore)
+    public ActivityHistoryViewModel(
+        IActivityHistoryStore historyStore,
+        IDesktopServiceBridge? serviceBridge = null)
     {
         _historyStore = historyStore;
+        _serviceBridge = serviceBridge;
         FilteredEntries = new ObservableCollection<ActivityLogEntry>();
         CategoryOptions = new[] { "All", "System", "Internet", "Pairing", "Bluetooth", "Device", "Authentication", "Security", "Simulator" };
 
@@ -25,8 +29,11 @@ public sealed class ActivityHistoryViewModel : ViewModelBase
 
         _historyStore.EntryRecorded += (_, entry) => Dispatch(() =>
         {
-            _allEntries.Insert(0, entry);
-            ApplyFilter();
+            if (_serviceBridge?.CurrentState.OperatingMode != PhoneKeyOperatingMode.BackgroundServiceMode)
+            {
+                _allEntries.Insert(0, entry);
+                ApplyFilter();
+            }
         });
     }
 
@@ -64,7 +71,9 @@ public sealed class ActivityHistoryViewModel : ViewModelBase
 
     public async Task LoadAsync()
     {
-        var entries = await _historyStore.GetRecentAsync(500);
+        bool isServiceMode = _serviceBridge?.CurrentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode;
+        var entries = (isServiceMode ? await _serviceBridge!.GetActivityHistoryAsync(200) : null)
+            ?? await _historyStore.GetRecentAsync(500);
         _allEntries.Clear();
         _allEntries.AddRange(entries);
         ApplyFilter();
@@ -83,7 +92,14 @@ public sealed class ActivityHistoryViewModel : ViewModelBase
             return;
         }
 
-        await _historyStore.ClearAsync();
+        if (_serviceBridge?.CurrentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+        {
+            await _serviceBridge.ClearActivityHistoryAsync();
+        }
+        else
+        {
+            await _historyStore.ClearAsync();
+        }
         _allEntries.Clear();
         ApplyFilter();
     }

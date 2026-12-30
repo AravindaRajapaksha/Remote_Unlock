@@ -41,22 +41,29 @@ npx prisma migrate deploy
 ```
 *(Or use the shorthand script: `npm run db:init`)*
 
-### 4. Start the Development Server
+### 4. Start Local Wi-Fi Mode (Recommended — SPKI-Pinned LAN HTTPS/WSS)
+```powershell
+npm run build
+node scripts/start-local-wifi.mjs
+```
+Or start the full Local Wi-Fi stack from the repository root via `.\scripts\start-phonekey-wifi.ps1`.
+
+### 5. Start USB Loopback Development Server
 ```powershell
 npm run dev
 ```
 Verify live health in your browser or PowerShell:
 ```powershell
-Invoke-RestMethod http://127.0.0.1:8443/health
+Invoke-RestMethod http://127.0.0.1:8443/api/v1/health
 ```
 
-### 5. Build & Run the Production Server
+### 6. Build & Run Production Server
 ```powershell
 npm run build
 npm start
 ```
 
-### 6. Run Typecheck, Linter & Automated Tests
+### 7. Run Typecheck, Linter & Automated Tests (33 Vitest Integration Tests)
 ```powershell
 npm run typecheck
 npm run lint

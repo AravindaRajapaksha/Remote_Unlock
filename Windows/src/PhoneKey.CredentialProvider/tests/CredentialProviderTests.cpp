@@ -289,10 +289,30 @@ int main()
     Require(cpgsr == CPGSR_NO_CREDENTIAL_FINISHED && statusIcon == CPSI_ERROR, "Fails closed with CPSI_ERROR after service loss");
     if (statusText) CoTaskMemFree(statusText);
 
+    // Test 8: Clicking PFI_REQUEST_LINK while prerequisites are NOT ready MUST NOT deadlock (H4 regression)
+    mockIpc->nextStatus.readyForLiveAuth = false;
+    mockIpc->nextStatus.blockingReason = L"Smartphone offline";
+    concreteCred->RefreshServiceStatus();
+    Require(SUCCEEDED(baseCred->CommandLinkClicked(PFI_REQUEST_LINK)),
+        "Clicking Request Fingerprint while unready completes without mutex deadlock");
+    Require(ReadFieldString(baseCred, PFI_AUTH_RESULT).find(L"prerequisites not satisfied") != std::wstring::npos,
+        "Reports fail-closed prerequisite message when clicked while unready");
+
+    // Test 9: JSON \uXXXX Unicode escape decoding (M9 regression)
+    std::wstring decoded = NamedPipeIpcTransport::ExtractJsonStringForTesting(
+        "{\"verificationMessage\":\"PhoneKey authorization verified \\u2014 Windows remains locked \\u2022 OK\"}",
+        "verificationMessage");
+    Require(decoded == L"PhoneKey authorization verified \u2014 Windows remains locked \u2022 OK",
+        "Decodes JSON \\u2014 em-dash and \\u2022 bullet Unicode escapes accurately");
+
+    // Test 10: COM DLL object reference counting tracks PhoneKeyProvider and PhoneKeyCredential lifetimes (M9 regression)
+    Require(g_dllRefCount.load() >= 2, "g_dllRefCount tracks active provider and credential COM objects");
+
     cred2->Release();
     baseCred->Release();
     userArray->Release();
     provider->Release();
+    Require(g_dllRefCount.load() == 0, "g_dllRefCount returns cleanly to 0 after all COM objects release");
     CoUninitialize();
 
     std::cout << "ALL " << g_passed << " NATIVE C++ CREDENTIAL PROVIDER PROTOTYPE ASSERTIONS PASSED!\n";

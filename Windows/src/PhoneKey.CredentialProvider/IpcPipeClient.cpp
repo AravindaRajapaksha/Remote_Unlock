@@ -85,6 +85,49 @@ namespace phonekey::cp
             }
         }
 
+        bool TryParseHex4(const std::string& s, size_t offset, uint16_t& outValue)
+        {
+            if (offset + 4 > s.size()) return false;
+            uint16_t val = 0;
+            for (size_t i = 0; i < 4; ++i)
+            {
+                char ch = s[offset + i];
+                val <<= 4;
+                if (ch >= '0' && ch <= '9') val |= static_cast<uint16_t>(ch - '0');
+                else if (ch >= 'a' && ch <= 'f') val |= static_cast<uint16_t>(ch - 'a' + 10);
+                else if (ch >= 'A' && ch <= 'F') val |= static_cast<uint16_t>(ch - 'A' + 10);
+                else return false;
+            }
+            outValue = val;
+            return true;
+        }
+
+        void AppendUtf8CodePoint(std::string& out, uint32_t cp)
+        {
+            if (cp <= 0x7F)
+            {
+                out.push_back(static_cast<char>(cp));
+            }
+            else if (cp <= 0x7FF)
+            {
+                out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
+                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+            else if (cp <= 0xFFFF)
+            {
+                out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+            else if (cp <= 0x10FFFF)
+            {
+                out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+        }
+
         std::wstring ExtractJsonString(const std::string& json, const std::string& key)
         {
             std::string needle = "\"" + key + "\":";
@@ -106,9 +149,34 @@ namespace phonekey::cp
                     {
                     case '\"': raw += '\"'; break;
                     case '\\': raw += '\\'; break;
+                    case '/': raw += '/'; break;
+                    case 'b': raw += '\b'; break;
+                    case 'f': raw += '\f'; break;
                     case 'n': raw += '\n'; break;
                     case 'r': raw += '\r'; break;
                     case 't': raw += '\t'; break;
+                    case 'u':
+                    {
+                        uint16_t u1 = 0;
+                        if (TryParseHex4(json, pos, u1))
+                        {
+                            pos += 4;
+                            uint32_t codePoint = u1;
+                            if (u1 >= 0xD800 && u1 <= 0xDBFF && pos + 6 <= json.size() &&
+                                json[pos] == '\\' && json[pos + 1] == 'u')
+                            {
+                                uint16_t u2 = 0;
+                                if (TryParseHex4(json, pos + 2, u2) && u2 >= 0xDC00 && u2 <= 0xDFFF)
+                                {
+                                    pos += 6;
+                                    codePoint = 0x10000 + (((static_cast<uint32_t>(u1) - 0xD800) << 10) |
+                                                           (static_cast<uint32_t>(u2) - 0xDC00));
+                                }
+                            }
+                            AppendUtf8CodePoint(raw, codePoint);
+                        }
+                        break;
+                    }
                     default: raw += esc; break;
                     }
                 }
@@ -172,6 +240,11 @@ namespace phonekey::cp
         return out;
     }
 
+    std::wstring NamedPipeIpcTransport::ExtractJsonStringForTesting(const std::string& json, const std::string& key)
+    {
+        return ExtractJsonString(json, key);
+    }
+
     bool NamedPipeIpcTransport::SendJsonLine(const std::string& requestJson, std::string& responseJson, std::wstring& errorOut)
     {
         if (!WaitNamedPipeW(_pipePath.c_str(), _timeoutMs))
@@ -186,7 +259,7 @@ namespace phonekey::cp
             0,
             nullptr,
             OPEN_EXISTING,
-            SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION,
             nullptr);
 
         if (hPipe == INVALID_HANDLE_VALUE)
@@ -195,29 +268,84 @@ namespace phonekey::cp
             return false;
         }
 
+        HANDLE hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (hEvent == nullptr)
+        {
+            CloseHandle(hPipe);
+            errorOut = L"Unable to create IPC I/O event handle.";
+            return false;
+        }
+
+        const ULONGLONG deadlineMs = GetTickCount64() + _timeoutMs;
+        auto waitOverlapped = [&](OVERLAPPED& ov, DWORD& bytesTransferred) -> bool
+        {
+            ULONGLONG now = GetTickCount64();
+            DWORD remaining = (now < deadlineMs) ? static_cast<DWORD>(deadlineMs - now) : 0;
+            DWORD waitRes = WaitForSingleObject(hEvent, remaining);
+            if (waitRes != WAIT_OBJECT_0)
+            {
+                CancelIoEx(hPipe, &ov);
+                return false;
+            }
+            return GetOverlappedResult(hPipe, &ov, &bytesTransferred, FALSE) != FALSE;
+        };
+
         std::string payload = requestJson + "\n";
+        OVERLAPPED writeOv = {};
+        writeOv.hEvent = hEvent;
+        ResetEvent(hEvent);
         DWORD bytesWritten = 0;
         BOOL writeOk = WriteFile(
             hPipe,
             payload.data(),
             static_cast<DWORD>(payload.size()),
             &bytesWritten,
-            nullptr);
+            &writeOv);
+
+        if (!writeOk)
+        {
+            if (GetLastError() == ERROR_IO_PENDING)
+            {
+                writeOk = waitOverlapped(writeOv, bytesWritten) ? TRUE : FALSE;
+            }
+        }
 
         if (!writeOk || bytesWritten != payload.size())
         {
+            CloseHandle(hEvent);
             CloseHandle(hPipe);
-            errorOut = L"Failed to transmit IPC request to PhoneKey Background Service.";
+            errorOut = L"Timed out or failed to transmit IPC request to PhoneKey Background Service.";
             return false;
         }
 
         std::string accum;
         accum.reserve(1024);
         char chunk[512];
-        DWORD bytesRead = 0;
+        bool timedOut = false;
         while (accum.size() < kMaxIpcResponseBytes)
         {
-            BOOL readOk = ReadFile(hPipe, chunk, sizeof(chunk), &bytesRead, nullptr);
+            OVERLAPPED readOv = {};
+            readOv.hEvent = hEvent;
+            ResetEvent(hEvent);
+            DWORD bytesRead = 0;
+            BOOL readOk = ReadFile(hPipe, chunk, sizeof(chunk), &bytesRead, &readOv);
+            if (!readOk)
+            {
+                DWORD err = GetLastError();
+                if (err == ERROR_IO_PENDING)
+                {
+                    if (!waitOverlapped(readOv, bytesRead))
+                    {
+                        timedOut = true;
+                        break;
+                    }
+                    readOk = TRUE;
+                }
+                else
+                {
+                    break;
+                }
+            }
             if (!readOk || bytesRead == 0)
             {
                 break;
@@ -229,7 +357,14 @@ namespace phonekey::cp
             }
         }
 
+        CloseHandle(hEvent);
         CloseHandle(hPipe);
+
+        if (timedOut)
+        {
+            errorOut = L"PhoneKey Background Service timed out responding over local IPC.";
+            return false;
+        }
 
         if (accum.empty())
         {

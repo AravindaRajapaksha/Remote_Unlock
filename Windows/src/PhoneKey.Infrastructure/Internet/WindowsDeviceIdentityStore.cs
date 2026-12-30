@@ -79,7 +79,7 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
         await _gate.WaitAsync(cancellationToken);
         try
         {
-            var meta = await LoadMetadataLockedAsync(cancellationToken);
+            var meta = await LoadMetadataLockedAsync(cancellationToken, throwOnCorruption: false);
             if (meta is null)
             {
                 return null;
@@ -117,7 +117,7 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
         await _gate.WaitAsync(cancellationToken);
         try
         {
-            var existing = await LoadMetadataLockedAsync(cancellationToken);
+            var existing = await LoadMetadataLockedAsync(cancellationToken, throwOnCorruption: true);
             if (existing is not null)
             {
                 if (VerifyPrivateKeyExistsLocked(existing))
@@ -485,7 +485,9 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
         return id;
     }
 
-    private async Task<StoredIdentityMetadata?> LoadMetadataLockedAsync(CancellationToken ct)
+    private async Task<StoredIdentityMetadata?> LoadMetadataLockedAsync(
+        CancellationToken ct,
+        bool throwOnCorruption = false)
     {
         if (!File.Exists(_paths.WindowsIdentityMetadataFilePath))
         {
@@ -501,13 +503,30 @@ public sealed class WindowsDeviceIdentityStore : IWindowsDeviceIdentityStore
                 string.IsNullOrWhiteSpace(meta.PublicKeySpkiBase64) ||
                 string.IsNullOrWhiteSpace(meta.PublicKeyFingerprint))
             {
+                if (throwOnCorruption)
+                {
+                    throw new InvalidOperationException(
+                        $"Existing Windows identity metadata file '{_paths.WindowsIdentityMetadataFilePath}' is corrupted or incomplete. " +
+                        "Refusing to silently replace the Windows cryptographic identity (fail-closed).");
+                }
                 return null;
             }
             return meta;
         }
+        catch (InvalidOperationException) when (throwOnCorruption)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger?.LogWarning(ex, "Unable to parse Windows identity metadata file.");
+            if (throwOnCorruption)
+            {
+                throw new InvalidOperationException(
+                    $"Existing Windows identity metadata file '{_paths.WindowsIdentityMetadataFilePath}' could not be parsed ({ex.Message}). " +
+                    "Refusing to silently replace the Windows cryptographic identity (fail-closed).",
+                    ex);
+            }
             return null;
         }
     }

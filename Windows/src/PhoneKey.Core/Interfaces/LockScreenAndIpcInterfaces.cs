@@ -112,6 +112,49 @@ public interface IDesktopServiceBridge : IDisposable
         string? pairingId = null,
         CancellationToken cancellationToken = default)
         => throw new NotSupportedException("Pairing IPC is not implemented on this bridge.");
+
+    Task<IpcDevicesPayload?> GetDevicesSnapshotAsync(CancellationToken cancellationToken = default)
+        => Task.FromResult<IpcDevicesPayload?>(null);
+
+    Task<IpcDevicesPayload> RenameDeviceAsync(
+        string deviceId,
+        string newDisplayName,
+        CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Device management IPC is not implemented on this bridge.");
+
+    Task<IpcDevicesPayload> SetDeviceEnabledAsync(
+        string deviceId,
+        bool enabled,
+        CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Device management IPC is not implemented on this bridge.");
+
+    Task<IpcDevicesPayload> RevokeAndRemoveDeviceAsync(
+        string deviceId,
+        CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Device management IPC is not implemented on this bridge.");
+
+    Task<IpcDevicesPayload> SelectPrimaryDeviceAsync(
+        string deviceId,
+        CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Device management IPC is not implemented on this bridge.");
+
+    Task<IReadOnlyList<ActivityLogEntry>?> GetActivityHistoryAsync(
+        int maxCount = 200,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult<IReadOnlyList<ActivityLogEntry>?>(null);
+
+    Task ClearActivityHistoryAsync(CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Activity history IPC is not implemented on this bridge.");
+
+    Task<AppSettings?> GetSettingsAsync(CancellationToken cancellationToken = default)
+        => Task.FromResult<AppSettings?>(null);
+
+    Task<AppSettings> UpdateSettingsAsync(
+        AppSettings settings,
+        bool clearPinnedLocalServer = false,
+        string? pendingEnrollmentToken = null,
+        CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Settings IPC is not implemented on this bridge.");
 }
 
 /// <summary>

@@ -110,10 +110,11 @@ export class DeviceService {
       );
     }
 
-    // 5. Reject replayed registration nonces before touching database
-    this.enrollmentTokens.assertFreshRegistrationNonce(input.nonceBase64);
+    // 5. Read-only check for replayed authorized registration nonces (never inserts before authz!)
+    this.enrollmentTokens.assertNotReplayedRegistrationNonce(input.nonceBase64);
 
-    // 6. Check existing device / owner state and enforce production enrollment authorization
+    // 6. Check existing device / owner state and enforce enrollment authorization BEFORE recording nonces
+    //    (prevents unauthenticated attackers from flooding the registration nonce cache).
     const existingById = await this.prisma.device.findUnique({
       where: { deviceId: input.deviceId },
     });
@@ -126,13 +127,16 @@ export class DeviceService {
       select: { id: true },
     });
 
-    await this.enrollmentTokens.authorizeRegistration({
+    const authz = await this.enrollmentTokens.authorizeRegistration({
       ownerKey: input.ownerKey,
       deviceId: input.deviceId,
       deviceType: input.deviceType,
       enrollmentTokenHeader,
       existingOwnerId: existingOwner?.id ?? null,
     });
+
+    // 7. Record nonce after authorization passes
+    this.enrollmentTokens.assertFreshRegistrationNonce(input.nonceBase64);
 
     const created = await this.prisma.$transaction(async (tx) => {
       const owner = await tx.owner.upsert({
@@ -155,6 +159,12 @@ export class DeviceService {
           'DUPLICATE_PUBLIC_KEY',
           'A device with this public key fingerprint is already registered under this owner.',
         );
+      }
+
+      // Consume single-use owner enrollment token atomically inside the same transaction
+      // so failed device creation (e.g., duplicate public key) never burns the token.
+      if (authz.mode === 'owner_token' && authz.tokenRowId) {
+        await this.enrollmentTokens.consumeOwnerTokenInTx(tx, authz.tokenRowId, input.deviceId);
       }
 
       const device = await tx.device.create({
@@ -230,7 +240,20 @@ export class DeviceService {
       },
     });
 
-    return devices.map((d) => {
+    const isSharedOpenLocalWifi =
+      this.config.DEPLOYMENT_MODE === 'local_wifi' && !this.config.REGISTRATION_ENROLLMENT_SECRET;
+
+    const visibleDevices = isSharedOpenLocalWifi
+      ? devices.filter((d) => {
+          if (d.id === context.device.id) return true;
+          return (
+            d.windowsLinks.some((l) => l.androidDevice.deviceId === context.device.deviceId) ||
+            d.androidLinks.some((l) => l.windowsDevice.deviceId === context.device.deviceId)
+          );
+        })
+      : devices;
+
+    return visibleDevices.map((d) => {
       const wsSession =
         d.deviceType === 'WINDOWS' && getWindowsSessionStateFn
           ? getWindowsSessionStateFn(d.deviceId)
@@ -274,6 +297,7 @@ export class DeviceService {
     if (target.ownerId !== context.owner.id) {
       throw forbidden('OWNERSHIP_MISMATCH', 'You do not have permission to manage this device.');
     }
+    await this.assertCrossDeviceManagementAllowed(context, target.id);
     if (target.revokedAt) {
       throw forbidden('DEVICE_REVOKED', 'Revoked devices cannot be modified.');
     }
@@ -324,6 +348,7 @@ export class DeviceService {
     if (target.ownerId !== context.owner.id) {
       throw forbidden('OWNERSHIP_MISMATCH', 'You do not have permission to revoke this device.');
     }
+    await this.assertCrossDeviceManagementAllowed(context, target.id);
 
     const now = new Date();
     const effectiveReason = reason ?? 'Revoked by device owner';
@@ -399,5 +424,41 @@ export class DeviceService {
       deviceId: target.deviceId,
       revokedAtUtc: (target.revokedAt ?? now).toISOString(),
     };
+  }
+
+  /**
+   * Defense-in-depth for shared Local Wi-Fi networks when no enrollment secret is configured:
+   * an unpaired LAN device guessing a predictable ownerKey MUST NOT rename, disable, or revoke
+   * another device. Cross-device management requires an explicit active DeviceLink pairing.
+   */
+  private async assertCrossDeviceManagementAllowed(
+    context: AuthenticatedDeviceContext,
+    targetInternalId: string,
+  ): Promise<void> {
+    if (targetInternalId === context.device.id) {
+      return;
+    }
+    if (this.config.DEPLOYMENT_MODE !== 'local_wifi' || this.config.REGISTRATION_ENROLLMENT_SECRET) {
+      return;
+    }
+
+    const activeLink = await this.prisma.deviceLink.findFirst({
+      where: {
+        ownerId: context.owner.id,
+        isActive: true,
+        OR: [
+          { windowsDeviceId: context.device.id, androidDeviceId: targetInternalId },
+          { windowsDeviceId: targetInternalId, androidDeviceId: context.device.id },
+        ],
+      },
+      select: { id: true },
+    });
+
+    if (!activeLink) {
+      throw forbidden(
+        'PAIRING_REQUIRED_FOR_REMOTE_MANAGEMENT',
+        'In open Local Wi-Fi Mode, a device can only manage or revoke itself or an actively paired peer.',
+      );
+    }
   }
 }

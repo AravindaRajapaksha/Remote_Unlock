@@ -39,12 +39,24 @@ public sealed class PhoneKeyWindowsServiceLifetime : WindowsServiceLifetime
     {
         base.OnSessionChange(changeDescription);
 
+        // ConsoleConnect can occur while the Windows sign-in/lock screen is still active
+        // (e.g., Fast User Switching or monitor/console reconnect). Query authoritative WTS state
+        // rather than blindly marking the session Unlocked.
+        if (changeDescription.Reason == SessionChangeReason.ConsoleConnect)
+        {
+            var refreshed = _sessionMonitor.RefreshNow();
+            _logger.LogInformation(
+                "Windows SCM OnSessionChange received: Reason=ConsoleConnect, SessionId={SessionId} -> refreshed WTS state {State}.",
+                changeDescription.SessionId,
+                refreshed.State);
+            return;
+        }
+
         WindowsSessionLockState? mapped = changeDescription.Reason switch
         {
             SessionChangeReason.SessionLock => WindowsSessionLockState.Locked,
             SessionChangeReason.SessionUnlock => WindowsSessionLockState.Unlocked,
             SessionChangeReason.SessionLogon => WindowsSessionLockState.Unlocked,
-            SessionChangeReason.ConsoleConnect => WindowsSessionLockState.Unlocked,
             SessionChangeReason.ConsoleDisconnect => WindowsSessionLockState.Disconnected,
             SessionChangeReason.SessionLogoff => WindowsSessionLockState.Disconnected,
             _ => null

@@ -124,8 +124,9 @@ function Invoke-NativeExe {
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
     $proc = [System.Diagnostics.Process]::Start($psi)
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
     $stdout = $proc.StandardOutput.ReadToEnd()
-    $stderr = $proc.StandardError.ReadToEnd()
+    $stderr = $stderrTask.GetAwaiter().GetResult()
     $proc.WaitForExit()
     if ($AllowedExitCodes -notcontains $proc.ExitCode) {
         throw "Command failed (exit=$($proc.ExitCode)): `"$FilePath`" $Arguments`nSTDOUT: $stdout`nSTDERR: $stderr"
@@ -310,6 +311,18 @@ if ($PSCmdlet.ShouldProcess($ServiceName, "Install hardened Session 0 Windows Se
         try { $null = $p.WaitForExit(3000) } catch {}
     }
 
+    # Stop any running workspace Local Wi-Fi backend before copying SQLite DB so SQLite cleanly
+    # checkpoints WAL (-wal/-shm) into phonekey.db and no duplicate backend competes on port $Port.
+    $stopScript = Join-Path $PSScriptRoot "stop-phonekey.ps1"
+    if ($enableBackendSup -and (Test-Path $stopScript)) {
+        Write-Host "[Install] Stopping workspace Local Wi-Fi backend cleanly before SQLite copy..." -ForegroundColor Cyan
+        try {
+            & $stopScript -Port $Port -KeepDesktop
+        } catch {
+            Write-Warning "[Install] Non-fatal warning stopping workspace backend: $($_.Exception.Message)"
+        }
+    }
+
     # 2. Deploy immutable runtime binaries, backend bundle, and scripts into %ProgramFiles%\NuranovaSolutions\PhoneKey
     Write-Host "[Install] Deploying immutable runtime to $InstallRoot..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null
@@ -323,6 +336,8 @@ if ($PSCmdlet.ShouldProcess($ServiceName, "Install hardened Session 0 Windows Se
         "stop-phonekey-service.ps1",
         "rollback-phonekey-service.ps1",
         "uninstall-phonekey-service.ps1",
+        "start-phonekey-wifi.ps1",
+        "stop-phonekey.ps1",
         "phonekey-diagnostics.ps1",
         "android-common.ps1"
     )
@@ -349,11 +364,16 @@ if ($PSCmdlet.ShouldProcess($ServiceName, "Install hardened Session 0 Windows Se
     }
 
     # 3. Register Windows Service under passwordless Virtual Service Account NT SERVICE\PhoneKeyBackgroundService
+    #    Wrap Steps 3-7 in transactional rollback so any ACL or migration failure never leaves
+    #    a half-configured SCM service behind.
+    $scmCreated = $false
+    try {
     Write-Host "[Install] Registering $ServiceName in Windows SCM..." -ForegroundColor Cyan
     $scStart = if ($StartupType -eq "Automatic") { "auto" } else { "demand" }
     $escapedBinPath = "\`"$installedServiceExe\`" --data-dir \`"$ServiceDataDirectory\`""
     $createArgs = "create $ServiceName binPath= `"$escapedBinPath`" DisplayName= `"$DisplayName`" start= $scStart obj= `"$ServiceAccount`" depend= Tcpip/Dnscache"
     $null = Invoke-NativeExe -FilePath $scExe -Arguments $createArgs
+    $scmCreated = $true
     $null = Invoke-NativeExe -FilePath $scExe -Arguments "description $ServiceName `"$Description`""
     $null = Invoke-NativeExe -FilePath $scExe -Arguments "sidtype $ServiceName unrestricted"
     $null = Invoke-NativeExe -FilePath $scExe -Arguments "failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/30000"
@@ -376,6 +396,7 @@ if ($PSCmdlet.ShouldProcess($ServiceName, "Install hardened Session 0 Windows Se
     }
 
     # 4. Apply strict least-privilege NTFS ACLs BEFORE writing sensitive service data (zero TOCTOU window)
+    #    Use locale-neutral well-known SIDs (*S-1-5-18 SYSTEM, *S-1-5-32-544 Administrators, *S-1-5-32-545 Users).
     Write-Host "[Install] Applying non-inherited NTFS ACLs to Program Files & ProgramData..." -ForegroundColor Cyan
 
     function Reset-ChildInheritanceIfNonEmpty {
@@ -386,7 +407,7 @@ if ($PSCmdlet.ShouldProcess($ServiceName, "Install hardened Session 0 Windows Se
     }
 
     # 4a. Immutable runtime root (%ProgramFiles%\NuranovaSolutions\PhoneKey): Admin/SYSTEM Full, Service & Users Read+Execute ONLY
-    $null = Invoke-NativeExe -FilePath $icaclsExe -Arguments "`"$InstallRoot`" /inheritance:r /grant:r `"NT AUTHORITY\SYSTEM:(OI)(CI)F`" /grant:r `"BUILTIN\Administrators:(OI)(CI)F`" /grant:r `"${ServiceAccount}:(OI)(CI)RX`" /grant:r `"BUILTIN\Users:(OI)(CI)RX`""
+    $null = Invoke-NativeExe -FilePath $icaclsExe -Arguments "`"$InstallRoot`" /inheritance:r /grant:r `"*S-1-5-18:(OI)(CI)F`" /grant:r `"*S-1-5-32-544:(OI)(CI)F`" /grant:r `"${ServiceAccount}:(OI)(CI)RX`" /grant:r `"*S-1-5-32-545:(OI)(CI)RX`""
     Reset-ChildInheritanceIfNonEmpty -TargetDirectory $InstallRoot
 
     # 4b. Service data directory (%ProgramData%\NuranovaSolutions\PhoneKey): SYSTEM, Administrators, and Virtual Service Account ONLY
@@ -394,12 +415,12 @@ if ($PSCmdlet.ShouldProcess($ServiceName, "Install hardened Session 0 Windows Se
     New-Item -ItemType Directory -Path $serviceBackendTlsDir -Force | Out-Null
     New-Item -ItemType Directory -Path $serviceBackendPrismaDir -Force | Out-Null
     New-Item -ItemType Directory -Path $serviceLogsDir -Force | Out-Null
-    $null = Invoke-NativeExe -FilePath $icaclsExe -Arguments "`"$ServiceDataDirectory`" /inheritance:r /grant:r `"NT AUTHORITY\SYSTEM:(OI)(CI)F`" /grant:r `"BUILTIN\Administrators:(OI)(CI)F`" /grant:r `"${ServiceAccount}:(OI)(CI)F`""
+    $null = Invoke-NativeExe -FilePath $icaclsExe -Arguments "`"$ServiceDataDirectory`" /inheritance:r /grant:r `"*S-1-5-18:(OI)(CI)F`" /grant:r `"*S-1-5-32-544:(OI)(CI)F`" /grant:r `"${ServiceAccount}:(OI)(CI)F`""
     Reset-ChildInheritanceIfNonEmpty -TargetDirectory $ServiceDataDirectory
 
     # 4c. Public read-only TLS info mirror (%ProgramData%\NuranovaSolutions\PhoneKeyPublic): Service Modify, Owner Read-Only
     New-Item -ItemType Directory -Path $PublicTlsInfoDirectory -Force | Out-Null
-    $null = Invoke-NativeExe -FilePath $icaclsExe -Arguments "`"$PublicTlsInfoDirectory`" /inheritance:r /grant:r `"NT AUTHORITY\SYSTEM:(OI)(CI)F`" /grant:r `"BUILTIN\Administrators:(OI)(CI)F`" /grant:r `"${ServiceAccount}:(OI)(CI)M`" /grant:r `"*${ownerSid}:(OI)(CI)R`""
+    $null = Invoke-NativeExe -FilePath $icaclsExe -Arguments "`"$PublicTlsInfoDirectory`" /inheritance:r /grant:r `"*S-1-5-18:(OI)(CI)F`" /grant:r `"*S-1-5-32-544:(OI)(CI)F`" /grant:r `"${ServiceAccount}:(OI)(CI)M`" /grant:r `"*${ownerSid}:(OI)(CI)R`""
     Reset-ChildInheritanceIfNonEmpty -TargetDirectory $PublicTlsInfoDirectory
 
     # 5. Non-destructively seed isolated backend SQLite DB & Local TLS identity in ProgramData (preserving existing service state on restore)
@@ -419,8 +440,14 @@ if ($PSCmdlet.ShouldProcess($ServiceName, "Install hardened Session 0 Windows Se
         $workspaceDbFile = Join-Path $ServerDir "prisma\phonekey.db"
         if (-not (Test-Path $serviceDbPath)) {
             if (Test-Path $workspaceDbFile) {
-                Write-Host "[Install] Non-destructively copying existing SQLite database into ProgramData\backend\prisma\phonekey.db..." -ForegroundColor Cyan
+                Write-Host "[Install] Non-destructively copying existing SQLite database (including WAL/SHM sidecars if present) into ProgramData\backend\prisma..." -ForegroundColor Cyan
                 Copy-Item -Path $workspaceDbFile -Destination $serviceDbPath -Force
+                foreach ($walSuffix in @("-wal", "-shm")) {
+                    $srcSidecar = $workspaceDbFile + $walSuffix
+                    if (Test-Path $srcSidecar) {
+                        Copy-Item -Path $srcSidecar -Destination ($serviceDbPath + $walSuffix) -Force
+                    }
+                }
             } else {
                 Write-Host "[Install] Initializing fresh SQLite database schema at $serviceDbPath..." -ForegroundColor Cyan
                 $prismaEntry = Join-Path $installedServerDir "node_modules\prisma\build\index.js"
@@ -461,8 +488,7 @@ if ($PSCmdlet.ShouldProcess($ServiceName, "Install hardened Session 0 Windows Se
     }
     & $installedCliExe @migArgs
     if ($LASTEXITCODE -ne 0) {
-        Write-Error "Non-destructive migration failed (exit=$LASTEXITCODE). Aborting service activation."
-        exit 1
+        throw "Non-destructive migration failed (exit=$LASTEXITCODE). Rolling back SCM service registration."
     }
 
     # Re-apply child inheritance cleanly after migration writes so every file strictly inherits hardened DACLs
@@ -498,5 +524,12 @@ if ($PSCmdlet.ShouldProcess($ServiceName, "Install hardened Session 0 Windows Se
         Write-Host "  Start with:    .\scripts\start-phonekey-service.ps1" -ForegroundColor Cyan
         Write-Host "  Status with:   .\scripts\status-phonekey-service.ps1" -ForegroundColor Cyan
         Write-Host "  Rollback with: .\scripts\rollback-phonekey-service.ps1" -ForegroundColor Cyan
+    }
+    } catch {
+        if ($scmCreated) {
+            Write-Warning "[Install] Rolling back partial SCM registration for $ServiceName due to error: $($_.Exception.Message)"
+            try { $null = Invoke-NativeExe -FilePath $scExe -Arguments "delete $ServiceName" -AllowedExitCodes @(0, 1060, 1072) } catch {}
+        }
+        throw
     }
 }

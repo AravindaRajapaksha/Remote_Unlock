@@ -99,6 +99,7 @@ namespace phonekey::cp
             const std::wstring& cancelReason) override;
 
         static std::wstring GenerateSessionBindingNonceHex();
+        static std::wstring ExtractJsonStringForTesting(const std::string& json, const std::string& key);
 
     private:
         bool SendJsonLine(const std::string& requestJson, std::string& responseJson, std::wstring& errorOut);

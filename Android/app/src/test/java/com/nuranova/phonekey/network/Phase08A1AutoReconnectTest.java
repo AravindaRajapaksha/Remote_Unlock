@@ -749,6 +749,120 @@ public final class Phase08A1AutoReconnectTest {
     }
 
     // -------------------------------------------------------------------------
+    // 19. applyDiscoveredPinnedIpUpdate preserves registration & reconnects automatically
+    // -------------------------------------------------------------------------
+    @Test
+    public void test19_applyDiscoveredPinnedIpUpdate_preservesRegistrationAndAutoReconnects() throws Exception {
+        TlsFixture tls = createTlsFixture();
+        RelayBackendStub newIpBackend = startLocalWifiBackend(tls, "srv_dhcp_pinned");
+        FakeNetworkMonitor net = new FakeNetworkMonitor(true, true, null);
+
+        String oldUrl = "https://127.0.0.1:19443";
+        TestHarness h = createHarness(
+                oldUrl,
+                tls.identity("srv_dhcp_pinned", oldUrl),
+                net,
+                true,
+                false,
+                false
+        );
+
+        // Bind existing valid session to the same pinned server at new IP so reconnect succeeds
+        long exp = System.currentTimeMillis() + 10 * 60_000L;
+        h.sessionStore.save(new DeviceSession(
+                "sess_dhcp_1",
+                "pks_dhcp_preserved_token_123456",
+                exp,
+                IsoTimestampParser.formatUtcIso(exp),
+                newIpBackend.baseUrl
+        ));
+
+        DiscoveredLocalServer moved = new DiscoveredLocalServer(
+                "srv_dhcp_pinned",
+                "RUSALA_SM02",
+                "127.0.0.1",
+                newIpBackend.port,
+                newIpBackend.baseUrl,
+                tls.spkiPin.substring(0, 23),
+                "UDP",
+                true,
+                true
+        );
+        h.manager.applyDiscoveredPinnedIpUpdate(moved);
+
+        assertTrue("Registration MUST be preserved for the new DHCP URL of the same pinned server",
+                waitUntil(5000, () -> h.identityManager.isRegisteredForServer(newIpBackend.baseUrl)));
+        assertFalse("Manual disconnect flag MUST remain false after pinned IP update",
+                h.settingsRepository.isManuallyDisconnected());
+        assertTrue("Client MUST reconnect automatically to the new pinned LAN IP",
+                waitUntil(5000, () -> h.manager.getCurrentConnectionSnapshot().webSocketAuthenticated));
+    }
+
+    // -------------------------------------------------------------------------
+    // 20. Stale authSessionId terminal events MUST NOT cancel a newer active challenge
+    // -------------------------------------------------------------------------
+    @Test
+    public void test20_staleAuthSessionEvents_doNotCancelActiveChallenge() throws Exception {
+        TlsFixture tls = createTlsFixture();
+        RelayBackendStub backend = startLocalWifiBackend(tls, "srv_auth_match");
+        FakeNetworkMonitor net = new FakeNetworkMonitor(true, true, null);
+
+        TestHarness h = createHarness(
+                backend.baseUrl,
+                tls.identity("srv_auth_match", backend.baseUrl),
+                net,
+                true,
+                false,
+                false
+        );
+        h.trustedComputerStore.pinApprovedComputer(new com.nuranova.phonekey.model.PairedComputer(
+                "win_pc_01",
+                "RUSALA_SM02",
+                "AA:BB:CC:DD",
+                true,
+                false,
+                true,
+                true,
+                IsoTimestampParser.formatUtcIso(System.currentTimeMillis()),
+                IsoTimestampParser.formatUtcIso(System.currentTimeMillis())
+        ));
+        h.manager.setAppInForeground(false);
+
+        long now = System.currentTimeMillis();
+        com.nuranova.phonekey.model.AuthChallenge active = new com.nuranova.phonekey.model.AuthChallenge(
+                "auth_active_999",
+                "corr_active_999",
+                1,
+                "chk_active_999",
+                Base64Compat.encode(new byte[32]),
+                "win_pc_01",
+                "and_test0001",
+                "WORKSTATION_UNLOCK",
+                IsoTimestampParser.formatUtcIso(now),
+                now,
+                IsoTimestampParser.formatUtcIso(now + 60_000L),
+                now + 60_000L
+        );
+        h.manager.onAuthChallengeReceived(active);
+        assertEquals(com.nuranova.phonekey.model.RemoteAuthState.FINGERPRINT_REQUIRED,
+                h.manager.getCurrentRemoteAuthSnapshot().state);
+
+        // Stale events for an unrelated older authSessionId MUST be ignored!
+        h.manager.onAuthCancelled("auth_stale_111", "Old cancel");
+        h.manager.onAuthExpired("auth_stale_111", "Old expiry");
+        h.manager.onAuthVerificationResult("auth_stale_111", false, "Expired", "Old failure");
+
+        assertEquals("Active challenge must remain FINGERPRINT_REQUIRED after stale events",
+                com.nuranova.phonekey.model.RemoteAuthState.FINGERPRINT_REQUIRED,
+                h.manager.getCurrentRemoteAuthSnapshot().state);
+
+        // Matching authSessionId terminates cleanly
+        h.manager.onAuthCancelled("auth_active_999", "Cancelled by Windows");
+        assertEquals(com.nuranova.phonekey.model.RemoteAuthState.AUTHENTICATION_CANCELLED,
+                h.manager.getCurrentRemoteAuthSnapshot().state);
+    }
+
+    // -------------------------------------------------------------------------
     // Test Harness & Fake Network / Backend Stubs
     // -------------------------------------------------------------------------
 

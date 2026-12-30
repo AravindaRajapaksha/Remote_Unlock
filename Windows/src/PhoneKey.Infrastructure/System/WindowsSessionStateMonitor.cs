@@ -195,7 +195,12 @@ public sealed class WindowsSessionStateMonitor : IWindowsSessionStateMonitor
         {
             if (_authoritativeEventOverride == WindowsSessionLockState.Locked)
             {
-                if (next.State == WindowsSessionLockState.Disconnected)
+                bool consoleSwitchedToDifferentSession =
+                    _authoritativeEventSessionId.HasValue &&
+                    next.ActiveConsoleSessionId.HasValue &&
+                    next.ActiveConsoleSessionId.Value != _authoritativeEventSessionId.Value;
+
+                if (next.State == WindowsSessionLockState.Disconnected || consoleSwitchedToDifferentSession)
                 {
                     _authoritativeEventOverride = null;
                     _authoritativeEventSessionId = null;

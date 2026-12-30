@@ -281,6 +281,46 @@ describe('Phase 08B Locked Windows Communication Relay', () => {
     const dupErr = await dupErrP;
     expect((dupErr.payload as { code: string }).code).toBe('CONFLICTING_AUTH_SESSION');
 
+    // Windows issues single-use AUTH_CHALLENGE -> Android returns signed AUTH_RESPONSE -> Windows verifies
+    const now = new Date();
+    const challenge = {
+      protocolVersion: 1,
+      challengeId: 'chk_08b_locked_01',
+      nonceBase64: crypto.randomBytes(32).toString('base64'),
+      laptopDeviceId: 'win_08b_01',
+      smartphoneDeviceId: 'and_08b_01',
+      purpose: 'WORKSTATION_UNLOCK',
+      issuedAtUtc: now.toISOString(),
+      expiresAtUtc: new Date(now.getTime() + 60_000).toISOString(),
+    };
+    const chP = waitForMsg(andWs, (m) => m.type === 'AUTH_CHALLENGE');
+    winWs.send(JSON.stringify({
+      protocolVersion: 1,
+      correlationId: 'and_req_1',
+      type: 'AUTH_CHALLENGE',
+      payload: { authSessionId, challenge },
+    }));
+    await chP;
+
+    const respP = waitForMsg(winWs, (m) => m.type === 'AUTH_RESPONSE');
+    andWs.send(JSON.stringify({
+      protocolVersion: 1,
+      correlationId: 'and_req_1',
+      type: 'AUTH_RESPONSE',
+      payload: {
+        authSessionId,
+        response: {
+          protocolVersion: 1,
+          challengeId: challenge.challengeId,
+          smartphoneDeviceId: 'and_08b_01',
+          signatureAlgorithm: PROTOCOL_CONSTANTS.SUPPORTED_SIGNATURE_ALGORITHM,
+          signatureBase64: crypto.randomBytes(64).toString('base64'),
+          respondedAtUtc: new Date().toISOString(),
+        },
+      },
+    }));
+    await respP;
+
     // Windows replies with AUTH_VERIFICATION_RESULT (verified=true, locked message) -> synced to Android
     const verP = waitForMsg(andWs, (m) => m.type === 'AUTH_VERIFICATION_RESULT');
     winWs.send(JSON.stringify({

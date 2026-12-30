@@ -25,6 +25,14 @@ $ErrorActionPreference = "Continue"
 
 . (Join-Path $PSScriptRoot "android-common.ps1")
 
+function Get-SafePropValue {
+    param([object]$Obj, [string]$Name, [object]$Default = "NotSet")
+    if ($null -eq $Obj) { return $Default }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $prop -or $null -eq $prop.Value) { return $Default }
+    return $prop.Value
+}
+
 $repoRoot = Get-PhoneKeyRepoRoot -ScriptDir $PSScriptRoot
 
 Write-Host ""
@@ -42,9 +50,13 @@ $sidValue = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
 $localUser = Get-LocalUser -Name $env:USERNAME -ErrorAction SilentlyContinue
 $principalSource = if ($localUser) { [string]$localUser.PrincipalSource } else { "Unknown" }
 
+$editionId = Get-SafePropValue -Obj $cv -Name "EditionID" -Default "Unknown"
+$displayVer = Get-SafePropValue -Obj $cv -Name "DisplayVersion" -Default "Unknown"
+$ubrVal = Get-SafePropValue -Obj $cv -Name "UBR" -Default "0"
+
 Write-Output ("ComputerName   : {0}" -f $env:COMPUTERNAME)
 Write-Output ("Hardware       : {0} {1}" -f $(if ($cs) { $cs.Manufacturer } else { "Unknown" }), $(if ($cs) { $cs.Model } else { "" }))
-Write-Output ("OS             : {0} (EditionID={1}, DisplayVersion={2}, Build={3}.{4})" -f $(if ($os) { $os.Caption } else { "Windows" }), $cv.EditionID, $cv.DisplayVersion, $(if ($os) { $os.BuildNumber } else { "?" }), $cv.UBR)
+Write-Output ("OS             : {0} (EditionID={1}, DisplayVersion={2}, Build={3}.{4})" -f $(if ($os) { $os.Caption } else { "Windows" }), $editionId, $displayVer, $(if ($os) { $os.BuildNumber } else { "?" }), $ubrVal)
 Write-Output ("User           : {0}\{1} (SID={2}, Source={3})" -f $env:USERDOMAIN, $env:USERNAME, $sidValue, $principalSource)
 Write-Output ("WorkspaceRoot  : {0}" -f $repoRoot)
 
@@ -148,14 +160,17 @@ $dg = Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\Microsoft\Win
 $lsa = Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa" -ErrorAction SilentlyContinue
 $devUnlock = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -ErrorAction SilentlyContinue
 $btDevices = @(Get-PnpDevice -Class Bluetooth -Status OK -ErrorAction SilentlyContinue)
-$hasHypervisor = ($null -ne $cs -and $cs.HypervisorPresent) -or ($null -ne $cpu -and $cpu.VirtualizationFirmwareEnabled)
+$hasHypervisor = ($null -ne $cs -and [bool](Get-SafePropValue -Obj $cs -Name "HypervisorPresent" -Default $false)) -or ($null -ne $cpu -and [bool](Get-SafePropValue -Obj $cpu -Name "VirtualizationFirmwareEnabled" -Default $false))
 $hasConfigCi = $null -ne (Get-Command New-CIPolicy -ErrorAction SilentlyContinue)
+$runAsPpl = Get-SafePropValue -Obj $lsa -Name "RunAsPPL" -Default "NotSet"
+$runAsPplBoot = Get-SafePropValue -Obj $lsa -Name "RunAsPPLBoot" -Default "NotSet"
+$devUnlockVal = Get-SafePropValue -Obj $devUnlock -Name "AllowDevelopmentWithoutDevLicense" -Default "NotSet"
 
 Write-Output ("SmartAppControl: {0}" -f $sacLabel)
-Write-Output ("DeviceGuard    : VBS={0} | UMCI={1} | KMCI/HVCI={2}" -f $(if ($dg) { $dg.VirtualizationBasedSecurityStatus } else { "?" }), $(if ($dg) { $dg.UsermodeCodeIntegrityPolicyEnforcementStatus } else { "?" }), $(if ($dg) { $dg.CodeIntegrityPolicyEnforcementStatus } else { "?" }))
-Write-Output ("LSA Protection : RunAsPPL={0} | RunAsPPLBoot={1}" -f $lsa.RunAsPPL, $lsa.RunAsPPLBoot)
-Write-Output ("Developer Mode : AllowDevelopmentWithoutDevLicense={0}" -f $(if ($devUnlock) { $devUnlock.AllowDevelopmentWithoutDevLicense } else { "NotSet" }))
-Write-Output ("Pro Features   : Edition={0} | VirtualizationReady={1} | AppControlForBusiness={2} | BluetoothDevices={3}" -f $cv.EditionID, $hasHypervisor, $hasConfigCi, $btDevices.Count)
+Write-Output ("DeviceGuard    : VBS={0} | UMCI={1} | KMCI/HVCI={2}" -f $(Get-SafePropValue -Obj $dg -Name "VirtualizationBasedSecurityStatus" -Default "?"), $(Get-SafePropValue -Obj $dg -Name "UsermodeCodeIntegrityPolicyEnforcementStatus" -Default "?"), $(Get-SafePropValue -Obj $dg -Name "CodeIntegrityPolicyEnforcementStatus" -Default "?"))
+Write-Output ("LSA Protection : RunAsPPL={0} | RunAsPPLBoot={1}" -f $runAsPpl, $runAsPplBoot)
+Write-Output ("Developer Mode : AllowDevelopmentWithoutDevLicense={0}" -f $devUnlockVal)
+Write-Output ("Pro Features   : Edition={0} | VirtualizationReady={1} | AppControlForBusiness={2} | BluetoothDevices={3}" -f $editionId, $hasHypervisor, $hasConfigCi, $btDevices.Count)
 
 $protoClsid = "{7E6C5F8B-4B73-4F5A-8B72-5C21D9A8E307}"
 $cpReg = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$protoClsid"

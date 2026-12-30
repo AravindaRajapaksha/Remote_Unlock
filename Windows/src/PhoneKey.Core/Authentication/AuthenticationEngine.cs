@@ -144,6 +144,17 @@ public sealed class AuthenticationEngine : IAuthenticationEngine
         }
 
         var challenge = _challengeManager.CreateChallenge(laptopDeviceId, smartphoneDeviceId, purpose, lifetime);
+        if (_lastRequestPerDevice.Count > 256)
+        {
+            var pruneCutoff = _clock.UtcNow - (cooldown > TimeSpan.FromMinutes(10) ? cooldown : TimeSpan.FromMinutes(10));
+            foreach (var kvp in _lastRequestPerDevice)
+            {
+                if (kvp.Value < pruneCutoff)
+                {
+                    _lastRequestPerDevice.TryRemove(kvp.Key, out _);
+                }
+            }
+        }
         _lastRequestPerDevice[smartphoneDeviceId] = _clock.UtcNow;
 
         lock (_stateLock)

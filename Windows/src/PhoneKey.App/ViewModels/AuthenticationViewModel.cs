@@ -250,17 +250,41 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
 
     public async Task RefreshAsync()
     {
-        var settings = await _settingsStore.LoadAsync();
+        var effective = _serviceBridge.CurrentState;
+        bool isServiceMode = effective.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode;
+
+        var settings = (isServiceMode ? await _serviceBridge.GetSettingsAsync() : null)
+            ?? await _settingsStore.LoadAsync();
         IsSimulatorEnabled = settings.EnableDevelopmentSimulator;
 
-        _lastStoreIntegrityOk = await _deviceStore.VerifyStoreIntegrityAsync();
-        var devices = _lastStoreIntegrityOk ? await _deviceStore.GetAllAsync() : Array.Empty<RegisteredDevice>();
-        var effective = _serviceBridge.CurrentState;
+        IReadOnlyList<RegisteredDevice> devices;
+        string? selectedDeviceId = settings.SelectedRegisteredDeviceId;
+        if (isServiceMode)
+        {
+            var ipcDevices = await _serviceBridge.GetDevicesSnapshotAsync();
+            if (ipcDevices is not null)
+            {
+                _lastStoreIntegrityOk = ipcDevices.StoreIntegrityOk;
+                devices = ipcDevices.PinnedDevices;
+                selectedDeviceId = ipcDevices.SelectedRegisteredDeviceId;
+            }
+            else
+            {
+                _lastStoreIntegrityOk = await _deviceStore.VerifyStoreIntegrityAsync();
+                devices = _lastStoreIntegrityOk ? await _deviceStore.GetAllAsync() : Array.Empty<RegisteredDevice>();
+            }
+        }
+        else
+        {
+            _lastStoreIntegrityOk = await _deviceStore.VerifyStoreIntegrityAsync();
+            devices = _lastStoreIntegrityOk ? await _deviceStore.GetAllAsync() : Array.Empty<RegisteredDevice>();
+        }
+
         var netSnap = effective.ConnectionSnapshot;
 
         var chosen = AuthenticationPrerequisiteEvaluator.SelectBestSmartphone(
             devices,
-            settings.SelectedRegisteredDeviceId,
+            selectedDeviceId,
             netSnap.OnlinePairedSmartphoneIds);
 
         _isSuppressingSelectionSave = true;
@@ -284,7 +308,8 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
         ApplyWorkflowSnapshot(effective.AuthWorkflow);
         UpdateChallengeCountdown();
 
-        var recent = await _activityHistory.GetRecentAsync(50);
+        var recent = (isServiceMode ? await _serviceBridge.GetActivityHistoryAsync(50) : null)
+            ?? await _activityHistory.GetRecentAsync(50);
         AuthHistory.Clear();
         foreach (var e in recent.Where(x => x.Category is ActivityCategory.Authentication or ActivityCategory.Security or ActivityCategory.Simulator))
         {
@@ -381,6 +406,12 @@ public sealed class AuthenticationViewModel : ViewModelBase, IDisposable
     {
         try
         {
+            if (_serviceBridge.CurrentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+            {
+                await _serviceBridge.SelectPrimaryDeviceAsync(deviceId);
+                return;
+            }
+
             var settings = await _settingsStore.LoadAsync();
             if (!string.Equals(settings.SelectedRegisteredDeviceId, deviceId, StringComparison.Ordinal))
             {

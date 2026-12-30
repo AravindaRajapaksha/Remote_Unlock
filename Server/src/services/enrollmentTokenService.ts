@@ -1,5 +1,4 @@
-import crypto from 'node:crypto';
-import type { DeviceType, PrismaClient } from '@prisma/client';
+import type { DeviceType, Prisma, PrismaClient } from '@prisma/client';
 import type { AppConfig } from '../config/env.js';
 import type { AuthenticatedDeviceContext } from '../middleware/authMiddleware.js';
 import {
@@ -19,16 +18,6 @@ export interface IssuedEnrollmentToken {
   expiresAtUtc: string;
 }
 
-interface EnrollmentTokenRow {
-  id: string;
-  tokenId: string;
-  ownerId: string;
-  allowedDeviceType: string | null;
-  expiresAt: string | number | Date;
-  consumedAt: string | number | Date | null;
-  ownerKey: string;
-}
-
 /**
  * Manages production device enrollment authorization and registration nonce replay protection.
  *
@@ -40,10 +29,11 @@ interface EnrollmentTokenRow {
  *      already-authenticated device via `POST /api/v1/owners/enrollment-tokens`, OR
  *   2. The server's high-entropy bootstrap secret (`REGISTRATION_ENROLLMENT_SECRET`) via
  *      the `X-PhoneKey-Enrollment-Token` header (verified in constant time).
- * - Uses parameterized Prisma SQL queries on the `OwnerEnrollmentToken` table so production
- *   migrations stay authoritative and zero SQL injection is possible.
+ * - Uses Prisma ORM on the `OwnerEnrollmentToken` model so timestamps stay consistently
+ *   formatted and single-use consumption runs atomically inside the registration transaction.
  */
 export class EnrollmentTokenService {
+  private static readonly MAX_NONCE_ENTRIES = 10_000;
   private readonly seenRegistrationNonces = new Map<string, number>();
 
   constructor(
@@ -53,20 +43,34 @@ export class EnrollmentTokenService {
   ) {}
 
   /**
-   * Ensures a registration nonce cannot be replayed within the timestamp clock-skew window.
+   * Read-only replay check: throws 400 REPLAYED_REGISTRATION_NONCE if this nonce was already
+   * recorded by a previously authorized registration attempt, without inserting new entries
+   * (prevents unauthenticated cache flooding before authorization succeeds).
+   */
+  assertNotReplayedRegistrationNonce(nonceBase64: string): void {
+    const nowMs = Date.now();
+    const nonceHash = sha256Hex(nonceBase64.trim());
+    const expMs = this.seenRegistrationNonces.get(nonceHash);
+    if (expMs !== undefined && expMs > nowMs) {
+      throw badRequest(
+        'REPLAYED_REGISTRATION_NONCE',
+        'Registration nonce has already been used. Generate a fresh cryptographic nonce.',
+      );
+    }
+  }
+
+  /**
+   * Records a freshly authorized registration nonce with bounded FIFO eviction of oldest entries.
    */
   assertFreshRegistrationNonce(nonceBase64: string): void {
     const nowMs = Date.now();
     const ttlMs = Math.max(this.config.POP_TIMESTAMP_SKEW_SECONDS * 2 * 1000, 60_000);
 
-    // Opportunistically evict expired nonces and enforce bounded memory cap
+    // Opportunistically evict expired nonces first
     for (const [hash, expMs] of this.seenRegistrationNonces) {
       if (expMs <= nowMs) {
         this.seenRegistrationNonces.delete(hash);
       }
-    }
-    if (this.seenRegistrationNonces.size > 10_000) {
-      this.seenRegistrationNonces.clear();
     }
 
     const nonceHash = sha256Hex(nonceBase64.trim());
@@ -76,6 +80,14 @@ export class EnrollmentTokenService {
         'Registration nonce has already been used. Generate a fresh cryptographic nonce.',
       );
     }
+
+    // Evict only the oldest entries if still at capacity (never wipe recent nonces)
+    while (this.seenRegistrationNonces.size >= EnrollmentTokenService.MAX_NONCE_ENTRIES) {
+      const oldestKey = this.seenRegistrationNonces.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.seenRegistrationNonces.delete(oldestKey);
+    }
+
     this.seenRegistrationNonces.set(nonceHash, nowMs + ttlMs);
   }
 
@@ -92,7 +104,6 @@ export class EnrollmentTokenService {
       Math.max(options.expiresInSeconds ?? this.config.ENROLLMENT_TOKEN_TTL_SECONDS, 60),
       900,
     );
-    const id = crypto.randomUUID();
     const tokenId = generatePrefixedId('enr', 10);
     const rawToken = generateOpaqueToken('pke', 32);
     const tokenHash = sha256Hex(rawToken);
@@ -100,15 +111,17 @@ export class EnrollmentTokenService {
     const expiresAt = new Date(now.getTime() + ttlSec * 1000);
     const allowedType = options.allowedDeviceType ?? null;
 
-    await this.prisma.$executeRaw`
-      INSERT INTO "OwnerEnrollmentToken" (
-        "id", "tokenId", "ownerId", "tokenHash", "allowedDeviceType",
-        "createdByDeviceId", "expiresAt", "createdAt"
-      ) VALUES (
-        ${id}, ${tokenId}, ${context.owner.id}, ${tokenHash}, ${allowedType},
-        ${context.device.deviceId}, ${expiresAt.toISOString()}, ${now.toISOString()}
-      )
-    `;
+    await this.prisma.ownerEnrollmentToken.create({
+      data: {
+        tokenId,
+        ownerId: context.owner.id,
+        tokenHash,
+        allowedDeviceType: allowedType,
+        createdByDeviceId: context.device.deviceId,
+        expiresAt,
+        createdAt: now,
+      },
+    });
 
     await this.activity.record({
       ownerId: context.owner.id,
@@ -129,8 +142,9 @@ export class EnrollmentTokenService {
   }
 
   /**
-   * Authorizes a device registration request before creating any Owner or Device records.
-   * Returns `{ authorizedOwnerId }` when authorized via a single-use owner enrollment token.
+   * Validates device registration authorization BEFORE recording nonces or creating Owner/Device rows.
+   * For single-use `pke_` tokens, returns `tokenRowId` so the caller can atomically consume it
+   * inside the same database transaction as device creation (never burning tokens on failed writes).
    */
   async authorizeRegistration(params: {
     ownerKey: string;
@@ -138,28 +152,18 @@ export class EnrollmentTokenService {
     deviceType: DeviceType;
     enrollmentTokenHeader?: string;
     existingOwnerId: string | null;
+    consumeOwnerTokenImmediately?: boolean;
   }): Promise<{ mode: 'open_dev' | 'bootstrap_secret' | 'owner_token'; tokenRowId?: string }> {
     const provided = params.enrollmentTokenHeader?.trim() ?? '';
 
     // 1. Single-use Owner Enrollment Token (`pke_...`) — binds strictly to issuing owner
     if (provided.startsWith('pke_')) {
       const tokenHash = sha256Hex(provided);
-      const rows = await this.prisma.$queryRaw<EnrollmentTokenRow[]>`
-        SELECT
-          t."id",
-          t."tokenId",
-          t."ownerId",
-          t."allowedDeviceType",
-          t."expiresAt",
-          t."consumedAt",
-          o."ownerKey"
-        FROM "OwnerEnrollmentToken" t
-        INNER JOIN "Owner" o ON o."id" = t."ownerId"
-        WHERE t."tokenHash" = ${tokenHash}
-        LIMIT 1
-      `;
+      const row = await this.prisma.ownerEnrollmentToken.findUnique({
+        where: { tokenHash },
+        include: { owner: { select: { ownerKey: true } } },
+      });
 
-      const row = rows[0];
       if (!row) {
         await this.recordEnrollmentFailure(
           params.deviceId,
@@ -168,7 +172,7 @@ export class EnrollmentTokenService {
         throw forbidden('INVALID_ENROLLMENT_TOKEN', 'Enrollment token is invalid.');
       }
 
-      if (row.consumedAt !== null && row.consumedAt !== undefined) {
+      if (row.consumedAt !== null) {
         await this.recordEnrollmentFailure(
           params.deviceId,
           `Rejected already-consumed enrollment token ${row.tokenId}.`,
@@ -179,13 +183,7 @@ export class EnrollmentTokenService {
         );
       }
 
-      const expMs =
-        row.expiresAt instanceof Date
-          ? row.expiresAt.getTime()
-          : typeof row.expiresAt === 'number'
-            ? row.expiresAt
-            : Date.parse(String(row.expiresAt));
-      if (Number.isNaN(expMs) || expMs <= Date.now()) {
+      if (row.expiresAt.getTime() <= Date.now()) {
         await this.recordEnrollmentFailure(
           params.deviceId,
           `Rejected expired enrollment token ${row.tokenId}.`,
@@ -193,7 +191,7 @@ export class EnrollmentTokenService {
         throw forbidden('ENROLLMENT_TOKEN_EXPIRED', 'Enrollment token has expired.');
       }
 
-      if (row.ownerKey !== params.ownerKey) {
+      if (row.owner.ownerKey !== params.ownerKey) {
         await this.recordEnrollmentFailure(
           params.deviceId,
           `Rejected cross-owner registration attempt using enrollment token ${row.tokenId}.`,
@@ -215,19 +213,8 @@ export class EnrollmentTokenService {
         );
       }
 
-      // Atomically consume single-use token
-      const nowIso = new Date().toISOString();
-      const affected = await this.prisma.$executeRaw`
-        UPDATE "OwnerEnrollmentToken"
-        SET "consumedAt" = ${nowIso}, "consumedByDeviceId" = ${params.deviceId}
-        WHERE "id" = ${row.id} AND "consumedAt" IS NULL
-      `;
-
-      if (affected !== 1) {
-        throw forbidden(
-          'ENROLLMENT_TOKEN_CONSUMED',
-          'Enrollment token was concurrently consumed.',
-        );
+      if (params.consumeOwnerTokenImmediately) {
+        await this.consumeOwnerTokenInTx(this.prisma, row.id, params.deviceId);
       }
 
       return { mode: 'owner_token', tokenRowId: row.id };
@@ -274,7 +261,7 @@ export class EnrollmentTokenService {
       return { mode: 'bootstrap_secret' };
     }
 
-    // 3. Development/Test open enrollment (never reachable in production because env.ts requires secret)
+    // 3. Development/Test/Local-WiFi open enrollment (never reachable in production because env.ts requires secret)
     if (this.config.NODE_ENV === 'production') {
       throw forbidden(
         'ENROLLMENT_AUTHORIZATION_REQUIRED',
@@ -285,13 +272,47 @@ export class EnrollmentTokenService {
     return { mode: 'open_dev' };
   }
 
+  /**
+   * Atomically consumes a validated single-use owner enrollment token inside the caller's
+   * Prisma transaction (or client) so failed device creation never burns the token.
+   */
+  async consumeOwnerTokenInTx(
+    tx: Prisma.TransactionClient | PrismaClient,
+    tokenRowId: string,
+    deviceId: string,
+  ): Promise<void> {
+    const now = new Date();
+    const res = await tx.ownerEnrollmentToken.updateMany({
+      where: {
+        id: tokenRowId,
+        consumedAt: null,
+        expiresAt: { gt: now },
+      },
+      data: {
+        consumedAt: now,
+        consumedByDeviceId: deviceId,
+      },
+    });
+
+    if (res.count !== 1) {
+      throw forbidden(
+        'ENROLLMENT_TOKEN_CONSUMED',
+        'Enrollment token was concurrently consumed or expired.',
+      );
+    }
+  }
+
   async pruneExpiredTokens(): Promise<void> {
     try {
-      const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-      await this.prisma.$executeRaw`
-        DELETE FROM "OwnerEnrollmentToken"
-        WHERE "expiresAt" < ${cutoff} OR ("consumedAt" IS NOT NULL AND "consumedAt" < ${cutoff})
-      `;
+      const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      await this.prisma.ownerEnrollmentToken.deleteMany({
+        where: {
+          OR: [
+            { expiresAt: { lt: cutoff } },
+            { consumedAt: { lt: cutoff } },
+          ],
+        },
+      });
     } catch {
       // Safe no-op if legacy dev DB has not yet applied additive OwnerEnrollmentToken migration
     }

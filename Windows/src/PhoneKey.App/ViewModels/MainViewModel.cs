@@ -100,7 +100,7 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
             activityHistory,
             authLogger);
 
-        ActivityHistory = new ActivityHistoryViewModel(activityHistory);
+        ActivityHistory = new ActivityHistoryViewModel(activityHistory, serviceBridge);
 
         Settings = new SettingsViewModel(
             settingsStore,
@@ -113,7 +113,8 @@ public sealed class MainViewModel : ViewModelBase, IDisposable
             () => _ = RefreshAllAsync(),
             NavigateTo,
             internetManager,
-            identityStore);
+            identityStore,
+            serviceBridge: serviceBridge);
 
         About = new AboutViewModel(systemInfo);
 

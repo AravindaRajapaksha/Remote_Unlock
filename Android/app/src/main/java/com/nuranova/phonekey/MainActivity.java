@@ -63,6 +63,8 @@ import com.nuranova.phonekey.ui.SettingsFragment;
  */
 public class MainActivity extends AppCompatActivity implements BiometricAuthCallback {
 
+    private static final String STATE_CURRENT_TAB = "phonekey_current_tab";
+
     private ActivityMainBinding binding;
     private MainViewModel localBiometricViewModel;
     private BiometricAuthManager biometricAuthManager;
@@ -120,7 +122,17 @@ public class MainActivity extends AppCompatActivity implements BiometricAuthCall
                     ? getIntent().getStringExtra(PhoneKeyNotificationHelper.EXTRA_NAVIGATE_TAB)
                     : null;
             navigateToTab(target != null ? target : "dashboard");
+        } else {
+            currentTabKey = savedInstanceState.getString(STATE_CURRENT_TAB, "dashboard");
+            activeSignRequest = connectionManager.getPendingBiometricSignRequest().getValue();
+            syncNavigationChromeForTab(currentTabKey);
         }
+    }
+
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putString(STATE_CURRENT_TAB, currentTabKey);
     }
 
     @Override
@@ -234,6 +246,49 @@ public class MainActivity extends AppCompatActivity implements BiometricAuthCall
                 .beginTransaction()
                 .replace(R.id.fragmentContainer, target)
                 .commit();
+    }
+
+    private void syncNavigationChromeForTab(@NonNull String tabKey) {
+        int bottomNavId = -1;
+        int drawerId;
+        String barTitle;
+        switch (tabKey) {
+            case "computers":
+                bottomNavId = R.id.nav_computers;
+                drawerId = R.id.drawer_computers;
+                barTitle = "Computers";
+                break;
+            case "connections":
+                bottomNavId = R.id.nav_connections;
+                drawerId = R.id.drawer_connections;
+                barTitle = "Connections";
+                break;
+            case "auth":
+                bottomNavId = R.id.nav_auth;
+                drawerId = R.id.drawer_auth;
+                barTitle = "Authentication";
+                break;
+            case "activity":
+                bottomNavId = R.id.nav_activity;
+                drawerId = R.id.drawer_activity;
+                barTitle = "Activity History";
+                break;
+            case "settings":
+                drawerId = R.id.drawer_settings;
+                barTitle = "Settings";
+                break;
+            case "dashboard":
+            default:
+                bottomNavId = R.id.nav_dashboard;
+                drawerId = R.id.drawer_dashboard;
+                barTitle = getString(R.string.app_name);
+                break;
+        }
+        binding.tvTopBarTitle.setText(barTitle);
+        binding.navigationView.setCheckedItem(drawerId);
+        if (bottomNavId != -1 && binding.bottomNavigation.getSelectedItemId() != bottomNavId) {
+            binding.bottomNavigation.setSelectedItemId(bottomNavId);
+        }
     }
 
     private void setupNavigation() {
@@ -427,6 +482,9 @@ public class MainActivity extends AppCompatActivity implements BiometricAuthCall
     @Override
     public void onAuthenticationSucceeded(@NonNull BiometricAuthResult result) {
         PhoneKeyConnectionManager.PendingBiometricSignRequest req = activeSignRequest;
+        if (req == null && result.getCryptoObject() != null) {
+            req = connectionManager.getPendingBiometricSignRequest().getValue();
+        }
         activeSignRequest = null;
 
         if (req == null) {
@@ -465,7 +523,9 @@ public class MainActivity extends AppCompatActivity implements BiometricAuthCall
 
     @Override
     public void onAuthenticationCancelled(int errorCode, @Nullable CharSequence reason) {
-        PhoneKeyConnectionManager.PendingBiometricSignRequest req = activeSignRequest;
+        PhoneKeyConnectionManager.PendingBiometricSignRequest req = activeSignRequest != null
+                ? activeSignRequest
+                : connectionManager.getPendingBiometricSignRequest().getValue();
         activeSignRequest = null;
         String text = reason != null ? reason.toString() : null;
         if (req != null) {
@@ -477,7 +537,9 @@ public class MainActivity extends AppCompatActivity implements BiometricAuthCall
 
     @Override
     public void onAuthenticationError(int errorCode, @NonNull CharSequence errorMessage, boolean isLockout) {
-        PhoneKeyConnectionManager.PendingBiometricSignRequest req = activeSignRequest;
+        PhoneKeyConnectionManager.PendingBiometricSignRequest req = activeSignRequest != null
+                ? activeSignRequest
+                : connectionManager.getPendingBiometricSignRequest().getValue();
         activeSignRequest = null;
         if (req != null) {
             connectionManager.onBiometricPromptError(req, errorMessage.toString());

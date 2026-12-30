@@ -142,13 +142,14 @@ public final class QrScannerActivity extends AppCompatActivity {
                     return;
                 }
                 ByteBuffer buffer = planes[0].getBuffer();
-                byte[] data = new byte[buffer.remaining()];
-                buffer.get(data);
-
                 int width = image.getWidth();
                 int height = image.getHeight();
+                int rowStride = planes[0].getRowStride();
+                int pixelStride = planes[0].getPixelStride();
+
+                byte[] luminance = extractTightLuminance(buffer, width, height, rowStride, pixelStride);
                 PlanarYUVLuminanceSource source = new PlanarYUVLuminanceSource(
-                        data, width, height, 0, 0, width, height, false
+                        luminance, width, height, 0, 0, width, height, false
                 );
                 BinaryBitmap bitmap = new BinaryBitmap(new HybridBinarizer(source));
                 Result result = reader.decodeWithState(bitmap);
@@ -173,6 +174,49 @@ public final class QrScannerActivity extends AppCompatActivity {
                 image.close();
             }
         }
+    }
+
+    @NonNull
+    static byte[] extractTightLuminance(
+            @NonNull ByteBuffer buffer,
+            int width,
+            int height,
+            int rowStride,
+            int pixelStride
+    ) {
+        ByteBuffer dup = buffer.duplicate();
+        dup.rewind();
+        int remaining = dup.remaining();
+        if (rowStride == width && pixelStride == 1 && remaining >= width * height) {
+            byte[] tight = new byte[width * height];
+            dup.get(tight);
+            return tight;
+        }
+        byte[] raw = new byte[remaining];
+        dup.get(raw);
+        byte[] tight = new byte[width * height];
+        int effectivePixelStride = Math.max(1, pixelStride);
+        int effectiveRowStride = Math.max(width * effectivePixelStride, rowStride);
+        for (int row = 0; row < height; row++) {
+            int srcRowStart = row * effectiveRowStride;
+            int dstRowStart = row * width;
+            if (srcRowStart >= raw.length) {
+                break;
+            }
+            if (effectivePixelStride == 1) {
+                int copyLen = Math.min(width, raw.length - srcRowStart);
+                System.arraycopy(raw, srcRowStart, tight, dstRowStart, copyLen);
+            } else {
+                for (int col = 0; col < width; col++) {
+                    int idx = srcRowStart + col * effectivePixelStride;
+                    if (idx >= raw.length) {
+                        break;
+                    }
+                    tight[dstRowStart + col] = raw[idx];
+                }
+            }
+        }
+        return tight;
     }
 
     @Override

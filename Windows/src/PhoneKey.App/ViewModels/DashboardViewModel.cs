@@ -239,7 +239,31 @@ public sealed class DashboardViewModel : ViewModelBase
                 RecoveryReadinessStatus = "Standard Windows sign-in methods preserved.";
             }
 
-            bool storeIntegrityOk = await _deviceStore.VerifyStoreIntegrityAsync();
+            bool storeIntegrityOk;
+            IReadOnlyList<RegisteredDevice> devices;
+            string? selectedDeviceId = settings.SelectedRegisteredDeviceId;
+
+            if (effective.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
+            {
+                var ipcDevices = await _serviceBridge.GetDevicesSnapshotAsync();
+                if (ipcDevices is not null)
+                {
+                    storeIntegrityOk = ipcDevices.StoreIntegrityOk;
+                    devices = ipcDevices.PinnedDevices;
+                    selectedDeviceId = ipcDevices.SelectedRegisteredDeviceId;
+                }
+                else
+                {
+                    storeIntegrityOk = await _deviceStore.VerifyStoreIntegrityAsync();
+                    devices = storeIntegrityOk ? await _deviceStore.GetAllAsync() : Array.Empty<RegisteredDevice>();
+                }
+            }
+            else
+            {
+                storeIntegrityOk = await _deviceStore.VerifyStoreIntegrityAsync();
+                devices = storeIntegrityOk ? await _deviceStore.GetAllAsync() : Array.Empty<RegisteredDevice>();
+            }
+
             if (!storeIntegrityOk)
             {
                 RegisteredPhoneName = "Store Integrity Failure";
@@ -250,10 +274,9 @@ public sealed class DashboardViewModel : ViewModelBase
                 return;
             }
 
-            var devices = await _deviceStore.GetAllAsync();
             var primary = AuthenticationPrerequisiteEvaluator.SelectBestSmartphone(
                 devices,
-                settings.SelectedRegisteredDeviceId,
+                selectedDeviceId,
                 snap.OnlinePairedSmartphoneIds);
             if (primary is null)
             {

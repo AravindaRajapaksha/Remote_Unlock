@@ -31,6 +31,19 @@ public static class PhoneKeyIpcConstants
     public const string CmdRejectPairing = "REJECT_PAIRING";
     public const string CmdCancelPairing = "CANCEL_PAIRING";
 
+    // Phase 09A owner-only Session 0 storage coordination commands (prevent %ProgramData% vs %LOCALAPPDATA% split-brain)
+    public const string CmdGetDevices = "GET_DEVICES";
+    public const string CmdManageDevice = "MANAGE_DEVICE";
+    public const string CmdGetActivity = "GET_ACTIVITY";
+    public const string CmdClearActivity = "CLEAR_ACTIVITY";
+    public const string CmdGetSettings = "GET_SETTINGS";
+    public const string CmdUpdateSettings = "UPDATE_SETTINGS";
+
+    public const string DeviceActionRename = "RENAME";
+    public const string DeviceActionSetEnabled = "SET_ENABLED";
+    public const string DeviceActionRevokeRemove = "REVOKE_REMOVE";
+    public const string DeviceActionSelectPrimary = "SELECT_PRIMARY";
+
     /// <summary>
     /// Isolated Phase 07 native C++ Credential Provider V2 prototype CLSID.
     /// Kept UNREGISTERED on host computers until architecture review and isolated VM validation.
@@ -197,6 +210,15 @@ public sealed record IpcRequestEnvelope
     public string? PairingId { get; init; }
     public string? ExpectedAndroidDeviceId { get; init; }
     public string? ExpectedAndroidPublicKeyFingerprint { get; init; }
+
+    // Phase 09A owner-only device, activity, and settings management fields
+    public string? ManagementAction { get; init; }
+    public string? DeviceDisplayName { get; init; }
+    public bool? DeviceEnabled { get; init; }
+    public int? MaxActivityCount { get; init; }
+    public AppSettings? UpdatedSettings { get; init; }
+    public bool? ClearPinnedLocalServer { get; init; }
+    public string? PendingEnrollmentToken { get; init; }
 }
 
 public sealed record IpcServiceStatusPayload
@@ -351,6 +373,22 @@ public sealed record EffectiveRelayState
     public IpcPairingStatePayload? PairingState { get; init; }
 }
 
+public sealed record IpcDevicesPayload
+{
+    public bool StoreIntegrityOk { get; init; }
+    public IReadOnlyList<RegisteredDevice> PinnedDevices { get; init; } = Array.Empty<RegisteredDevice>();
+    public string? SelectedRegisteredDeviceId { get; init; }
+    public IReadOnlyList<string> PairedSmartphoneIds { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> OnlinePairedSmartphoneIds { get; init; } = Array.Empty<string>();
+    public string StatusMessage { get; init; } = string.Empty;
+}
+
+public sealed record IpcActivityPayload
+{
+    public IReadOnlyList<ActivityLogEntry> Entries { get; init; } = Array.Empty<ActivityLogEntry>();
+    public string StatusMessage { get; init; } = string.Empty;
+}
+
 public sealed record IpcResponseEnvelope
 {
     public int ProtocolVersion { get; init; } = PhoneKeyIpcConstants.IpcProtocolVersion;
@@ -360,6 +398,9 @@ public sealed record IpcResponseEnvelope
     public IpcServiceStatusPayload? Status { get; init; }
     public IpcAuthSessionStatusPayload? AuthSession { get; init; }
     public IpcPairingStatePayload? Pairing { get; init; }
+    public IpcDevicesPayload? Devices { get; init; }
+    public IpcActivityPayload? Activity { get; init; }
+    public AppSettings? Settings { get; init; }
 
     public static IpcResponseEnvelope SuccessStatus(IpcServiceStatusPayload status) => new()
     {
@@ -377,6 +418,24 @@ public sealed record IpcResponseEnvelope
     {
         Ok = true,
         Pairing = pairing
+    };
+
+    public static IpcResponseEnvelope SuccessDevices(IpcDevicesPayload devices) => new()
+    {
+        Ok = true,
+        Devices = devices
+    };
+
+    public static IpcResponseEnvelope SuccessActivity(IpcActivityPayload activity) => new()
+    {
+        Ok = true,
+        Activity = activity
+    };
+
+    public static IpcResponseEnvelope SuccessSettings(AppSettings settings) => new()
+    {
+        Ok = true,
+        Settings = settings
     };
 
     public static IpcResponseEnvelope Failure(string errorCode, string errorMessage) => new()

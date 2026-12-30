@@ -90,14 +90,32 @@ public static class ServiceCollectionExtensions
 
         // Phase 07/07C/09A Secure Background Service IPC, Operating Mode Bridge & Read-Only Host Diagnostics
         var loadedSvcConfig = paths.TryLoadServiceConfig();
-        IReadOnlyList<string>? ipcExecutableAllowlist =
+        bool isHardenedWindowsService =
             loadedSvcConfig is not null &&
-            string.Equals(loadedSvcConfig.HostingMode, "WindowsService", StringComparison.OrdinalIgnoreCase) &&
-            loadedSvcConfig.AllowedIpcExecutables.Count > 0
+            string.Equals(loadedSvcConfig.HostingMode, "WindowsService", StringComparison.OrdinalIgnoreCase);
+
+        IReadOnlyList<string>? ipcExecutableAllowlist =
+            isHardenedWindowsService && loadedSvcConfig!.AllowedIpcExecutables.Count > 0
                 ? loadedSvcConfig.AllowedIpcExecutables
                 : null;
 
-        services.AddSingleton<IIpcCallerAuthorizer>(_ => new IpcCallerAuthorizer(ipcExecutableAllowlist));
+        IReadOnlyList<string>? ipcDirectoryAllowlist = null;
+        if (isHardenedWindowsService)
+        {
+            string baseDir = AppContext.BaseDirectory;
+            string installRoot = AppDataPaths.DefaultServiceInstallRoot;
+            if (!string.IsNullOrWhiteSpace(baseDir) &&
+                baseDir.StartsWith(installRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                ipcDirectoryAllowlist = new[]
+                {
+                    installRoot,
+                    Environment.SystemDirectory
+                };
+            }
+        }
+
+        services.AddSingleton<IIpcCallerAuthorizer>(_ => new IpcCallerAuthorizer(ipcExecutableAllowlist, ipcDirectoryAllowlist));
         services.AddSingleton<IBackgroundAuthenticationCoordinator>(sp => new BackgroundAuthenticationCoordinator(
             sp.GetRequiredService<IIpcCallerAuthorizer>(),
             sp.GetRequiredService<IInternetConnectionManager>(),
@@ -116,7 +134,17 @@ public static class ServiceCollectionExtensions
             sp.GetService<ILocalBackendSupervisorStatusProvider>()));
         services.AddSingleton(_ => new SecureNamedPipeIpcClient(PhoneKeyIpcConstants.AuthServicePipeName));
         services.AddSingleton<ISecureIpcClient>(sp => sp.GetRequiredService<SecureNamedPipeIpcClient>());
-        services.AddSingleton<IDesktopServiceBridge, DesktopServiceBridge>();
+        services.AddSingleton<IDesktopServiceBridge>(sp => new DesktopServiceBridge(
+            sp.GetRequiredService<ISecureIpcClient>(),
+            sp.GetRequiredService<IInternetConnectionManager>(),
+            sp.GetRequiredService<IWindowsDeviceIdentityStore>(),
+            sp.GetRequiredService<IAuthenticationEngine>(),
+            sp.GetRequiredService<ISettingsStore>(),
+            sp.GetRequiredService<IClock>(),
+            sp.GetService<ILogger<DesktopServiceBridge>>(),
+            localPairingService: sp.GetService<IInternetPairingService>(),
+            localDeviceStore: sp.GetService<ITrustedDeviceStore>(),
+            localActivityStore: sp.GetService<IActivityHistoryStore>()));
         services.AddSingleton<IWindowsIntegrationDiagnosticsService, WindowsIntegrationDiagnosticsService>();
         services.AddSingleton<ServiceMigrationCoordinator>();
 

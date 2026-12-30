@@ -1129,49 +1129,70 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
                     ConnectionProfile.LOCAL_WIFI,
                     prev.isAutoConnectEnabled()
             );
+            // Same pinned SPKI server at a new DHCP LAN IP: preserve existing registration & auto-connect!
+            settingsRepository.save(next);
+            identityManager.updateRegisteredServerUrlForSamePinnedServer(next.getServerBaseUrl());
+            userDisconnected = false;
+            settingsRepository.setManuallyDisconnected(false);
+            sessionReauthPromptCancelledByUser = false;
+            cancelReconnectTask();
+            cancelSessionRotationTask();
+            long gen = attemptGeneration.incrementAndGet();
+            wsClient.disconnect("Pinned Local Wi-Fi server moved to new LAN IP");
+
             recordActivity(
                     ActivityLogItem.Category.INTERNET,
                     ActivityLogItem.Outcome.INFO,
                     "Local Wi-Fi IP Updated (Pinned Server)",
                     "Updated LAN address for pinned server '" + discovered.getComputerName()
-                            + "' to " + discovered.getHttpsBaseUrl() + ". SPKI pin unchanged.",
+                            + "' to " + discovered.getHttpsBaseUrl() + ". Registration and SPKI pin preserved.",
                     discovered.getComputerName()
             );
-            applyServerConfigurationChange(next, true);
+            connectInternal(gen, true);
         });
     }
 
     public void clearTrustedLocalServer() {
+        clearTrustedLocalServer(null);
+    }
+
+    public void clearTrustedLocalServer(@Nullable Runnable onComplete) {
         networkExecutor.execute(() -> {
-            trustedLocalServerStore.clear();
-            AppSettings settings = settingsRepository.load();
-            if (settings.getConnectionProfile() == ConnectionProfile.LOCAL_WIFI) {
-                attemptGeneration.incrementAndGet();
-                cancelReconnectTask();
-                cancelSessionRotationTask();
-                wsClient.disconnect("Pinned Local Wi-Fi certificate cleared");
-                stopRelayServiceIfAvailable();
-                updateConnection(
-                        ConnectionState.DISCONNECTED,
-                        currentSnapshot.serverBaseUrl,
-                        false,
-                        currentSnapshot.deviceRegistered,
-                        currentSnapshot.sessionAuthenticated,
-                        false,
-                        null,
-                        currentSnapshot.sessionExpiresAtUtc,
-                        currentSnapshot.lastSuccessfulConnectionMillis,
-                        "Pinned Local Wi-Fi certificate cleared. Scan Local Wi-Fi QR on Windows to re-enroll.",
+            try {
+                trustedLocalServerStore.clear();
+                AppSettings settings = settingsRepository.load();
+                if (settings.getConnectionProfile() == ConnectionProfile.LOCAL_WIFI) {
+                    attemptGeneration.incrementAndGet();
+                    cancelReconnectTask();
+                    cancelSessionRotationTask();
+                    wsClient.disconnect("Pinned Local Wi-Fi certificate cleared");
+                    stopRelayServiceIfAvailable();
+                    updateConnection(
+                            ConnectionState.DISCONNECTED,
+                            currentSnapshot.serverBaseUrl,
+                            false,
+                            currentSnapshot.deviceRegistered,
+                            currentSnapshot.sessionAuthenticated,
+                            false,
+                            null,
+                            currentSnapshot.sessionExpiresAtUtc,
+                            currentSnapshot.lastSuccessfulConnectionMillis,
+                            "Pinned Local Wi-Fi certificate cleared. Scan Local Wi-Fi QR on Windows to re-enroll.",
+                            null
+                    );
+                }
+                recordActivity(
+                        ActivityLogItem.Category.SECURITY,
+                        ActivityLogItem.Outcome.WARNING,
+                        "Pinned Local Server Cleared",
+                        "Removed pinned Local Wi-Fi server certificate trust record.",
                         null
                 );
+            } finally {
+                if (onComplete != null) {
+                    onComplete.run();
+                }
             }
-            recordActivity(
-                    ActivityLogItem.Category.SECURITY,
-                    ActivityLogItem.Outcome.WARNING,
-                    "Pinned Local Server Cleared",
-                    "Removed pinned Local Wi-Fi server certificate trust record.",
-                    null
-            );
         });
     }
 
@@ -2374,20 +2395,30 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
     }
 
     public void resetDeviceIdentityAndKeys() {
+        resetDeviceIdentityAndKeys(null);
+    }
+
+    public void resetDeviceIdentityAndKeys(@Nullable Runnable onComplete) {
         networkExecutor.execute(() -> {
-            disconnect();
-            identityManager.resetIdentityAndKeys();
-            trustedComputerStore.clearAll();
-            computersLiveData.postValue(new ArrayList<>());
-            recordActivity(ActivityLogItem.Category.SECURITY, ActivityLogItem.Outcome.WARNING,
-                    "Device Identity & Keys Reset",
-                    "Deleted Android Keystore keys, cleared encrypted session, and generated a new device ID. Re-registration and pairing are required.",
-                    null);
-            updateConnection(ConnectionState.REGISTRATION_REQUIRED, currentSnapshot.serverBaseUrl,
-                    currentSnapshot.serverReachable, false, false, false,
-                    currentSnapshot.lastHealth, null, null,
-                    "Device identity & keys reset. Register device again to connect.", null);
-            updateBaselineAuthState(new ArrayList<>());
+            try {
+                disconnect();
+                identityManager.resetIdentityAndKeys();
+                trustedComputerStore.clearAll();
+                computersLiveData.postValue(new ArrayList<>());
+                recordActivity(ActivityLogItem.Category.SECURITY, ActivityLogItem.Outcome.WARNING,
+                        "Device Identity & Keys Reset",
+                        "Deleted Android Keystore keys, cleared encrypted session, and generated a new device ID. Re-registration and pairing are required.",
+                        null);
+                updateConnection(ConnectionState.REGISTRATION_REQUIRED, currentSnapshot.serverBaseUrl,
+                        currentSnapshot.serverReachable, false, false, false,
+                        currentSnapshot.lastHealth, null, null,
+                        "Device identity & keys reset. Register device again to connect.", null);
+                updateBaselineAuthState(new ArrayList<>());
+            } finally {
+                if (onComplete != null) {
+                    onComplete.run();
+                }
+            }
         });
     }
 
@@ -2907,6 +2938,11 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
             @NonNull String status,
             @NonNull String message
     ) {
+        AuthChallenge currentActive = activeChallenge;
+        if (currentActive != null
+                && !currentActive.getAuthSessionId().equals(authSessionId)) {
+            return;
+        }
         cancelChallengeTimerOnly();
         activeChallenge = null;
         PairedComputer prevPc = currentAuthSnapshot.selectedComputer;
@@ -2945,6 +2981,11 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
 
     @Override
     public void onAuthCancelled(@NonNull String authSessionId, @Nullable String reason) {
+        AuthChallenge currentActive = activeChallenge;
+        if (currentActive != null
+                && !currentActive.getAuthSessionId().equals(authSessionId)) {
+            return;
+        }
         cancelActiveChallenge(reason != null ? reason : "Cancelled by Windows");
         PairedComputer prevPc = currentAuthSnapshot.selectedComputer;
         PairedComputer pc = prevPc != null ? resolveLivePairedComputer(prevPc.getDeviceId(), prevPc) : null;
@@ -2954,6 +2995,11 @@ public final class PhoneKeyConnectionManager implements PhoneKeyWebSocketClient.
 
     @Override
     public void onAuthExpired(@NonNull String authSessionId, @Nullable String message) {
+        AuthChallenge currentActive = activeChallenge;
+        if (currentActive != null
+                && !currentActive.getAuthSessionId().equals(authSessionId)) {
+            return;
+        }
         handleChallengeExpired();
     }
 

@@ -142,9 +142,15 @@ public final class SettingsFragment extends Fragment {
                 .setMessage("Remove the enrolled Local Wi-Fi server certificate pin?\n\n"
                         + "You will need to scan the Local Wi-Fi QR code again before connecting in Local Wi-Fi Mode.")
                 .setPositiveButton("Clear Pin", (d, w) -> {
-                    mgr.clearTrustedLocalServer();
-                    renderPinnedLocalServerSummary();
-                    Toast.makeText(requireContext(), "Pinned Local Wi-Fi certificate cleared.", Toast.LENGTH_SHORT).show();
+                    mgr.clearTrustedLocalServer(() -> {
+                        if (isAdded()) {
+                            requireActivity().runOnUiThread(() -> {
+                                if (binding == null) return;
+                                renderPinnedLocalServerSummary();
+                                Toast.makeText(requireContext(), "Pinned Local Wi-Fi certificate cleared.", Toast.LENGTH_SHORT).show();
+                            });
+                        }
+                    });
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -234,9 +240,15 @@ public final class SettingsFragment extends Fragment {
                 .setMessage("WARNING: This permanently deletes your Android Keystore ECDSA P-256 keys, clears your encrypted session, and removes locally pinned computers.\n\n"
                         + "You will need to re-register this phone and re-pair your Windows computer via QR code.")
                 .setPositiveButton("Reset Keys", (d, w) -> {
-                    mgr.resetDeviceIdentityAndKeys();
-                    renderSecurityDiagnostics();
-                    Toast.makeText(requireContext(), "Device identity & Keystore keys reset.", Toast.LENGTH_LONG).show();
+                    mgr.resetDeviceIdentityAndKeys(() -> {
+                        if (isAdded()) {
+                            requireActivity().runOnUiThread(() -> {
+                                if (binding == null) return;
+                                renderSecurityDiagnostics();
+                                Toast.makeText(requireContext(), "Device identity & Keystore keys reset.", Toast.LENGTH_LONG).show();
+                            });
+                        }
+                    });
                 })
                 .setNegativeButton("Cancel", null)
                 .show();

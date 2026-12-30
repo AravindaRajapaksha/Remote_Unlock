@@ -9,6 +9,8 @@ import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
 import java.security.Signature;
 import java.security.interfaces.ECPublicKey;
+import java.security.spec.ECFieldFp;
+import java.security.spec.ECParameterSpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
 import java.util.Locale;
@@ -23,6 +25,13 @@ public final class PublicKeyUtils {
 
     private static final int P256_FIELD_BIT_LENGTH = 256;
     private static final int P256_COMPONENT_BYTES = 32;
+    // Exact NIST P-256 (secp256r1) domain parameters (prime p and subgroup order n)
+    private static final BigInteger SECP256R1_P = new BigInteger(
+            "FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF", 16
+    );
+    private static final BigInteger SECP256R1_N = new BigInteger(
+            "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16
+    );
 
     private PublicKeyUtils() {}
 
@@ -48,9 +57,13 @@ public final class PublicKeyUtils {
                 throw new IllegalArgumentException("Public key is not an Elliptic Curve key.");
             }
             ECPublicKey ecPub = (ECPublicKey) pub;
-            int bitLen = ecPub.getParams().getCurve().getField().getFieldSize();
-            if (bitLen != P256_FIELD_BIT_LENGTH) {
-                throw new IllegalArgumentException("Expected NIST P-256 (256-bit) curve, got " + bitLen + "-bit.");
+            ECParameterSpec params = ecPub.getParams();
+            int bitLen = params.getCurve().getField().getFieldSize();
+            if (bitLen != P256_FIELD_BIT_LENGTH
+                    || !(params.getCurve().getField() instanceof ECFieldFp)
+                    || !SECP256R1_P.equals(((ECFieldFp) params.getCurve().getField()).getP())
+                    || !SECP256R1_N.equals(params.getOrder())) {
+                throw new IllegalArgumentException("Expected NIST P-256 (secp256r1) curve.");
             }
             return ecPub;
         } catch (IllegalArgumentException e) {

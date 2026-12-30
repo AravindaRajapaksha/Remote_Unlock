@@ -19,10 +19,20 @@ public partial class App : System.Windows.Application
     {
         base.OnStartup(e);
 
-        string? customDataDir = e.Args
-            .FirstOrDefault(a => a.StartsWith("--data-dir=", StringComparison.OrdinalIgnoreCase))?
-            .Substring("--data-dir=".Length)
-            .Trim('"');
+        string? customDataDir = null;
+        for (int i = 0; i < e.Args.Length; i++)
+        {
+            if (e.Args[i].StartsWith("--data-dir=", StringComparison.OrdinalIgnoreCase))
+            {
+                customDataDir = e.Args[i].Substring("--data-dir=".Length).Trim('"');
+                break;
+            }
+            if (string.Equals(e.Args[i], "--data-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < e.Args.Length)
+            {
+                customDataDir = e.Args[i + 1].Trim('"');
+                break;
+            }
+        }
 
         var bootstrapPaths = new AppDataPaths(string.IsNullOrWhiteSpace(customDataDir) ? null : customDataDir);
         _startupLog = new StartupDiagnosticLogger(bootstrapPaths);

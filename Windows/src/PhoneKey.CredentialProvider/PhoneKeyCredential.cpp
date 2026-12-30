@@ -16,6 +16,7 @@ namespace phonekey::cp
         , _windowsSessionId(windowsSessionId)
         , _ipc(std::move(ipcTransport))
     {
+        ++g_dllRefCount;
         RefreshServiceStatus();
     }
 
@@ -26,6 +27,7 @@ namespace phonekey::cp
             _events->Release();
             _events = nullptr;
         }
+        --g_dllRefCount;
     }
 
     IFACEMETHODIMP PhoneKeyCredential::QueryInterface(REFIID riid, void** ppv)
@@ -380,20 +382,29 @@ namespace phonekey::cp
         std::wstring targetPhoneId;
         std::wstring nonce = NamedPipeIpcTransport::GenerateSessionBindingNonceHex();
 
+        bool rejectedEarly = false;
         {
             std::lock_guard<std::mutex> lock(_mutex);
             if (!_ipc || !_readyForLiveAuth || _requestInProgress || nonce.empty())
             {
                 _authResultText = L"Cannot start authentication: prerequisites not satisfied (fail-closed).";
                 _lastSerializationMessage = _authResultText;
-                NotifyAllFieldsChanged();
-                return;
+                rejectedEarly = true;
             }
+            else
+            {
+                userSid = _userSid;
+                sessionId = _windowsSessionId;
+                targetPhoneId = _primarySmartphoneId;
+                _lastSignatureVerified = false;
+            }
+        }
 
-            userSid = _userSid;
-            sessionId = _windowsSessionId;
-            targetPhoneId = _primarySmartphoneId;
-            _lastSignatureVerified = false;
+        if (rejectedEarly)
+        {
+            // Invoke NotifyAllFieldsChanged OUTSIDE _mutex scope to prevent non-recursive mutex deadlock.
+            NotifyAllFieldsChanged();
+            return;
         }
 
         AuthSessionResult resp = _ipc->RequestAuthentication(userSid, sessionId, nonce, targetPhoneId);

@@ -13,6 +13,7 @@ namespace phonekey::cp
     PhoneKeyProvider::PhoneKeyProvider(std::shared_ptr<IPhoneKeyIpcTransport> ipcTransport)
         : _ipc(ipcTransport ? std::move(ipcTransport) : std::make_shared<NamedPipeIpcTransport>())
     {
+        ++g_dllRefCount;
     }
 
     PhoneKeyProvider::~PhoneKeyProvider()
@@ -24,6 +25,7 @@ namespace phonekey::cp
             _events->Release();
             _events = nullptr;
         }
+        --g_dllRefCount;
     }
 
     void PhoneKeyProvider::ClearCredentialsLocked()

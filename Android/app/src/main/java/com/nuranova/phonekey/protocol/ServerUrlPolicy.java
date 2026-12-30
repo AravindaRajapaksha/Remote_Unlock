@@ -229,7 +229,28 @@ public final class ServerUrlPolicy {
         if (isPrivateRfc1918Ipv4(cleaned)) {
             return true;
         }
-        return cleaned.startsWith("fc") || cleaned.startsWith("fd") || cleaned.startsWith("fe80:");
+        // Strictly validate IPv6 literal syntax before matching ULA (fc00::/7) or link-local (fe80::/10)
+        // so public domain names like fc.attacker.com or fd.example.com NEVER pass as private LAN hosts.
+        if (!isIpv6Literal(cleaned)) {
+            return false;
+        }
+        return cleaned.matches("^f[cd][0-9a-f]{2}:.*") || cleaned.matches("^fe[89ab][0-9a-f]:.*");
+    }
+
+    private static boolean isIpv6Literal(@NonNull String value) {
+        if (value.isEmpty() || value.indexOf('.') >= 0) {
+            return false;
+        }
+        int colonCount = 0;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == ':') {
+                colonCount++;
+            } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                return false;
+            }
+        }
+        return colonCount >= 2;
     }
 
     public static boolean isPrivateLanOrLoopbackHost(@Nullable String host) {

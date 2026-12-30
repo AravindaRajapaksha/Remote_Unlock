@@ -1,3 +1,5 @@
+> **Superseded Historical Draft Notice:** This pre-validation Phase 08B implementation draft is superseded by the formal Phase 08B closure report at [`docs/PHONEKEY_PHASE08B_FINAL_VALIDATION_REPORT.md`](docs/PHONEKEY_PHASE08B_FINAL_VALIDATION_REPORT.md) and the active checkpoint at [`docs/PHONEKEY_CURRENT_CHECKPOINT_REPORT.md`](docs/PHONEKEY_CURRENT_CHECKPOINT_REPORT.md) (which reflect Schema v3 explicit consent, Virtual Service Account `NT SERVICE\PhoneKeyBackgroundService`, and immutable `%ProgramFiles%` deployment).
+
 # PhoneKey — Phase 08B Implementation Report: Locked Windows Communication
 
 **Product:** PhoneKey — *Your Phone. Your Key.*  

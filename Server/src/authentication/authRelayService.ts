@@ -524,10 +524,16 @@ export class AuthRelayService {
     const now = new Date();
     const finalStatus: AuthSessionStatus = verified ? 'VERIFIED' : 'REJECTED';
 
+    // A session can ONLY be finalized as VERIFIED after an AUTH_RESPONSE has actually been received
+    // and forwarded; REJECTED may occur earlier (e.g., Windows rejecting an untrusted/disabled device).
+    const allowedPriorStatuses: AuthSessionStatus[] = verified
+      ? ['RESPONSE_FORWARDED']
+      : ['REQUESTED', 'CHALLENGE_FORWARDED', 'RESPONSE_FORWARDED'];
+
     const updated = await this.prisma.authSession.updateMany({
       where: {
         id: session.id,
-        status: { in: ['REQUESTED', 'CHALLENGE_FORWARDED', 'RESPONSE_FORWARDED'] },
+        status: { in: allowedPriorStatuses },
       },
       data: {
         status: finalStatus,
@@ -538,6 +544,12 @@ export class AuthRelayService {
     });
 
     if (updated.count !== 1) {
+      if (verified && (session.status === 'REQUESTED' || session.status === 'CHALLENGE_FORWARDED')) {
+        throw conflict(
+          'AUTH_RESPONSE_REQUIRED_BEFORE_VERIFY',
+          'Cannot mark authentication session VERIFIED before a signed AUTH_RESPONSE has been forwarded.',
+        );
+      }
       throw conflict('AUTH_SESSION_ALREADY_FINALIZED', 'Authentication session has already been finalized.');
     }
 

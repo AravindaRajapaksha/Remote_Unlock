@@ -14,7 +14,12 @@ for (int i = 0; i < args.Length; i++)
 {
     if (string.Equals(args[i], "--data-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
     {
-        customDataDir = args[i + 1];
+        customDataDir = args[i + 1].Trim('"');
+        break;
+    }
+    if (args[i].StartsWith("--data-dir=", StringComparison.OrdinalIgnoreCase))
+    {
+        customDataDir = args[i].Substring("--data-dir=".Length).Trim('"');
         break;
     }
 }
@@ -94,7 +99,13 @@ if (paths.StorageScope == StorageSecurityScope.ServiceMachineScoped && Operating
     }
     else
     {
-        startupLogger.LogWarning("Service directory ACL warning ({DataDir}): {AclSummary}", paths.RootDirectory, aclSummary);
+        // Fail closed: LocalMachine DPAPI protection in Session 0 relies strictly on hardened NTFS ACLs.
+        startupLogger.LogCritical(
+            "Service directory ACL verification FAILED ({DataDir}): {AclSummary}. Refusing to start PhoneKey.Service fail-closed.",
+            paths.RootDirectory,
+            aclSummary);
+        Environment.ExitCode = 1;
+        return;
     }
 }
 

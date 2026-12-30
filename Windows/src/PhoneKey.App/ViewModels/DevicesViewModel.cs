@@ -175,21 +175,44 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
     {
         try
         {
-            bool ok = await _store.VerifyStoreIntegrityAsync();
+            var effective = _serviceBridge.CurrentState;
+            var effectiveSnap = effective.ConnectionSnapshot;
+            bool isServiceMode = effective.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode;
+
+            bool ok;
+            IReadOnlyList<RegisteredDevice> localDevices;
+            if (isServiceMode)
+            {
+                var ipcDevices = await _serviceBridge.GetDevicesSnapshotAsync();
+                if (ipcDevices is not null)
+                {
+                    ok = ipcDevices.StoreIntegrityOk;
+                    localDevices = ipcDevices.PinnedDevices;
+                }
+                else
+                {
+                    ok = await _store.VerifyStoreIntegrityAsync();
+                    localDevices = ok ? await _registrationService.GetRegisteredDevicesAsync() : Array.Empty<RegisteredDevice>();
+                }
+            }
+            else
+            {
+                ok = await _store.VerifyStoreIntegrityAsync();
+                localDevices = ok ? await _registrationService.GetRegisteredDevicesAsync() : Array.Empty<RegisteredDevice>();
+            }
+
             if (!ok)
             {
                 HasError = true;
-                StatusMessage = "CRITICAL: Local trusted device store HMAC integrity verification failed (fail-closed).";
+                StatusMessage = isServiceMode
+                    ? "CRITICAL: Background Service trusted device store HMAC integrity verification failed (fail-closed)."
+                    : "CRITICAL: Local trusted device store HMAC integrity verification failed (fail-closed).";
                 Devices.Clear();
                 OnPropertyChanged(nameof(HasNoDevices));
                 return;
             }
 
-            var localDevices = await _registrationService.GetRegisteredDevicesAsync();
             var serverMap = new Dictionary<string, ServerDeviceSummary>(StringComparer.Ordinal);
-            var effective = _serviceBridge.CurrentState;
-            var effectiveSnap = effective.ConnectionSnapshot;
-            bool isServiceMode = effective.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode;
             bool syncedFromServer = false;
 
             if (!isServiceMode && _internetManager.CurrentSnapshot.IsSessionAuthenticated)
@@ -624,20 +647,27 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
         try
         {
             string targetId = SelectedDevice.DeviceId;
-            if (SelectedDevice.IsLocallyPinned)
+            if (_serviceBridge.CurrentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
             {
-                await _registrationService.RenameDeviceAsync(targetId, RenameInput);
+                await _serviceBridge.RenameDeviceAsync(targetId, RenameInput.Trim());
             }
-
-            if (_internetManager.CurrentSnapshot.IsSessionAuthenticated)
+            else
             {
-                try
+                if (SelectedDevice.IsLocallyPinned)
                 {
-                    await _internetManager.RenameServerDeviceAsync(targetId, RenameInput.Trim());
+                    await _registrationService.RenameDeviceAsync(targetId, RenameInput);
                 }
-                catch
+
+                if (_internetManager.CurrentSnapshot.IsSessionAuthenticated)
                 {
-                    // Device may be local-only if manually imported without server registration
+                    try
+                    {
+                        await _internetManager.RenameServerDeviceAsync(targetId, RenameInput.Trim());
+                    }
+                    catch
+                    {
+                        // Device may be local-only if manually imported without server registration
+                    }
                 }
             }
 
@@ -661,20 +691,27 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
             string targetId = SelectedDevice.DeviceId;
             bool nextEnabled = !SelectedDevice.IsEnabled;
 
-            if (SelectedDevice.IsLocallyPinned)
+            if (_serviceBridge.CurrentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
             {
-                await _registrationService.SetDeviceEnabledAsync(targetId, nextEnabled);
+                await _serviceBridge.SetDeviceEnabledAsync(targetId, nextEnabled);
             }
-
-            if (_internetManager.CurrentSnapshot.IsSessionAuthenticated)
+            else
             {
-                try
+                if (SelectedDevice.IsLocallyPinned)
                 {
-                    await _internetManager.SetServerDeviceEnabledAsync(targetId, nextEnabled);
+                    await _registrationService.SetDeviceEnabledAsync(targetId, nextEnabled);
                 }
-                catch
+
+                if (_internetManager.CurrentSnapshot.IsSessionAuthenticated)
                 {
-                    // Local-only device
+                    try
+                    {
+                        await _internetManager.SetServerDeviceEnabledAsync(targetId, nextEnabled);
+                    }
+                    catch
+                    {
+                        // Local-only device
+                    }
                 }
             }
 
@@ -711,19 +748,27 @@ public sealed class DevicesViewModel : ViewModelBase, IDisposable
             string name = SelectedDevice.Name;
             string id = SelectedDevice.DeviceId;
 
-            if (_internetManager.CurrentSnapshot.IsSessionAuthenticated && !SelectedDevice.IsRevoked)
+            if (_serviceBridge.CurrentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode)
             {
-                try
+                await _serviceBridge.RevokeAndRemoveDeviceAsync(id);
+            }
+            else
+            {
+                if (_internetManager.CurrentSnapshot.IsSessionAuthenticated && !SelectedDevice.IsRevoked)
                 {
-                    await _internetManager.RevokeServerDeviceAsync(id, "Revoked by user from Windows PhoneKey");
+                    try
+                    {
+                        await _internetManager.RevokeServerDeviceAsync(id, "Revoked by user from Windows PhoneKey");
+                    }
+                    catch
+                    {
+                        // Ignore if device was local-only
+                    }
                 }
-                catch
-                {
-                    // Ignore if device was local-only
-                }
+
+                await _registrationService.RemoveDeviceAsync(id);
             }
 
-            await _registrationService.RemoveDeviceAsync(id);
             HasError = false;
             StatusMessage = $"Revoked and removed trusted device '{name}'.";
             await LoadDevicesAsync();

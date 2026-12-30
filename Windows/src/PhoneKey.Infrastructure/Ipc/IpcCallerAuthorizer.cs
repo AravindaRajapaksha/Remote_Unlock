@@ -28,27 +28,55 @@ public sealed class IpcCallerAuthorizer : IIpcCallerAuthorizer
         PhoneKeyIpcConstants.CmdGetPairingStatus,
         PhoneKeyIpcConstants.CmdApprovePairing,
         PhoneKeyIpcConstants.CmdRejectPairing,
-        PhoneKeyIpcConstants.CmdCancelPairing
+        PhoneKeyIpcConstants.CmdCancelPairing,
+        PhoneKeyIpcConstants.CmdGetDevices,
+        PhoneKeyIpcConstants.CmdManageDevice,
+        PhoneKeyIpcConstants.CmdGetActivity,
+        PhoneKeyIpcConstants.CmdClearActivity,
+        PhoneKeyIpcConstants.CmdGetSettings,
+        PhoneKeyIpcConstants.CmdUpdateSettings
     };
 
-    private static readonly HashSet<string> PairingCommands = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly HashSet<string> OwnerOnlyManagementCommands = new(StringComparer.OrdinalIgnoreCase)
     {
         PhoneKeyIpcConstants.CmdCreatePairing,
         PhoneKeyIpcConstants.CmdGetPairingStatus,
         PhoneKeyIpcConstants.CmdApprovePairing,
         PhoneKeyIpcConstants.CmdRejectPairing,
-        PhoneKeyIpcConstants.CmdCancelPairing
+        PhoneKeyIpcConstants.CmdCancelPairing,
+        PhoneKeyIpcConstants.CmdGetDevices,
+        PhoneKeyIpcConstants.CmdManageDevice,
+        PhoneKeyIpcConstants.CmdGetActivity,
+        PhoneKeyIpcConstants.CmdClearActivity,
+        PhoneKeyIpcConstants.CmdGetSettings,
+        PhoneKeyIpcConstants.CmdUpdateSettings
     };
 
     private readonly HashSet<string>? _allowedAuthExecutableNames;
+    private readonly IReadOnlyList<string>? _allowedExecutableDirectories;
 
-    public IpcCallerAuthorizer(IEnumerable<string>? allowedAuthExecutableNames = null)
+    public IpcCallerAuthorizer(
+        IEnumerable<string>? allowedAuthExecutableNames = null,
+        IEnumerable<string>? allowedExecutableDirectories = null)
     {
         if (allowedAuthExecutableNames is not null)
         {
             _allowedAuthExecutableNames = new HashSet<string>(
                 allowedAuthExecutableNames.Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => n.Trim()),
                 StringComparer.OrdinalIgnoreCase);
+        }
+
+        if (allowedExecutableDirectories is not null)
+        {
+            var normalizedDirs = allowedExecutableDirectories
+                .Where(d => !string.IsNullOrWhiteSpace(d))
+                .Select(NormalizeDirectoryPrefix)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (normalizedDirs.Count > 0)
+            {
+                _allowedExecutableDirectories = normalizedDirs;
+            }
         }
     }
 
@@ -95,32 +123,24 @@ public sealed class IpcCallerAuthorizer : IIpcCallerAuthorizer
             return IpcAuthorizationResult.Allow(role, "Authorized status query.");
         }
 
-        // Pairing management commands are strictly restricted to the authorized desktop owner
-        // (never LocalSystem/LogonUI, never anonymous, never arbitrary local users).
-        if (PairingCommands.Contains(normalizedCmd))
+        // Pairing, device, activity, and settings management commands are strictly restricted to
+        // the authorized interactive device owner (never LocalSystem/LogonUI, never arbitrary users).
+        if (OwnerOnlyManagementCommands.Contains(normalizedCmd))
         {
             if (!caller.IsAuthorizedOwner)
             {
                 return IpcAuthorizationResult.Deny(
                     "UNAUTHORIZED_PAIRING_CLIENT",
-                    "Only the authorized interactive device owner may create, inspect, approve, reject, or cancel device pairing sessions.");
+                    "Only the authorized interactive device owner may manage device pairings, trusted devices, settings, or activity history.");
             }
 
-            if (_allowedAuthExecutableNames is not null && _allowedAuthExecutableNames.Count > 0)
+            var exeCheck = ValidateCallerExecutable(caller);
+            if (exeCheck is not null)
             {
-                string exeName = string.IsNullOrWhiteSpace(caller.ExecutablePath)
-                    ? string.Empty
-                    : Path.GetFileName(caller.ExecutablePath);
-
-                if (string.IsNullOrWhiteSpace(exeName) || !_allowedAuthExecutableNames.Contains(exeName))
-                {
-                    return IpcAuthorizationResult.Deny(
-                        "UNAUTHORIZED_CALLER_EXECUTABLE",
-                        $"Caller executable '{(string.IsNullOrWhiteSpace(exeName) ? "unknown" : exeName)}' is not on the authorized IPC client allowlist.");
-                }
+                return exeCheck;
             }
 
-            return IpcAuthorizationResult.Allow(IpcClientRole.DesktopStatusReader, "Authorized desktop pairing client.");
+            return IpcAuthorizationResult.Allow(IpcClientRole.DesktopStatusReader, "Authorized desktop owner management client.");
         }
 
         // Authentication control commands require LocalSystem (LogonUI/Credential Provider) or authorized owner.
@@ -131,18 +151,10 @@ public sealed class IpcCallerAuthorizer : IIpcCallerAuthorizer
                 "Only LocalSystem (Credential Provider host) or the authorized device owner may manage authentication requests.");
         }
 
-        if (_allowedAuthExecutableNames is not null && _allowedAuthExecutableNames.Count > 0)
+        var authExeCheck = ValidateCallerExecutable(caller);
+        if (authExeCheck is not null)
         {
-            string exeName = string.IsNullOrWhiteSpace(caller.ExecutablePath)
-                ? string.Empty
-                : Path.GetFileName(caller.ExecutablePath);
-
-            if (string.IsNullOrWhiteSpace(exeName) || !_allowedAuthExecutableNames.Contains(exeName))
-            {
-                return IpcAuthorizationResult.Deny(
-                    "UNAUTHORIZED_CALLER_EXECUTABLE",
-                    $"Caller executable '{(string.IsNullOrWhiteSpace(exeName) ? "unknown" : exeName)}' is not on the authorized IPC client allowlist.");
-            }
+            return authExeCheck;
         }
 
         var authRole = caller.IsLocalSystem
@@ -150,5 +162,56 @@ public sealed class IpcCallerAuthorizer : IIpcCallerAuthorizer
             : IpcClientRole.DesktopStatusReader;
 
         return IpcAuthorizationResult.Allow(authRole, "Authorized session-bound authentication client.");
+    }
+
+    private IpcAuthorizationResult? ValidateCallerExecutable(IpcCallerIdentity caller)
+    {
+        if (_allowedAuthExecutableNames is null || _allowedAuthExecutableNames.Count == 0)
+        {
+            return null;
+        }
+
+        string exePath = caller.ExecutablePath?.Trim() ?? string.Empty;
+        string exeName = string.IsNullOrWhiteSpace(exePath) ? string.Empty : Path.GetFileName(exePath);
+
+        if (string.IsNullOrWhiteSpace(exeName) || !_allowedAuthExecutableNames.Contains(exeName))
+        {
+            return IpcAuthorizationResult.Deny(
+                "UNAUTHORIZED_CALLER_EXECUTABLE",
+                $"Caller executable '{(string.IsNullOrWhiteSpace(exeName) ? "unknown" : exeName)}' is not on the authorized IPC client allowlist.");
+        }
+
+        if (_allowedExecutableDirectories is not null && _allowedExecutableDirectories.Count > 0)
+        {
+            string? fullPath = null;
+            try
+            {
+                fullPath = Path.GetFullPath(exePath);
+            }
+            catch
+            {
+                fullPath = null;
+            }
+
+            bool inTrustedDir = !string.IsNullOrWhiteSpace(fullPath) &&
+                _allowedExecutableDirectories.Any(dir => fullPath.StartsWith(dir, StringComparison.OrdinalIgnoreCase));
+
+            if (!inTrustedDir)
+            {
+                return IpcAuthorizationResult.Deny(
+                    "UNAUTHORIZED_CALLER_DIRECTORY",
+                    $"Caller executable '{exeName}' is outside the authorized PhoneKey install directories.");
+            }
+        }
+
+        return null;
+    }
+
+    private static string NormalizeDirectoryPrefix(string directory)
+    {
+        string full = Path.GetFullPath(directory.Trim());
+        return full.EndsWith(Path.DirectorySeparatorChar)
+            ? full
+            : full + Path.DirectorySeparatorChar;
     }
 }

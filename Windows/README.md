@@ -5,10 +5,10 @@
 
 PhoneKey is a native Windows 11 desktop application, background worker service, and cryptographic authentication engine built in **C# / .NET 10 LTS** and **WPF**. In **Phase 04**, PhoneKey has been upgraded to support secure **Internet-based communication** with the PhoneKey Relay Backend (`Server/`) over HTTPS/REST and authenticated WebSockets (`wss://` / local dev `ws://`), without requiring Bluetooth hardware, while keeping Bluetooth Low Energy as an optional secondary transport.
 
-> **Current Phase 04 Status:**
-> - **Completed:** Internet REST API client (`/api/v1`), authenticated real-time WebSocket client (`/ws`), persistent Windows device identity backed by non-exportable **Windows CNG** ECDSA P-256 keys (with DPAPI fallback), DPAPI-encrypted session token storage, Proof-of-Possession (PoP) registration and session login/rotation, short-lived QR-code pairing UI (`QRCoder`) with explicit Windows approval and silent key-substitution protection, upgraded **Connections** page (Internet primary + optional Bluetooth), Internet-first **Dashboard** clearly distinguishing all 6 connection/trust states, single-owner cross-process coordination between `PhoneKey.App` and `PhoneKey.Service`, updated diagnostic CLI (`server-health`, `register`, `connect`), and **45/45 passing xUnit automated tests**.
-> - **Pending Android Phase 05 Integration:** The existing Android Phase 01 APK currently performs local AndroidX `BiometricPrompt` verification only. Android Internet/WebSocket connectivity, Keystore EC P-256 signing (`CryptoObject`), QR code scanning/claiming, and remote challenge signing must be implemented in Phase 05 before real smartphone-to-laptop authentication can operate.
-> - **Windows Unlock Not Implemented:** Real Windows sign-in / workstation unlocking is intentionally deferred until Android Phase 05 and a supported, independently audited Windows authentication integration are complete. The backend `windowsUnlockAuthority` remains `false`, and verified authorization reports: `AUTHORIZATION VERIFIED — WINDOWS UNLOCK NOT IMPLEMENTED`.
+> **Current Phase 09A Status:**
+> - **Completed:** Full Internet & SPKI-pinned Local Wi-Fi HTTPS/WSS transport, persistent non-exportable Windows CNG ECDSA P-256 identity, DPAPI session tokens, DPAPI+HMAC-SHA256 trusted-device store, QR-code pairing with explicit user approval, UAC-safe WTS/`OnSessionChange` lock-state monitoring (`PhoneKey authorization verified — Windows remains locked.`), hardened Session 0 Windows Service (`NT SERVICE\PhoneKeyBackgroundService`) with pre-logon `LocalWifiBackendSupervisor` + Win32 Job Object cleanup, concurrent ACL-hardened Named Pipe IPC (`\\.\pipe\PhoneKey.AuthService.v1`) with owner-only Session 0 device/settings/activity synchronization, isolated unregistered Native C++ prototype (`43/43` assertions), and **126/126 passing xUnit automated tests**.
+> - **Android Companion Active:** PhoneKey Android (`Android/`) implements Keystore `BIOMETRIC_STRONG` ECDSA P-256 signing, SPKI-pinned Local Wi-Fi HTTPS/WSS, QR pairing, and live locked/unlocked wireless authentication.
+> - **Windows Unlock Boundary:** Native Windows lock-screen unlock is not implemented (`windowsUnlockAuthority = false`, `WindowsUnlockImplemented = false`, `CP_Registered = False`, `RunAsPPL = 2` untouched). See [docs/PHONEKEY_PHASE09_SIGNIN_FEASIBILITY_REPORT.md](../docs/PHONEKEY_PHASE09_SIGNIN_FEASIBILITY_REPORT.md).
 
 ---
 
@@ -20,8 +20,8 @@ PhoneKey is a native Windows 11 desktop application, background worker service, 
 - **Optional Bluetooth Low Energy:** Native WinRT `Windows.Devices.Bluetooth`, `Windows.Devices.Bluetooth.Advertisement`, `Windows.Devices.Radios` (not required in Internet mode)
 - **Cryptography:** `System.Security.Cryptography` (`CngKey` / `ECDsaCng` NIST P-256, `RandomNumberGenerator`, `SHA256`, RFC 3279 ASN.1 DER signatures, X.509 `SubjectPublicKeyInfo` public keys)
 - **Local Protection:** Windows CNG (`MicrosoftSoftwareKeyStorageProvider`, `CngExportPolicies.None`), per-user Windows DPAPI (`DataProtectionScope.CurrentUser`) for session tokens, and DPAPI-keyed `HMAC-SHA256` tamper detection for locally pinned smartphone public keys
-- **Background Worker & IPC:** .NET Generic Host (`BackgroundService`), OS exclusive lock-file single-owner coordination, and ACL-restricted local Named Pipe IPC (`\\.\pipe\PhoneKey.LocalStatus.v1`)
-- **Testing:** xUnit (`PhoneKey.Core.Tests`)
+- **Background Worker & IPC:** .NET Generic Host (`BackgroundService` / `PhoneKeyWindowsServiceLifetime`), cross-session exclusive ownership (`Global\PhoneKey.RelayOwnership.v1` + lock file), and concurrent ACL-restricted local Named Pipe IPC (`\\.\pipe\PhoneKey.AuthService.v1`)
+- **Testing:** xUnit (`PhoneKey.Core.Tests`, 126 tests) + isolated unregistered Native C++ prototype tests (43 assertions)
 
 ---
 
@@ -47,9 +47,8 @@ PhoneKey uses a **central relay server** so the Windows laptop and Android smart
 
 ### Single-Owner Process Coordination & IPC
 To prevent `PhoneKey.App` and `PhoneKey.Service` from competing for the same active WebSocket session:
-- Both processes coordinate through `ConnectionOwnershipCoordinator` using an OS-enforced exclusive lock (`%LOCALAPPDATA%\NuranovaSolutions\PhoneKey\connection-owner.lock`, `FileShare.None`, auto-released on exit).
-- By default (`PreferBackgroundServiceConnection = false`), `PhoneKey.App` owns the active WebSocket connection while `PhoneKey.Service` performs periodic health/integrity monitoring.
-- When `PreferBackgroundServiceConnection = true`, `PhoneKey.Service` acquires exclusive connection ownership and exposes non-sensitive live status over the current-user-ACL-protected Named Pipe `\\.\pipe\PhoneKey.LocalStatus.v1` (zero unauthenticated network listeners).
+- Both processes coordinate through `ConnectionOwnershipCoordinator` using an OS-enforced exclusive lock (`connection-owner.lock`) plus cross-session kernel `Global\PhoneKey.RelayOwnership.v1` event handle.
+- `PhoneKey.Service` (Console Mode or Session 0 `NT SERVICE\PhoneKeyBackgroundService`) is the exclusive relay WebSocket owner and exposes concurrent ACL-hardened Named Pipe IPC at `\\.\pipe\PhoneKey.AuthService.v1` (zero unauthenticated network listeners) for status, session-bound auth, QR pairing, and owner-only device/settings/activity management.
 
 ---
 
@@ -79,7 +78,7 @@ Windows/
 │   ├── PhoneKey.Service/          # Background Worker Service + ACL-protected local Named Pipe IPC
 │   └── PhoneKey.Cli/              # Diagnostic CLI (status, server-health, register, connect, devices, scan, test-auth, diagnostics)
 ├── tests/
-│   └── PhoneKey.Core.Tests/       # 45 automated unit tests (crypto, replay, URL policy, CNG/DPAPI identity, WS parsing, state transitions, QR pairing)
+│   └── PhoneKey.Core.Tests/       # 126 automated xUnit tests (crypto, replay, URL policy, CNG/DPAPI/HMAC, TLS, Session 0 IPC, service hardening)
 ├── docs/                          # Protocol, Cryptography, BLE design, Threat Model, Windows Unlock specs
 └── scripts/                       # build.ps1, test.ps1, publish-win-x64.ps1
 ```

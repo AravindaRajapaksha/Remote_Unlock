@@ -179,16 +179,20 @@ export class PairingService {
 
     const submittedHash = sha256Hex(pairingSecret.trim());
     if (!timingSafeEqualHex(submittedHash, session.secretHash)) {
-      const nextAttempts = session.failedAttempts + 1;
+      const incremented = await this.prisma.pairingSession.update({
+        where: { id: session.id },
+        data: { failedAttempts: { increment: 1 } },
+        select: { failedAttempts: true },
+      });
+      const nextAttempts = incremented.failedAttempts;
       const shouldLock = nextAttempts >= PROTOCOL_CONSTANTS.MAX_PAIRING_FAILED_ATTEMPTS;
 
-      await this.prisma.pairingSession.update({
-        where: { id: session.id },
-        data: {
-          failedAttempts: nextAttempts,
-          ...(shouldLock ? { status: 'LOCKED' } : {}),
-        },
-      });
+      if (shouldLock) {
+        await this.prisma.pairingSession.updateMany({
+          where: { id: session.id, status: 'PENDING' },
+          data: { status: 'LOCKED' },
+        });
+      }
 
       await this.activity.record({
         ownerId: context.owner.id,
@@ -461,7 +465,10 @@ export class PairingService {
     context: AuthenticatedDeviceContext,
     pairingId: string,
   ): Promise<{ pairingId: string; status: string }> {
-    const session = await this.prisma.pairingSession.findUnique({ where: { pairingId } });
+    const session = await this.prisma.pairingSession.findUnique({
+      where: { pairingId },
+      include: { windowsDevice: { select: { deviceId: true } } },
+    });
     if (!session) {
       throw notFound('PAIRING_NOT_FOUND', 'Pairing session does not exist.');
     }
@@ -490,13 +497,19 @@ export class PairingService {
       description: `Pairing session ${pairingId} cancelled by '${context.device.displayName}'.`,
     });
 
-    if (session.pendingAndroidDeviceId) {
-      this.notifyDeviceHandler?.(session.pendingAndroidDeviceId, {
-        event: 'PAIRING_CANCELLED',
-        pairingId: session.pairingId,
-        windowsDeviceId: context.device.deviceId,
-        androidDeviceId: session.pendingAndroidDeviceId,
-      });
+    const cancelPayload: PairingNotificationEvent = {
+      event: 'PAIRING_CANCELLED',
+      pairingId: session.pairingId,
+      windowsDeviceId: session.windowsDevice.deviceId,
+      ...(session.pendingAndroidDeviceId ? { androidDeviceId: session.pendingAndroidDeviceId } : {}),
+    };
+
+    if (context.device.deviceType === 'ANDROID') {
+      // Notify originating Windows computer when Android cancels a claimed pairing session
+      this.notifyDeviceHandler?.(session.windowsDevice.deviceId, cancelPayload);
+    } else if (session.pendingAndroidDeviceId) {
+      // Notify claiming Android device when Windows cancels/rejects
+      this.notifyDeviceHandler?.(session.pendingAndroidDeviceId, cancelPayload);
     }
 
     return { pairingId: session.pairingId, status: 'CANCELLED' };

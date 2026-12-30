@@ -14,7 +14,7 @@
 PhoneKey for Android is the smartphone authentication companion for the PhoneKey cross-platform system (`Android/`, `Windows/`, `Server/`). It combines:
 
 - **Phase 01 (Preserved):** Native `AndroidX BiometricPrompt` strong-biometric verification, device hardware inspection, and local fingerprint self-test.
-- **Phase 05 (Internet Integration):** Direct HTTPS REST + authenticated WebSocket (`wss://`) communication with the PhoneKey backend server, Android Keystore ECDSA P-256 cryptographic identity & per-operation biometric `CryptoObject` signing, offline CameraX + ZXing QR-code pairing, pinned trusted-computer management, and real-time remote challenge-response authorization across independent networks (mobile data, separate Wi-Fi, different geographic locations — no Bluetooth, USB, or shared Wi-Fi required once publicly deployed).
+- **Phases 05–09A (Internet, SPKI-Pinned Local Wi-Fi, Auto-Reconnect & Locked Windows Auth):** Direct HTTPS REST + authenticated WebSocket (`wss://`) communication with the PhoneKey backend server, SPKI-pinned self-hosted Local Wi-Fi TLS (`PinnedLocalTlsSupport`, `LocalWifiQrParser`, `LanDiscoveryManager`), foreground relay service (`PhoneKeyRelayService`), Android Keystore ECDSA P-256 cryptographic identity & per-operation biometric `CryptoObject` signing, offline CameraX + ZXing QR-code pairing, pinned trusted-computer management, and real-time remote challenge-response authorization (**76/76 active JUnit tests**, `2` opt-in live tests skipped).
 
 > **Important Scope Notice:**  
 > Successful remote verification proves cryptographic fingerprint authorization to the Windows application (`"Fingerprint authorization verified."`). **Windows unlock integration is not implemented.** Neither this app nor the backend (`windowsUnlockAuthority: false`) bypasses or modifies the Windows lock screen.
@@ -111,13 +111,15 @@ PhoneKey uses **Android Keystore (`AndroidKeyStore`)** and **never** exports pri
 
 ### Keystore Key Separation
 
-1. **`phonekey_biometric_auth_ec_p256` (`ALIAS_BIOMETRIC_AUTH`):**
+1. **`phonekey.android.biometric.ecp256.v1` (`ALIAS_BIOMETRIC_AUTH`):**
    - Algorithm: ECDSA on curve `secp256r1` (NIST P-256), `SHA256withECDSA`.
    - Public key export: X.509 `SubjectPublicKeyInfo` (DER, Base64), fingerprinted as uppercase colon-delimited SHA-256 (`AA:BB:...`).
    - Biometric enforcement:
      - **API 30+ (Android 11+, including Samsung Galaxy S21 FE):** `setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG)` — every single `Signature.sign()` call requires a fresh strong biometric authentication bound through `BiometricPrompt.CryptoObject`.
      - **API 24–29:** `setUserAuthenticationRequired(true)` with `setUserAuthenticationValidityDurationSeconds(-1)` (per-use auth) and `setInvalidatedByBiometricEnrollment(true)`.
      - **API 23:** `setUserAuthenticationRequired(true)` with per-use auth.
+2. **`phonekey.android.identity.ecp256.v1` (`ALIAS_DEVICE_IDENTITY`):**
+   - Non-exportable EC P-256 device identity key stored in `AndroidKeyStore`.
    - If the user enrolls or changes fingerprints in Android Settings, Android Keystore automatically invalidates the key (`KeyPermanentlyInvalidatedException`), and PhoneKey prompts explicit re-enrollment rather than falling back to an unprotected key.
    - **Honest hardware-backing reporting:** `AndroidKeystoreKeyManager.inspectSecurityLevel()` inspects `KeyInfo.getSecurityLevel()` (API 31+) or `KeyInfo.isInsideSecurityHardware()` (API 23–30) and reports `StrongBox`, `TEE`, `Software`, or `Unknown` honestly — never claiming hardware backing unless verified.
 

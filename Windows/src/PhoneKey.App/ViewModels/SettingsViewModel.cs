@@ -24,6 +24,7 @@ public sealed class SettingsViewModel : ViewModelBase
     private readonly Action<string> _navigate;
     private readonly IInternetConnectionManager? _internetManager;
     private readonly IWindowsDeviceIdentityStore? _identityStore;
+    private readonly IDesktopServiceBridge? _serviceBridge;
     private readonly Func<string, string, bool> _confirmAction;
 
     // Internet server settings
@@ -79,7 +80,8 @@ public sealed class SettingsViewModel : ViewModelBase
         Action<string> navigate,
         IInternetConnectionManager? internetManager = null,
         IWindowsDeviceIdentityStore? identityStore = null,
-        Func<string, string, bool>? confirmAction = null)
+        Func<string, string, bool>? confirmAction = null,
+        IDesktopServiceBridge? serviceBridge = null)
     {
         _settingsStore = settingsStore;
         _startupManager = startupManager;
@@ -92,6 +94,7 @@ public sealed class SettingsViewModel : ViewModelBase
         _navigate = navigate;
         _internetManager = internetManager;
         _identityStore = identityStore;
+        _serviceBridge = serviceBridge;
         _confirmAction = confirmAction ?? ((title, msg) =>
             MessageBox.Show(msg, title, MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes);
 
@@ -235,7 +238,9 @@ public sealed class SettingsViewModel : ViewModelBase
 
     public async Task LoadAsync()
     {
-        var s = await _settingsStore.LoadAsync();
+        bool isServiceMode = _serviceBridge?.CurrentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode;
+        var s = (isServiceMode ? await _serviceBridge!.GetSettingsAsync() : null)
+            ?? await _settingsStore.LoadAsync();
         ServerBaseUrl = s.ServerBaseUrl;
         ConnectionMode = s.ConnectionMode;
         ConnectionProfile = s.ConnectionProfile;
@@ -271,7 +276,18 @@ public sealed class SettingsViewModel : ViewModelBase
         RegisteredDevices.Clear();
         try
         {
-            if (await _deviceStore.VerifyStoreIntegrityAsync())
+            if (isServiceMode)
+            {
+                var ipcDevices = await _serviceBridge!.GetDevicesSnapshotAsync();
+                if (ipcDevices is { StoreIntegrityOk: true })
+                {
+                    foreach (var d in ipcDevices.PinnedDevices)
+                    {
+                        RegisteredDevices.Add(d);
+                    }
+                }
+            }
+            else if (await _deviceStore.VerifyStoreIntegrityAsync())
             {
                 foreach (var d in await _deviceStore.GetAllAsync())
                 {
@@ -306,12 +322,16 @@ public sealed class SettingsViewModel : ViewModelBase
             }
 
             // Require explicit confirmation before migrating to a different trusted PhoneKey server
-            var previousSettings = await _settingsStore.LoadAsync();
+            bool isServiceMode = _serviceBridge?.CurrentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode;
+            var previousSettings = (isServiceMode ? await _serviceBridge!.GetSettingsAsync() : null)
+                ?? await _settingsStore.LoadAsync();
             var existingIdentity = _identityStore is not null
                 ? await _identityStore.LoadExistingIdentityAsync()
                 : null;
             string normalizedTargetUrl = (ServerBaseUrl ?? string.Empty).Trim().TrimEnd('/');
-            string previousRegisteredUrl = (existingIdentity?.RegisteredServerUrl ?? previousSettings.ServerBaseUrl ?? string.Empty).Trim().TrimEnd('/');
+            string previousRegisteredUrl = (isServiceMode
+                    ? previousSettings.ServerBaseUrl
+                    : (existingIdentity?.RegisteredServerUrl ?? previousSettings.ServerBaseUrl))?.Trim().TrimEnd('/') ?? string.Empty;
             bool serverChanged = !string.IsNullOrWhiteSpace(previousRegisteredUrl) &&
                                  !string.IsNullOrWhiteSpace(normalizedTargetUrl) &&
                                  !string.Equals(previousRegisteredUrl, normalizedTargetUrl, StringComparison.OrdinalIgnoreCase);
@@ -407,17 +427,45 @@ public sealed class SettingsViewModel : ViewModelBase
 
             _startupManager.SetLaunchOnSignIn(settings.LaunchOnWindowsSignIn);
 
-            await _settingsStore.SaveAsync(settings);
-
-            if (!string.IsNullOrWhiteSpace(PendingEnrollmentToken))
+            string? tokenToSubmit = string.IsNullOrWhiteSpace(PendingEnrollmentToken) ? null : PendingEnrollmentToken;
+            if (isServiceMode)
             {
-                _internetManager?.SetPendingEnrollmentToken(PendingEnrollmentToken);
+                settings = await _serviceBridge!.UpdateSettingsAsync(
+                    settings,
+                    clearPinnedLocalServer: false,
+                    pendingEnrollmentToken: tokenToSubmit);
                 PendingEnrollmentToken = string.Empty;
-            }
 
-            if (serverChanged && _internetManager is not null)
+                // Mirror desktop UI presentation preferences locally so tray/startup UX stays synced
+                try
+                {
+                    var localUiSettings = await _settingsStore.LoadAsync();
+                    localUiSettings.MinimizeToSystemTray = settings.MinimizeToSystemTray;
+                    localUiSettings.EnableNotifications = settings.EnableNotifications;
+                    localUiSettings.LaunchOnWindowsSignIn = settings.LaunchOnWindowsSignIn;
+                    localUiSettings.ThemePreference = settings.ThemePreference;
+                    localUiSettings.EnableDevelopmentSimulator = settings.EnableDevelopmentSimulator;
+                    await _settingsStore.SaveAsync(localUiSettings);
+                }
+                catch
+                {
+                    // Best-effort local UI preference mirror
+                }
+            }
+            else
             {
-                await _internetManager.PrepareServerMigrationAsync(settings.ServerBaseUrl ?? string.Empty, settings.OwnerKey);
+                await _settingsStore.SaveAsync(settings);
+
+                if (!string.IsNullOrWhiteSpace(tokenToSubmit))
+                {
+                    _internetManager?.SetPendingEnrollmentToken(tokenToSubmit);
+                    PendingEnrollmentToken = string.Empty;
+                }
+
+                if (serverChanged && _internetManager is not null)
+                {
+                    await _internetManager.PrepareServerMigrationAsync(settings.ServerBaseUrl ?? string.Empty, settings.OwnerKey);
+                }
             }
             _proximityEvaluator.UpdateConfiguration(
                 settings.ProximityRssiThresholdDbm,
@@ -460,9 +508,18 @@ public sealed class SettingsViewModel : ViewModelBase
             return;
         }
 
-        var settings = await _settingsStore.LoadAsync();
-        settings.PinnedLocalServer = null;
-        await _settingsStore.SaveAsync(settings);
+        bool isServiceMode = _serviceBridge?.CurrentState.OperatingMode == PhoneKeyOperatingMode.BackgroundServiceMode;
+        if (isServiceMode)
+        {
+            var currentSvc = await _serviceBridge!.GetSettingsAsync() ?? await _settingsStore.LoadAsync();
+            await _serviceBridge.UpdateSettingsAsync(currentSvc, clearPinnedLocalServer: true);
+        }
+        else
+        {
+            var settings = await _settingsStore.LoadAsync();
+            settings.PinnedLocalServer = null;
+            await _settingsStore.SaveAsync(settings);
+        }
         UpdatePinnedLocalServerSummary(null);
         StatusMessage = "Pinned Local Wi-Fi server certificate cleared. Re-enroll on the Connections page to trust a local server again.";
         _onSettingsSaved();

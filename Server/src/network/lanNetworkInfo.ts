@@ -71,6 +71,32 @@ export function isPrivateRfc1918Ipv4(ip: string): boolean {
 }
 
 /**
+ * Returns true if the supplied remote IP address is strictly loopback (127.0.0.0/8 or ::1).
+ */
+export function isLoopbackIp(rawIp: string | undefined | null): boolean {
+  if (!rawIp) return false;
+  let cleaned = rawIp.trim().toLowerCase();
+  if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
+    cleaned = cleaned.slice(1, -1);
+  }
+  const zoneIdx = cleaned.indexOf('%');
+  if (zoneIdx !== -1) {
+    cleaned = cleaned.slice(0, zoneIdx);
+  }
+  if (cleaned.startsWith('::ffff:')) {
+    cleaned = cleaned.slice('::ffff:'.length);
+  }
+  const version = net.isIP(cleaned);
+  if (version === 4) {
+    return cleaned.startsWith('127.');
+  }
+  if (version === 6) {
+    return cleaned === '::1';
+  }
+  return false;
+}
+
+/**
  * Returns true if the supplied remote IP address is loopback or private LAN (RFC 1918 IPv4,
  * IPv4-mapped IPv6 ::ffff:192.168.x.x, IPv6 loopback ::1, or IPv6 ULA fc00::/7 / link-local fe80::/10).
  * Rejects all public internet IP addresses fail-closed.
@@ -98,8 +124,9 @@ export function isPrivateLanOrLoopbackIp(rawIp: string | undefined | null): bool
   }
   if (version === 6) {
     if (cleaned === '::1') return true;
-    // IPv6 Unique Local Address (fc00::/7 -> fc.. or fd..) and link-local (fe80::/10)
-    if (cleaned.startsWith('fc') || cleaned.startsWith('fd') || cleaned.startsWith('fe80:')) {
+    // Match full 16-bit first group strictly so compressed 00fc::1/00fd::1 are NOT misclassified
+    // as ULA (fc00::/7) and the full link-local fe80::/10 range (fe80..febf) is recognized.
+    if (/^f[cd][0-9a-f]{2}:/.test(cleaned) || /^fe[89ab][0-9a-f]:/.test(cleaned)) {
       return true;
     }
   }

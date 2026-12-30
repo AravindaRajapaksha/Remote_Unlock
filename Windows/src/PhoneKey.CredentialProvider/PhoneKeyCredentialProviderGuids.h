@@ -1,9 +1,17 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
 #include <cguid.h>
 #include <credentialprovider.h>
 #include <shlguid.h>
+
+namespace phonekey::cp
+{
+    // Tracks total live COM objects (ClassFactory, PhoneKeyProvider, PhoneKeyCredential)
+    // and LockServer locks so DllCanUnloadNow() never unloads the DLL prematurely.
+    inline std::atomic<LONG> g_dllRefCount{ 0 };
+}
 
 // =============================================================================
 // PhoneKey Phase 07 — Isolated Native C++ Credential Provider V2 Prototype

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -25,6 +26,8 @@ namespace PhoneKey.Infrastructure.Ipc;
 /// </summary>
 public sealed class SecureNamedPipeIpcServer
 {
+    public const int MaxConcurrentConnections = 4;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
@@ -107,48 +110,114 @@ public sealed class SecureNamedPipeIpcServer
 
     public async Task RunLoopAsync(CancellationToken stoppingToken)
     {
-        _logger?.LogInformation("Hardened local IPC pipe listening: \\\\.\\pipe\\{PipeName}", _pipeName);
+        _logger?.LogInformation(
+            "Hardened local IPC pipe listening: \\\\.\\pipe\\{PipeName} (MaxConcurrent={MaxConcurrent})",
+            _pipeName,
+            MaxConcurrentConnections);
 
-        while (!stoppingToken.IsCancellationRequested)
+        using var connectionSlots = new SemaphoreSlim(MaxConcurrentConnections, MaxConcurrentConnections);
+        var activeHandlers = new ConcurrentDictionary<Task, byte>();
+
+        try
         {
-            NamedPipeServerStream? server = null;
-            try
+            while (!stoppingToken.IsCancellationRequested)
             {
-                var security = BuildHardenedPipeSecurity();
-                server = NamedPipeServerStreamAcl.Create(
-                    _pipeName,
-                    PipeDirection.InOut,
-                    maxNumberOfServerInstances: 4,
-                    PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous,
-                    inBufferSize: PhoneKeyIpcConstants.MaxIpcMessageBytes,
-                    outBufferSize: PhoneKeyIpcConstants.MaxIpcMessageBytes * 2,
-                    security);
+                await connectionSlots.WaitAsync(stoppingToken);
+                NamedPipeServerStream? server = null;
+                bool handedOff = false;
 
-                await server.WaitForConnectionAsync(stoppingToken);
-                await HandleClientConnectionAsync(server, stoppingToken);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                _logger?.LogWarning(ex, "Local IPC named pipe cycle error; continuing fail-closed.");
                 try
                 {
-                    await Task.Delay(TimeSpan.FromMilliseconds(500), stoppingToken);
+                    var security = BuildHardenedPipeSecurity();
+                    server = NamedPipeServerStreamAcl.Create(
+                        _pipeName,
+                        PipeDirection.InOut,
+                        maxNumberOfServerInstances: MaxConcurrentConnections,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous,
+                        inBufferSize: PhoneKeyIpcConstants.MaxIpcMessageBytes,
+                        outBufferSize: PhoneKeyIpcConstants.MaxIpcMessageBytes * 4,
+                        security);
+
+                    await server.WaitForConnectionAsync(stoppingToken);
+
+                    // Dispatch connected pipe client concurrently so 450ms-1200ms status polls
+                    // never block behind long-running pairing or authentication IPC calls.
+                    var connectedPipe = server;
+                    handedOff = true;
+                    Task handlerTask = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await HandleClientConnectionAsync(connectedPipe, stoppingToken);
+                        }
+                        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                        {
+                            // Normal shutdown
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.LogWarning(ex, "Local IPC named pipe client handler error; failing closed.");
+                        }
+                        finally
+                        {
+                            await connectedPipe.DisposeAsync();
+                            connectionSlots.Release();
+                        }
+                    }, CancellationToken.None);
+
+                    activeHandlers[handlerTask] = 0;
+                    _ = handlerTask.ContinueWith(
+                        t => activeHandlers.TryRemove(t, out _),
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
                     break;
                 }
-            }
-            finally
-            {
-                if (server is not null)
+                catch (Exception ex)
                 {
-                    await server.DisposeAsync();
+                    _logger?.LogWarning(ex, "Local IPC named pipe accept cycle error; continuing fail-closed.");
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(250), stoppingToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                }
+                finally
+                {
+                    if (!handedOff)
+                    {
+                        if (server is not null)
+                        {
+                            await server.DisposeAsync();
+                        }
+                        connectionSlots.Release();
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Normal shutdown
+        }
+        finally
+        {
+            var pending = activeHandlers.Keys.ToArray();
+            if (pending.Length > 0)
+            {
+                try
+                {
+                    await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(2));
+                }
+                catch
+                {
+                    // Bounded shutdown drain
                 }
             }
         }

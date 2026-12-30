@@ -140,6 +140,8 @@ function Protect-LogLine {
     if ([string]::IsNullOrEmpty($Line)) { return $Line }
     $redacted = $Line
     $redacted = [regex]::Replace($redacted, '(?i)(Bearer\s+)[A-Za-z0-9._\-~+/=]+', '$1[REDACTED]')
+    $redacted = [regex]::Replace($redacted, '(?i)(X-PhoneKey-Enrollment-Token\s*[:=]\s*)\S+', '$1[REDACTED]')
+    $redacted = [regex]::Replace($redacted, '(?i)\b(pke|pkd|pks)_[A-Za-z0-9_\-]{8,}\b', '$1_[REDACTED]')
     $redacted = [regex]::Replace($redacted, '(?i)("?(?:sessionToken|pairingSecret|enrollmentToken|privateKey|password|pin)"?\s*[:=]\s*"?)[^"\s,&}]+', '$1[REDACTED]')
     return $redacted
 }
